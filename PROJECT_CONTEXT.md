@@ -84,7 +84,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
 - Meetings / URLs
   - `adapters/shortener.py`: URL shortener adapter for create/get/update/delete operations.
 - Email
-  - `adapters/email.py`: Unisender Go email client implementation.
+  - `adapters/mail.py`: Unisender Go email client implementation.
 - Cache
   - Redis is provided in IoC and consumed via `CacheController`.
 

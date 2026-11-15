@@ -9,16 +9,16 @@ from redis.asyncio import ConnectionPool, Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.adapters.db import BookingDatabaseAdapter
-from app.adapters.email import UnisenderGoEmailClient
 from app.adapters.email_event import EmailEventDatabaseAdapter
 from app.adapters.get_stream import GetStreamAdapter
+from app.adapters.mail import UnisenderGoEmailClient
 from app.adapters.shortener import UrlShortenerAdapter
 from app.adapters.sql import SqlExecutor
 from app.controllers.booking import BookingController
 from app.controllers.booking_constraints import BookingConstraintsAnalyzer
 from app.controllers.cache import CacheController
 from app.controllers.chat import ChatController
-from app.controllers.email import EmailController
+from app.controllers.mail import EmailController
 from app.controllers.mail_webhook import MailWebhookController
 from app.controllers.meet_notification_state import NotificationStateController
 from app.controllers.meet_webhook import MeetWebhookController
