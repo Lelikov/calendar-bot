@@ -226,6 +226,29 @@ async def cancel_meeting_test(message: types.Message) -> None:
     await message.answer("Пошаговый режим meeting_test отменен")
 
 
+async def _parse_meeting_test_value(*, message: types.Message, field_name: str, text: str) -> int | str | None:
+    """Convert the entered text to the field's value, or answer with an error and return None."""
+    if field_name == "duration_minutes":
+        if not text.isdigit():
+            await message.answer("duration_minutes должен быть целым числом")
+            return None
+        value = int(text)
+        if value <= 0:
+            await message.answer("duration_minutes должен быть больше 0")
+            return None
+        return value
+
+    if field_name == "start_time":
+        try:
+            parsed_dt = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
+        except ValueError:
+            await message.answer("start_time должен быть в формате YYYY-MM-DD HH:MM (UTC)")
+            return None
+        return int(parsed_dt.timestamp())
+
+    return text
+
+
 @telegram_router.message()
 @inject
 async def meeting_test_interactive(
@@ -251,24 +274,10 @@ async def meeting_test_interactive(
         await message.answer(f"{field_name} указан неправильно, попробуйте снова")
         return None
 
-    if field_name == "duration_minutes":
-        if not text.isdigit():
-            await message.answer("duration_minutes должен быть целым числом")
-            return None
-        value = int(text)
-        if value <= 0:
-            await message.answer("duration_minutes должен быть больше 0")
-            return None
-        state["data"][field_name] = value
-    elif field_name == "start_time":
-        try:
-            parsed_dt = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
-        except ValueError:
-            await message.answer("start_time должен быть в формате YYYY-MM-DD HH:MM (UTC)")
-            return None
-        state["data"][field_name] = int(parsed_dt.timestamp())
-    else:
-        state["data"][field_name] = text
+    value = await _parse_meeting_test_value(message=message, field_name=field_name, text=text)
+    if value is None:
+        return None
+    state["data"][field_name] = value
 
     next_step = step + 1
     if next_step < len(MEETING_TEST_FIELDS):

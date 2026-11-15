@@ -255,17 +255,15 @@ class NotificationController(INotificationController):
             "TimeZone": self.get_time_zone_city(time_zone=participant_time_zone),
             "MeetingUrl": meeting_url.replace("https://", "") if meeting_url else "",
             **additional_context,
+            "StartTime": participant_time,
         }
 
         if trigger_event == TriggerEvent.BOOKING_RESCHEDULED:
-            previous_time = self._get_participant_time(
+            context["StartTime"] = self._get_participant_time(
                 participant_time_zone,
                 booking.previous_booking.start_time if booking.previous_booking else None,
             )
-            context["StartTime"] = previous_time
             context["RescheduleStartTime"] = participant_time
-        else:
-            context["StartTime"] = participant_time
 
         return context
 

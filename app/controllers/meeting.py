@@ -123,30 +123,42 @@ class MeetingController(IMeetingController):
             f"?jwt_video={participant_video_token}&jwt_chat={participant_chat_token}"
         )
         try:
-            expires_at = self._get_meeting_expiration(booking.end_time)
-            not_before = self._get_meeting_not_before(start_time=booking.start_time)
-            if is_update_url_data:
-                old_external_id = external_id_prefix + (booking.from_reschedule or booking.uid)
-                short_url = await self.shortener.update_url_data(
-                    long_url=long_url,
-                    expires_at=expires_at,
-                    not_before=not_before,
-                    new_external_id=external_id_prefix + booking.uid,
-                    old_external_id=old_external_id,
-                )
-            else:
-                short_url = await self.shortener.create_url(
-                    long_url=long_url,
-                    expires_at=expires_at,
-                    not_before=not_before,
-                    external_id=external_id_prefix + booking.uid,
-                )
-
+            short_url = await self._shorten_url(
+                booking=booking,
+                long_url=long_url,
+                is_update_url_data=is_update_url_data,
+                external_id_prefix=external_id_prefix,
+            )
             final_url = short_url if short_url else long_url
         except Exception:
             logger.exception("Error generating URL")
             final_url = long_url
         return final_url
+
+    async def _shorten_url(
+        self,
+        *,
+        booking: BookingDTO,
+        long_url: str,
+        is_update_url_data: bool,
+        external_id_prefix: str,
+    ) -> str | None:
+        expires_at = self._get_meeting_expiration(booking.end_time)
+        not_before = self._get_meeting_not_before(start_time=booking.start_time)
+        if is_update_url_data:
+            return await self.shortener.update_url_data(
+                long_url=long_url,
+                expires_at=expires_at,
+                not_before=not_before,
+                new_external_id=external_id_prefix + booking.uid,
+                old_external_id=external_id_prefix + (booking.from_reschedule or booking.uid),
+            )
+        return await self.shortener.create_url(
+            long_url=long_url,
+            expires_at=expires_at,
+            not_before=not_before,
+            external_id=external_id_prefix + booking.uid,
+        )
 
     async def _ensure_metadata_sync(self, uid: str) -> None:
         """Wait until Cal.com has written its own metadata, so our merge is not overwritten.

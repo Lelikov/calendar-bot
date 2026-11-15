@@ -53,19 +53,13 @@ class SendMessageRequest(BaseModel):
         message["subject"] = self.subject
 
         # From
-        if isinstance(self.from_address, EmailAddress):
-            message["from_email"] = self.from_address.email
-            if self.from_address.name:
-                message["from_name"] = self.from_address.name
-        else:
-            message["from_email"] = self.from_address
+        message["from_email"] = self._address_email(self.from_address)
+        if isinstance(self.from_address, EmailAddress) and self.from_address.name:
+            message["from_name"] = self.from_address.name
 
-        if isinstance(self.reply_address, EmailAddress):
-            message["reply_to"] = self.reply_address.email
-            if self.from_address.name:
-                message["reply_to_name"] = self.reply_address.name
-        else:
-            message["reply_to"] = self.reply_address
+        message["reply_to"] = self._address_email(self.reply_address)
+        if isinstance(self.reply_address, EmailAddress) and self.reply_address.name:
+            message["reply_to_name"] = self.reply_address.name
 
         # Attachments
         if self.attachments:
@@ -87,3 +81,7 @@ class SendMessageRequest(BaseModel):
             message["track_read"] = self.track_read
 
         return {"message": message}
+
+    @staticmethod
+    def _address_email(address: str | EmailAddress | None) -> str | None:
+        return address.email if isinstance(address, EmailAddress) else address
