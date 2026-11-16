@@ -8,8 +8,22 @@ from typing import TYPE_CHECKING
 import structlog
 
 from app.controllers.locks import LockTimeoutError, hold_booking_locks
+from app.controllers.meet_notification_state import (
+    MEETING_LINK_PENDING_KEY,
+    MEETING_LINK_SENT_KEY,
+    meeting_link_room,
+    meeting_link_ttl_seconds,
+)
 from app.controllers.meeting import ACCEPTED_BOOKING_STATUS, end_and_delete, meeting_window, queue_deletion
-from app.dtos import CleanupActionDTO, ZoomLicenseLimitDTO, ZoomMeetingDTO, ZoomMeetingStatus
+from app.dtos import (
+    BookingDTO,
+    CleanupActionDTO,
+    MeetingLinksDTO,
+    TriggerEvent,
+    ZoomLicenseLimitDTO,
+    ZoomMeetingDTO,
+    ZoomMeetingStatus,
+)
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.cache import ICacheController
 from app.interfaces.meeting import IMeetingController, IMeetingSchedulerController, INotificationStateController
@@ -263,7 +277,10 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         await self.cache.set(UNANNOUNCED_REPAIRS_CACHE_KEY, json.dumps(undelivered), ttl_seconds=ALERT_TTL_SECONDS)
 
     async def _repair_booking(self, *, booking_uid: str, now: datetime) -> bool:
-        """Carry the webhook's work on; participants are not notified, it is unknown whether they were."""
+        """Carry the webhook's work on; only participants told that the link comes later get it now.
+
+        The others may already have it (e.g. a direct Zoom link when Shortify failed) or never were notified at all.
+        """
         booking = await self.booking_db.get_booking(booking_uid)
         if booking is None:
             logger.warning(f"Booking {booking_uid} to repair is gone")
@@ -286,10 +303,11 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             if booking.from_reschedule and row is None
             else self.meeting_controller.create_meeting
         )
-        await repair(booking=booking)
+        links = await repair(booking=booking)
         row = await self.zoom_db.get_by_booking_uid(booking_uid)
         if _is_published(row):
             logger.info(f"Meeting for booking {booking_uid} repaired")
+            await self._send_late_links(booking=booking, links=links)
             return True
         logger.warning(f"Meeting for booking {booking_uid} is still not repaired")
         window_start, _ = meeting_window(booking.start_time)
@@ -302,6 +320,48 @@ class MeetingSchedulerController(IMeetingSchedulerController):
                 f"не создана, до начала меньше часа. Ошибка: {error}",
             )
         return False
+
+    async def _send_late_links(self, *, booking: BookingDTO, links: MeetingLinksDTO) -> None:
+        """Send the link to each participant who was told it comes later, once."""
+        senders = {
+            "organizer": (links.organizer_url, self._send_organizer_link),
+            "client": (links.client_url, self._send_client_link),
+        }
+        for role, (url, send) in senders.items():
+            room = meeting_link_room(booking_uid=booking.uid, role=role)
+            if not url or not await self.notification_state_controller.was_notified(
+                room,
+                key=MEETING_LINK_PENDING_KEY,
+            ):
+                continue
+            if await self.notification_state_controller.was_notified(room, key=MEETING_LINK_SENT_KEY):
+                continue
+            try:
+                await send(booking=booking, url=url)
+            except Exception:
+                logger.exception(f"Failed to send the late meeting link of booking {booking.uid} to {role}")
+                continue
+            logger.info(f"Late meeting link of booking {booking.uid} sent to {role}")
+            await self.notification_state_controller.mark_notified(
+                room,
+                ttl_seconds=meeting_link_ttl_seconds(booking),
+                key=MEETING_LINK_SENT_KEY,
+            )
+
+    async def _send_organizer_link(self, *, booking: BookingDTO, url: str) -> None:
+        await self.notification_controller.notify_organizer(
+            user=booking.user,
+            booking=booking,
+            trigger_event=TriggerEvent.MEETING_LINK_READY,
+            meeting_url=url,
+        )
+
+    async def _send_client_link(self, *, booking: BookingDTO, url: str) -> None:
+        await self.notification_controller.notify_client(
+            booking=booking,
+            trigger_event=TriggerEvent.MEETING_LINK_READY,
+            meeting_url=url,
+        )
 
     async def _alert_once(self, *, room: str, key: str, text: str) -> None:
         """Send the alert once; it is marked as sent only when delivered, so a Telegram failure is retried."""

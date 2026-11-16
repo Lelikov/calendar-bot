@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.controllers.booking import CALENDAR_PAY_CANCELLATION_PREFIX, BookingController
+from app.controllers.meet_notification_state import MEETING_LINK_PENDING_KEY
 from app.dtos import (
     BookingDTO,
     BookingEventDTO,
@@ -37,11 +38,13 @@ class Env:
         self.meeting.reschedule_meeting.return_value = MeetingLinksDTO("o", "c")
         self.meeting.reassign_organizer.return_value = "o"
         self.notifications = AsyncMock()
+        self.state = AsyncMock()
+        self.state.was_notified.return_value = False
         self.controller = BookingController(
             db=self.db,
             meeting_controller=self.meeting,
             notification_controller=self.notifications,
-            notification_state_controller=AsyncMock(),
+            notification_state_controller=self.state,
             booking_constraints_analyzer=AsyncMock(),
             settings=make_settings(is_enable_booking_constraints=False),
         )
@@ -133,3 +136,43 @@ async def test_cancel_failure_does_not_stop_notifications(env: Env) -> None:
 
     env.notifications.notify_organizer.assert_awaited_once()
     env.notifications.notify_client.assert_awaited_once()
+
+
+def pending_link_rooms(env: Env) -> list[str]:
+    return [
+        call.kwargs["room"]
+        for call in env.state.mark_notified.await_args_list
+        if call.kwargs["key"] == MEETING_LINK_PENDING_KEY
+    ]
+
+
+async def test_booking_with_links_marks_nothing_pending(env: Env) -> None:
+    await env.controller.handle_booking(make_event(TriggerEvent.BOOKING_CREATED))
+
+    assert pending_link_rooms(env) == []
+
+
+@pytest.mark.parametrize("trigger_event", [TriggerEvent.BOOKING_CREATED, TriggerEvent.BOOKING_RESCHEDULED])
+async def test_booking_without_meeting_marks_both_links_pending(env: Env, trigger_event: TriggerEvent) -> None:
+    env.meeting.create_meeting.return_value = MeetingLinksDTO(None, None)
+    env.meeting.reschedule_meeting.return_value = MeetingLinksDTO(None, None)
+
+    await env.controller.handle_booking(make_event(trigger_event))
+
+    assert pending_link_rooms(env) == ["booking-uid:organizer", "booking-uid:client"]
+
+
+async def test_reassignment_without_link_marks_organizer_pending(env: Env) -> None:
+    env.meeting.reassign_organizer.return_value = None
+
+    await env.controller.handle_booking(make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED))
+
+    assert pending_link_rooms(env) == ["booking-uid:organizer"]
+
+
+async def test_reminder_without_link_marks_client_pending(env: Env) -> None:
+    env.meeting.get_meeting_url.return_value = None
+
+    await env.controller.handle_booking_reminder(0, 0, "booking-uid")
+
+    assert pending_link_rooms(env) == ["booking-uid:client"]

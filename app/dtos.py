@@ -30,6 +30,8 @@ class TriggerEvent(StrEnum):
     BOOKING_REJECTED = "BOOKING_REJECTED"
     PING = "PING"
     MEET_CLIENT_JOINED = "MEET_CLIENT_JOINED"
+    # Ours, not Cal.com's: the link of a meeting made after its participants were told it comes later.
+    MEETING_LINK_READY = "MEETING_LINK_READY"
 
 
 @dataclass(frozen=True, slots=True)

@@ -25,6 +25,26 @@ logger = structlog.get_logger(__name__)
 TIME_FORMAT = "%d-%m-%Y, %H:%M"
 
 
+def _meeting_link_context(meeting_url: str | None) -> dict[str, str]:
+    """Show either the meeting button or "the link comes later": the templates' simple engine has no conditions.
+
+    mso-hide is for Outlook, which ignores display.
+    """
+    if meeting_url:
+        return {
+            "MeetingLinkDisplay": "block",
+            "MeetingLinkMsoHide": "none",
+            "MeetingLaterDisplay": "none",
+            "MeetingLaterMsoHide": "all",
+        }
+    return {
+        "MeetingLinkDisplay": "none",
+        "MeetingLinkMsoHide": "all",
+        "MeetingLaterDisplay": "block",
+        "MeetingLaterMsoHide": "none",
+    }
+
+
 class NotificationController(INotificationController):
     # Cancelling a paid booking: the client's email depends on whether the money comes
     # back. Cal.com decides that and sends it in the webhook; here it only picks a
@@ -38,17 +58,22 @@ class NotificationController(INotificationController):
         CancellationRefund.NONE: "6505ed3c-9245-11f1-9667-aec22e8f6b54",
     }
 
+    # Templates with the meeting link are the "(Zoom)" copies: they show "the link comes later" instead of the
+    # button when there is no meeting yet (see _meeting_link_context). The originals are what Jitsi used.
     EMAIL_TEMPLATES: ClassVar = {
         "organizer": {
-            TriggerEvent.BOOKING_CREATED: "e05d2280-3286-11f1-b49a-aa5f97242f68",
-            TriggerEvent.BOOKING_RESCHEDULED: "88afe254-327f-11f1-bc88-66028c6421c3",
+            TriggerEvent.BOOKING_CREATED: "a68bf672-e1f3-11f1-ab65-fa5b6b99df30",
+            TriggerEvent.BOOKING_RESCHEDULED: "a6f2f1ce-e1f3-11f1-989e-66f2c6dae2f0",
+            # The booking confirmation again, now with the button: it is the email the link was missing from.
+            TriggerEvent.MEETING_LINK_READY: "a68bf672-e1f3-11f1-ab65-fa5b6b99df30",
             TriggerEvent.BOOKING_CANCELLED: "e825b1ee-3281-11f1-8ffc-aa5f97242f68",
         },
         "client": {
-            TriggerEvent.BOOKING_CREATED: "be078446-2d1d-11f1-a53a-66028c6421c3",
-            TriggerEvent.BOOKING_RESCHEDULED: "33d00cce-3283-11f1-ba1f-66028c6421c3",
+            TriggerEvent.BOOKING_CREATED: "a77add96-e1f3-11f1-8d0a-3e404e030a3f",
+            TriggerEvent.BOOKING_RESCHEDULED: "a8072148-e1f3-11f1-8450-52f445ff4933",
+            TriggerEvent.MEETING_LINK_READY: "a77add96-e1f3-11f1-8d0a-3e404e030a3f",
             TriggerEvent.BOOKING_CANCELLED: "458af1da-2e60-11f1-ab1f-aa5f97242f68",
-            TriggerEvent.BOOKING_REMINDER: "84fe871e-2dd4-11f1-a2fc-66028c6421c3",
+            TriggerEvent.BOOKING_REMINDER: "a885ef1e-e1f3-11f1-b04d-927381fe45d8",
             TriggerEvent.BOOKING_REJECTED: "7bd3f34a-3284-11f1-948b-aa5f97242f68",
         },
     }
@@ -204,6 +229,15 @@ class NotificationController(INotificationController):
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
 👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
 
+        if trigger_event == TriggerEvent.MEETING_LINK_READY:
+            messages[TriggerEvent.MEETING_LINK_READY] = f"""🔗 <b>Ссылка на встречу готова</b>
+
+📅 <b>Время начала:</b> {organizer_time}
+🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
+
+{meeting_link}
+👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
+
         if trigger_event == TriggerEvent.MEET_CLIENT_JOINED:
             messages[TriggerEvent.MEET_CLIENT_JOINED] = f"""🏃<b>Клиент зашел на встречу</b>
 
@@ -261,6 +295,7 @@ class NotificationController(INotificationController):
             "Duration": self._calculate_duration(booking.start_time, booking.end_time),
             "TimeZone": self.get_time_zone_city(time_zone=participant_time_zone),
             "MeetingUrl": meeting_url.replace("https://", "") if meeting_url else "",
+            **_meeting_link_context(meeting_url),
             **additional_context,
             "StartTime": participant_time,
         }

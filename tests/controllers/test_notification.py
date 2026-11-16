@@ -255,3 +255,76 @@ class TestTelegramMeetingLink:
 
         assert text is not None
         assert '<a href="https://meet.example/abc">Ссылка на встречу</a>' in text
+
+
+class TestEmailMeetingLink:
+    async def test_with_meeting_link_shows_the_button(
+        self,
+        notification_controller: NotificationController,
+        email_controller: FakeEmailController,
+    ) -> None:
+        await notification_controller.notify_client_email(
+            booking=make_booking(),
+            trigger_event=TriggerEvent.BOOKING_CREATED,
+            meeting_url="https://meet.example/abc",
+        )
+
+        context = email_controller.calls[0]["context"]
+        assert context["MeetingUrl"] == "meet.example/abc"
+        assert context["MeetingLinkDisplay"] == "block"
+        assert context["MeetingLaterDisplay"] == "none"
+
+    async def test_without_meeting_link_shows_it_comes_later(
+        self,
+        notification_controller: NotificationController,
+        email_controller: FakeEmailController,
+    ) -> None:
+        await notification_controller.notify_organizer_email(
+            make_user(),
+            make_booking(),
+            TriggerEvent.BOOKING_CREATED,
+            None,
+        )
+
+        context = email_controller.calls[0]["context"]
+        assert context["MeetingLinkDisplay"] == "none"
+        assert context["MeetingLinkMsoHide"] == "all"
+        assert context["MeetingLaterDisplay"] == "block"
+        assert context["MeetingLaterMsoHide"] == "none"
+        assert email_controller.calls[0]["template_id"] == "a68bf672-e1f3-11f1-ab65-fa5b6b99df30"
+
+
+class TestMeetingLinkReady:
+    def test_telegram_text_carries_the_link(self, notification_controller: NotificationController) -> None:
+        text = notification_controller._get_telegram_notification_text(  # noqa: SLF001
+            booking=make_booking(),
+            time_zone="Europe/Moscow",
+            meeting_url="https://meet.example/abc",
+            trigger_event=TriggerEvent.MEETING_LINK_READY,
+        )
+
+        assert text is not None
+        assert "Ссылка на встречу готова" in text
+        assert '<a href="https://meet.example/abc">' in text
+
+    async def test_emails_use_the_booking_confirmation_with_the_button(
+        self,
+        notification_controller: NotificationController,
+        email_controller: FakeEmailController,
+    ) -> None:
+        await notification_controller.notify_client_email(
+            booking=make_booking(),
+            trigger_event=TriggerEvent.MEETING_LINK_READY,
+            meeting_url="https://meet.example/abc",
+        )
+        await notification_controller.notify_organizer_email(
+            make_user(),
+            make_booking(),
+            TriggerEvent.MEETING_LINK_READY,
+            "https://meet.example/abc",
+        )
+
+        client, organizer = email_controller.calls
+        assert client["template_id"] == "a77add96-e1f3-11f1-8d0a-3e404e030a3f"
+        assert organizer["template_id"] == "a68bf672-e1f3-11f1-ab65-fa5b6b99df30"
+        assert client["context"]["MeetingLinkDisplay"] == "block"

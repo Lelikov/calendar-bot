@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
@@ -10,7 +11,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.clients.zoom_client.exceptions import ZoomError
-from app.controllers.meet_notification_state import NotificationStateController
+from app.controllers.meet_notification_state import (
+    MEETING_LINK_PENDING_KEY,
+    NotificationStateController,
+    meeting_link_room,
+)
 from app.controllers.meeting import CLIENT_EXTERNAL_ID_PREFIX, MeetingController
 from app.controllers.meeting_scheduler import MeetingSchedulerController, license_config_problem
 from app.controllers.notification import NotificationController
@@ -20,6 +25,7 @@ from app.dtos import (
     CleanupActionDTO,
     CleanupKind,
     EventTypeLicenseDTO,
+    TriggerEvent,
     ZoomLicenseLimitDTO,
     ZoomMeetingDTO,
     ZoomMeetingStatus,
@@ -774,3 +780,66 @@ async def test_failed_license_check_does_not_break_tick(env: Env) -> None:
     env.booking_db.get_zoom_license_limits.side_effect = RuntimeError("db down")
 
     assert await env.scheduler.tick(now=at(10, 0)) == {"closed": 0, "cleaned": 0, "repaired": 0}
+
+
+async def mark_link_pending(env: Env, *roles: str) -> None:
+    for role in roles:
+        await env.scheduler.notification_state_controller.mark_notified(
+            meeting_link_room(booking_uid="booking-uid", role=role),
+            ttl_seconds=3600,
+            key=MEETING_LINK_PENDING_KEY,
+        )
+
+
+async def test_repair_sends_link_to_participants_told_it_comes_later(env: Env) -> None:
+    env.bookings["booking-uid"] = booking_at()
+    env.zoom_db.repair_uids = ["booking-uid"]
+    await mark_link_pending(env, "organizer", "client")
+
+    await env.scheduler.tick(now=at(10, 0))
+
+    organizer = env.notifications.notify_organizer.await_args.kwargs
+    client = env.notifications.notify_client.await_args.kwargs
+    assert organizer["trigger_event"] == TriggerEvent.MEETING_LINK_READY
+    assert organizer["meeting_url"] == env.shortener.links["booking-uid"].short_url
+    assert client["trigger_event"] == TriggerEvent.MEETING_LINK_READY
+    assert client["meeting_url"] == env.shortener.links["client_booking-uid"].short_url
+
+
+async def test_repair_sends_link_only_to_the_participant_without_it(env: Env) -> None:
+    env.bookings["booking-uid"] = booking_at()
+    env.zoom_db.repair_uids = ["booking-uid"]
+    await mark_link_pending(env, "organizer")
+
+    await env.scheduler.tick(now=at(10, 0))
+
+    env.notifications.notify_organizer.assert_awaited_once()
+    env.notifications.notify_client.assert_not_awaited()
+
+
+async def test_late_link_is_sent_once(env: Env) -> None:
+    env.bookings["booking-uid"] = booking_at()
+    env.zoom_db.add(make_row(links_published_at=None))
+    env.zoom_db.repair_uids = ["booking-uid"]
+    await mark_link_pending(env, "client")
+
+    await env.scheduler.tick(now=at(10, 0))
+    # The row may be unpublished again, e.g. by a stale publish; the repair runs a second time.
+    env.zoom_db.rows[7] = dataclasses.replace(env.zoom_db.rows[7], links_published_at=None)
+    await env.scheduler.tick(now=at(10, 1))
+
+    env.notifications.notify_client.assert_awaited_once()
+
+
+async def test_failed_late_link_is_not_marked_sent(env: Env) -> None:
+    env.bookings["booking-uid"] = booking_at()
+    env.zoom_db.add(make_row(links_published_at=None))
+    env.zoom_db.repair_uids = ["booking-uid"]
+    await mark_link_pending(env, "client")
+    env.notifications.notify_client.side_effect = [RuntimeError("down"), None]
+
+    await env.scheduler.tick(now=at(10, 0))
+    env.zoom_db.rows[7] = dataclasses.replace(env.zoom_db.rows[7], links_published_at=None)
+    await env.scheduler.tick(now=at(10, 1))
+
+    assert env.notifications.notify_client.await_count == 2

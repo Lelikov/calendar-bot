@@ -89,6 +89,8 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - Minute tick: closes meetings at start + 54 min, runs queued cleanups, repairs unpublished/failed meetings
     and alerts admins when something stays stuck. Once-per-key alerts are marked sent only when delivered;
     undelivered "meeting restored" alerts are queued in the cache and retried every tick.
+  - A participant notified without a link ("it comes later"; `BookingController` marks them in the cache) gets the
+    link once the repair publishes it: `TriggerEvent.MEETING_LINK_READY`.
 - `NotificationController`
   - Sends organizer/client email notifications and organizer Telegram notifications.
   - Renders message content with timezone and duration helpers.

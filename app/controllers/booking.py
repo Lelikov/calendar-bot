@@ -5,6 +5,11 @@ from contextlib import contextmanager
 import structlog
 from structlog.contextvars import bind_contextvars, unbind_contextvars
 
+from app.controllers.meet_notification_state import (
+    MEETING_LINK_PENDING_KEY,
+    meeting_link_room,
+    meeting_link_ttl_seconds,
+)
 from app.dtos import BookingDTO, BookingEventDTO, MeetingLinksDTO, TriggerEvent
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
@@ -101,6 +106,7 @@ class BookingController:
                     meeting_url=meeting_url,
                     trigger_event=TriggerEvent.BOOKING_REMINDER,
                 )
+                await self._remember_missing_link(booking=booking, role="client", meeting_url=meeting_url)
                 await self.notification_state_controller.mark_notified(
                     room=f"{booking.uid}{booking.client.email}",
                     ttl_seconds=BOOKING_REMINDER_TTL_SECONDS,
@@ -134,7 +140,19 @@ class BookingController:
             trigger_event=booking_event.trigger_event,
             meeting_url=links.client_url,
         )
+        await self._remember_missing_link(booking=booking, role="organizer", meeting_url=links.organizer_url)
+        await self._remember_missing_link(booking=booking, role="client", meeting_url=links.client_url)
         return None
+
+    async def _remember_missing_link(self, *, booking: BookingDTO, role: str, meeting_url: str | None) -> None:
+        """Mark a participant told that the link comes later, so the repair job sends it once the meeting exists."""
+        if meeting_url:
+            return
+        await self.notification_state_controller.mark_notified(
+            room=meeting_link_room(booking_uid=booking.uid, role=role),
+            ttl_seconds=meeting_link_ttl_seconds(booking),
+            key=MEETING_LINK_PENDING_KEY,
+        )
 
     async def _ensure_meeting(self, *, booking: BookingDTO, is_update_url_data: bool) -> MeetingLinksDTO:
         """Create or move the meeting; a failure must not stop notifications, the repair job finishes it later."""
@@ -214,6 +232,7 @@ class BookingController:
             trigger_event=TriggerEvent.BOOKING_CREATED,
             meeting_url=meeting_url,
         )
+        await self._remember_missing_link(booking=booking, role="organizer", meeting_url=meeting_url)
 
     async def _handle_cancelled(self, booking_event: BookingEventDTO) -> None:
         booking = await self.db.get_booking(booking_event.payload.uid)
