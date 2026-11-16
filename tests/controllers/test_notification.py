@@ -220,3 +220,38 @@ class TestNotifyAdminsDelivery:
 
     async def test_not_delivered_without_admin_chats(self) -> None:
         assert await self.controller(AsyncMock(), []).notify_admins("alert") is False
+
+
+class TestTelegramMeetingLink:
+    @pytest.mark.parametrize(
+        "trigger_event",
+        [TriggerEvent.BOOKING_CREATED, TriggerEvent.BOOKING_RESCHEDULED, TriggerEvent.MEET_CLIENT_JOINED],
+    )
+    def test_without_meeting_link_says_it_comes_later(
+        self,
+        notification_controller: NotificationController,
+        trigger_event: TriggerEvent,
+    ) -> None:
+        booking = make_booking(previous_booking=make_booking())
+
+        text = notification_controller._get_telegram_notification_text(  # noqa: SLF001
+            booking=booking,
+            time_zone="Europe/Moscow",
+            meeting_url=None,
+            trigger_event=trigger_event,
+        )
+
+        assert text is not None
+        assert "None" not in text
+        assert "Ссылка на встречу появится позже" in text
+
+    def test_with_meeting_link_keeps_the_link(self, notification_controller: NotificationController) -> None:
+        text = notification_controller._get_telegram_notification_text(  # noqa: SLF001
+            booking=make_booking(),
+            time_zone="Europe/Moscow",
+            meeting_url="https://meet.example/abc",
+            trigger_event=TriggerEvent.BOOKING_CREATED,
+        )
+
+        assert text is not None
+        assert '<a href="https://meet.example/abc">Ссылка на встречу</a>' in text

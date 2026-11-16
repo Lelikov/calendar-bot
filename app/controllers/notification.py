@@ -169,6 +169,12 @@ class NotificationController(INotificationController):
         previous_start_time = booking.previous_booking.start_time if booking.previous_booking else None
         organizer_time = self._get_participant_time(participant_tz_str=time_zone, start_time=start_time)
 
+        # No meeting yet (e.g. no free Zoom host): the repair job makes it later, the admins already know.
+        meeting_link = (
+            f'🔗 <a href="{meeting_url}">Ссылка на встречу</a>'
+            if meeting_url
+            else "🔗 Ссылка на встречу появится позже"
+        )
         messages = {}
 
         if trigger_event == TriggerEvent.BOOKING_CREATED:
@@ -177,7 +183,7 @@ class NotificationController(INotificationController):
 📅 <b>Время начала:</b> {organizer_time}
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
 
-🔗 <a href="{meeting_url}">Ссылка на встречу</a>
+{meeting_link}
 👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
 
         if trigger_event == TriggerEvent.BOOKING_RESCHEDULED:
@@ -188,7 +194,7 @@ class NotificationController(INotificationController):
 📅 <b>Новое время начала:</b> {organizer_time}
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
 
-🔗 <a href="{meeting_url}">Ссылка на встречу</a>
+{meeting_link}
 👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
 
         if trigger_event == TriggerEvent.BOOKING_CANCELLED:
@@ -202,7 +208,7 @@ class NotificationController(INotificationController):
             messages[TriggerEvent.MEET_CLIENT_JOINED] = f"""🏃<b>Клиент зашел на встречу</b>
 
 📅 <b>Время начала:</b> {organizer_time}
-🔗 <a href="{meeting_url}">Ссылка на встречу</a>
+{meeting_link}
 👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>
 
 ⚠️ Если после этого сообщения вы не видите клиента, обновите страницу встречи в браузере и подключитесь снова ⚠️

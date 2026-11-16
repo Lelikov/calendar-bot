@@ -1,3 +1,4 @@
+import hashlib
 import html
 import json
 from dataclasses import replace
@@ -8,7 +9,7 @@ import structlog
 
 from app.controllers.locks import LockTimeoutError, hold_booking_locks
 from app.controllers.meeting import ACCEPTED_BOOKING_STATUS, end_and_delete, meeting_window, queue_deletion
-from app.dtos import CleanupActionDTO, ZoomMeetingDTO, ZoomMeetingStatus
+from app.dtos import CleanupActionDTO, ZoomLicenseLimitDTO, ZoomMeetingDTO, ZoomMeetingStatus
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.cache import ICacheController
 from app.interfaces.meeting import IMeetingController, IMeetingSchedulerController, INotificationStateController
@@ -32,9 +33,27 @@ URGENT_REPAIR_BEFORE_START = timedelta(hours=1)
 CLOSE_ALERT_KEY = "zoom_close_alert"
 CLEANUP_ALERT_KEY = "zoom_cleanup_alert"
 REPAIR_ALERT_KEY = "zoom_repair_alert"
+LICENSE_CONFIG_ALERT_KEY = "zoom_license_config_alert"
 ALERT_TTL_SECONDS = 24 * 60 * 60
 # Restored meetings whose admin alert was not delivered yet, as a JSON list of booking uids.
 UNANNOUNCED_REPAIRS_CACHE_KEY = "zoom:unannounced_repairs"
+
+
+def license_config_problem(*, limits: list[ZoomLicenseLimitDTO], hosts: int) -> str | None:
+    """Describe why Cal.com's Zoom license limit cannot keep bookings within our hosts, or None when it can.
+
+    Cal.com counts licenses per team, while the hosts are shared by all bookings: the team limits must add up to
+    no more than the hosts.
+    """
+    if not limits:
+        return "ни у одного типа события не включён учёт лицензий, Cal.com не ограничивает брони"
+    unlimited = [html.escape(limit.team_slug) for limit in limits if limit.limit is None]
+    if unlimited:
+        return f"у команд {', '.join(unlimited)} не задан zoomLicenseLimit, их брони не ограничены"
+    total = sum(limit.limit or 0 for limit in limits)
+    if total > hosts:
+        return f"сумма лимитов команд ({total}) больше числа хостов Zoom ({hosts})"
+    return None
 
 
 def _is_published(row: ZoomMeetingDTO | None) -> bool:
@@ -82,8 +101,28 @@ class MeetingSchedulerController(IMeetingSchedulerController):
                 result[name] = await part(now)
             except Exception:
                 logger.exception(f"Meeting scheduler step {name} failed")
+        try:
+            await self._check_license_config()
+        except Exception:
+            logger.exception("Zoom license limit check failed")
         logger.info(f"Meeting scheduler tick done: {result}")
         return result
+
+    async def _check_license_config(self) -> None:
+        """Cal.com's license limit is the first guard against more meetings than hosts; tell when it cannot hold."""
+        limits = await self.booking_db.get_zoom_license_limits()
+        problem = license_config_problem(limits=limits, hosts=len(self.settings.zoom_host_user_ids))
+        if problem is None:
+            return
+        logger.error(f"Zoom license limit in Cal.com cannot hold: {problem}")
+        # Keyed by the problem itself, so a different one is reported at once instead of after a day.
+        digest = hashlib.sha256(problem.encode()).hexdigest()[:16]
+        await self._alert_once(
+            room=f"license_config:{digest}",
+            key=LICENSE_CONFIG_ALERT_KEY,
+            text=f"Лимит лицензий Zoom в Cal.com не защищает от лишних броней: {problem}. "
+            f"Хостов Zoom у бота: {len(self.settings.zoom_host_user_ids)}",
+        )
 
     async def _close_due(self, now: datetime) -> int:
         closed = 0

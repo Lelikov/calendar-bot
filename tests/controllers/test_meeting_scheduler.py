@@ -12,10 +12,19 @@ from fastapi.testclient import TestClient
 from app.clients.zoom_client.exceptions import ZoomError
 from app.controllers.meet_notification_state import NotificationStateController
 from app.controllers.meeting import CLIENT_EXTERNAL_ID_PREFIX, MeetingController
-from app.controllers.meeting_scheduler import MeetingSchedulerController
+from app.controllers.meeting_scheduler import MeetingSchedulerController, license_config_problem
 from app.controllers.notification import NotificationController
 from app.controllers.zoom_migration import migrate_bookings
-from app.dtos import BookingDTO, CleanupActionDTO, CleanupKind, ZoomMeetingDTO, ZoomMeetingStatus, ZoomRegistrantDTO
+from app.dtos import (
+    BookingDTO,
+    CleanupActionDTO,
+    CleanupKind,
+    EventTypeLicenseDTO,
+    ZoomLicenseLimitDTO,
+    ZoomMeetingDTO,
+    ZoomMeetingStatus,
+    ZoomRegistrantDTO,
+)
 from app.interfaces.meeting import IMeetingSchedulerController
 from app.routes import root_router
 from app.settings import Settings
@@ -73,6 +82,14 @@ class Env:
         self.bookings: dict[str, BookingDTO] = {}
         self.booking_db = AsyncMock()
         self.booking_db.get_booking.side_effect = self.bookings.get
+        self.booking_db.get_zoom_license_limits.return_value = [ZoomLicenseLimitDTO(team_slug="zhivaya", limit=3)]
+        self.booking_db.get_event_type_license.return_value = EventTypeLicenseDTO(
+            event_type_id=100,
+            slug="consultation",
+            uses_zoom_license=True,
+            team_slug="zhivaya",
+            team_limit=3,
+        )
         self.meeting_controller = MeetingController(
             booking_db=self.booking_db,
             zoom_db=self.zoom_db,
@@ -700,3 +717,60 @@ async def test_scheduler_preserves_manual_migration_exclusion(env: Env) -> None:
     assert env.shortener.links == links_before
     assert env.zoom_db.rows[1].status == ZoomMeetingStatus.MANUAL
     assert env.admin_alerts() == []
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        ([ZoomLicenseLimitDTO(team_slug="zhivaya", limit=3)], None),
+        ([ZoomLicenseLimitDTO(team_slug="zhivaya", limit=2)], None),
+        ([], "ни у одного типа события"),
+        ([ZoomLicenseLimitDTO(team_slug="zhivaya", limit=None)], "у команд zhivaya не задан"),
+        (
+            [ZoomLicenseLimitDTO(team_slug="zhivaya", limit=2), ZoomLicenseLimitDTO(team_slug="other", limit=2)],
+            "сумма лимитов команд (4) больше числа хостов Zoom (3)",
+        ),
+    ],
+)
+def test_license_config_problem(limits: list[ZoomLicenseLimitDTO], expected: str | None) -> None:
+    problem = license_config_problem(limits=limits, hosts=3)
+
+    if expected is None:
+        assert problem is None
+        return
+    assert problem is not None
+    assert expected in problem
+
+
+async def test_tick_alerts_about_license_config_once(env: Env) -> None:
+    env.booking_db.get_zoom_license_limits.return_value = [ZoomLicenseLimitDTO(team_slug="zhivaya", limit=5)]
+
+    first = await env.scheduler.tick(now=at(10, 0))
+    await env.scheduler.tick(now=at(10, 1))
+
+    assert first == {"closed": 0, "cleaned": 0, "repaired": 0}
+    alerts = env.admin_alerts()
+    assert len(alerts) == 1
+    assert "сумма лимитов команд (5) больше числа хостов Zoom (3)" in alerts[0]
+
+
+async def test_tick_alerts_again_when_license_problem_changes(env: Env) -> None:
+    env.booking_db.get_zoom_license_limits.return_value = [ZoomLicenseLimitDTO(team_slug="zhivaya", limit=5)]
+    await env.scheduler.tick(now=at(10, 0))
+    env.booking_db.get_zoom_license_limits.return_value = []
+
+    await env.scheduler.tick(now=at(10, 1))
+
+    assert len(env.admin_alerts()) == 2
+
+
+async def test_tick_without_license_problem_does_not_alert(env: Env) -> None:
+    await env.scheduler.tick(now=at(10, 0))
+
+    env.notifications.notify_admins.assert_not_awaited()
+
+
+async def test_failed_license_check_does_not_break_tick(env: Env) -> None:
+    env.booking_db.get_zoom_license_limits.side_effect = RuntimeError("db down")
+
+    assert await env.scheduler.tick(now=at(10, 0)) == {"closed": 0, "cleaned": 0, "repaired": 0}

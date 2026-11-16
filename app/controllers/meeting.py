@@ -1,3 +1,4 @@
+import html
 from asyncio import sleep
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -53,6 +54,8 @@ NO_HOST_ALERT_KEY = "zoom_no_host_alert"
 NO_HOST_ALERT_TTL_SECONDS = 24 * 60 * 60
 MANUAL_ALERT_KEY = "zoom_manual_alert"
 MANUAL_ALERT_TTL_SECONDS = 30 * 24 * 60 * 60
+UNPROTECTED_ALERT_KEY = "zoom_unprotected_alert"
+UNPROTECTED_ALERT_TTL_SECONDS = 7 * 24 * 60 * 60
 
 NO_LINKS = MeetingLinksDTO(organizer_url=None, client_url=None)
 ACCEPTED_BOOKING_STATUS = "accepted"
@@ -540,6 +543,11 @@ class MeetingController(IMeetingController):
 
     async def _reserve(self, booking: BookingDTO) -> ZoomMeetingDTO | None:
         """Pick a host and write the pending row; no Zoom calls under the allocation lock."""
+        try:
+            await self._warn_if_unprotected(booking)
+        # Only a warning: whatever breaks here, the meeting is still made.
+        except Exception:
+            logger.exception(f"Could not check the Zoom license limit of booking {booking.uid}")
         window_start, window_end = meeting_window(booking.start_time)
         async with hold_lock(self.cache, key=HOST_ALLOCATION_LOCK_KEY, ttl_seconds=HOST_ALLOCATION_LOCK_TTL_SECONDS):
             # Widened by the recent gap so pick_host also sees meetings that have just ended.
@@ -559,6 +567,37 @@ class MeetingController(IMeetingController):
                 )
         await self._alert_no_host(booking)
         return None
+
+    async def _warn_if_unprotected(self, booking: BookingDTO) -> None:
+        """Alert once a week per event type whose bookings Cal.com does not count against Zoom licenses.
+
+        Cal.com hides a slot and refuses a booking only for event types that use a license, within a team that has
+        a limit. Any other booking still takes one of our hosts and can leave a counted one without a meeting.
+        """
+        event_type = (
+            await self.booking_db.get_event_type_license(booking.event_type_id)
+            if booking.event_type_id is not None
+            else None
+        )
+        if event_type is not None and event_type.uses_zoom_license and event_type.team_limit is not None:
+            return
+        name = event_type.slug if event_type else "неизвестен"
+        room = f"event_type:{booking.event_type_id}"
+        logger.warning(f"Booking {booking.uid} of event type {booking.event_type_id} is not limited by Zoom licenses")
+        if await self.notification_state_controller.was_notified(room, key=UNPROTECTED_ALERT_KEY):
+            return
+        delivered = await self.notification_controller.notify_admins(
+            f"Тип события «{html.escape(name)}» (id {booking.event_type_id}, бронь {booking.uid}) не ограничен "
+            f"лицензиями Zoom в Cal.com: его брони занимают хост, но Cal.com их не считает и может пропустить "
+            f"лишнюю бронь. Включите типу события usesZoomLicense и задайте команде zoomLicenseLimit",
+        )
+        if not delivered:
+            return
+        await self.notification_state_controller.mark_notified(
+            room,
+            ttl_seconds=UNPROTECTED_ALERT_TTL_SECONDS,
+            key=UNPROTECTED_ALERT_KEY,
+        )
 
     async def _alert_no_host(self, booking: BookingDTO) -> None:
         """Alert once per booking: the repair job tries it again every minute until its window ends."""

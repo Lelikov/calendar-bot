@@ -236,6 +236,23 @@ class CleanupActionDTO:
 
 
 @dataclass(frozen=True, slots=True)
+class ZoomLicenseLimitDTO:
+    """A Cal.com team whose bookings are counted against Zoom licenses; limit is None when it is not set."""
+
+    team_slug: str
+    limit: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class EventTypeLicenseDTO:
+    event_type_id: int
+    slug: str
+    uses_zoom_license: bool
+    team_slug: str | None
+    team_limit: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class HostWindowDTO:
     booking_uid: str
     host_user_id: str

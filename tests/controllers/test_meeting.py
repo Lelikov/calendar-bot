@@ -20,6 +20,7 @@ from app.controllers.meeting import (
 from app.dtos import (
     CleanupActionDTO,
     CleanupKind,
+    EventTypeLicenseDTO,
     HostWindowDTO,
     MeetingLinksDTO,
     ZoomMeetingDTO,
@@ -50,6 +51,15 @@ def booking_at(start: datetime = START, **overrides: Any) -> Any:
     return make_booking(**defaults)
 
 
+PROTECTED_EVENT_TYPE = EventTypeLicenseDTO(
+    event_type_id=100,
+    slug="consultation",
+    uses_zoom_license=True,
+    team_slug="zhivaya",
+    team_limit=3,
+)
+
+
 class Env:
     def __init__(self) -> None:
         self.zoom_db = FakeZoomMeetingDb()
@@ -59,6 +69,7 @@ class Env:
         self.notifications = AsyncMock()
         self.booking_db = AsyncMock()
         self.booking_db.get_booking.return_value = make_booking(metadata={"cal": "data"})
+        self.booking_db.get_event_type_license.return_value = PROTECTED_EVENT_TYPE
         self.controller = MeetingController(
             booking_db=self.booking_db,
             zoom_db=self.zoom_db,
@@ -1337,3 +1348,56 @@ async def test_end_and_delete_does_not_wait_when_end_failed() -> None:
         await end_and_delete(zoom_client, zoom_meeting_id=555)
 
     assert [name for name, _ in zoom_client.calls].count("delete_meeting") == 1
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        None,
+        dataclasses.replace(PROTECTED_EVENT_TYPE, uses_zoom_license=False),
+        dataclasses.replace(PROTECTED_EVENT_TYPE, team_slug=None, team_limit=None),
+        dataclasses.replace(PROTECTED_EVENT_TYPE, team_limit=None),
+    ],
+    ids=["unknown", "not-using-license", "no-team", "team-without-limit"],
+)
+async def test_meeting_for_event_type_not_limited_by_licenses_alerts_once(
+    env: Env,
+    event_type: EventTypeLicenseDTO | None,
+) -> None:
+    env.booking_db.get_event_type_license.return_value = event_type
+
+    await env.controller.create_meeting(booking=booking_at())
+    await env.controller.create_meeting(booking=booking_at(uid="other-uid"))
+
+    alerts = [call.args[0] for call in env.notifications.notify_admins.await_args_list]
+    assert len(alerts) == 1
+    assert "id 100" in alerts[0]
+    assert "usesZoomLicense" in alerts[0]
+    # A warning only: the meetings are made all the same.
+    assert len(env.zoom_client.created) == 2
+
+
+async def test_meeting_for_event_type_limited_by_licenses_does_not_alert(env: Env) -> None:
+    await env.controller.create_meeting(booking=booking_at())
+
+    env.notifications.notify_admins.assert_not_awaited()
+    env.booking_db.get_event_type_license.assert_awaited_once_with(100)
+
+
+async def test_failed_license_check_does_not_stop_the_meeting(env: Env) -> None:
+    env.booking_db.get_event_type_license.side_effect = RuntimeError("db down")
+
+    links = await env.controller.create_meeting(booking=booking_at())
+
+    assert links.organizer_url is not None
+    assert env.zoom_client.created
+
+
+async def test_undelivered_unprotected_alert_is_sent_again(env: Env) -> None:
+    env.booking_db.get_event_type_license.return_value = None
+    env.notifications.notify_admins.side_effect = [False, True]
+
+    await env.controller.create_meeting(booking=booking_at())
+    await env.controller.create_meeting(booking=booking_at(uid="other-uid"))
+
+    assert env.notifications.notify_admins.await_count == 2

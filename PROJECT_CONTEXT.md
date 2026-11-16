@@ -39,7 +39,8 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
   - Validates Telegram secret token, forwards update to Aiogram dispatcher.
 - `POST /meeting/tick`
   - Protected by `admin-api-token` header; called by a minute cron.
-  - Runs `MeetingSchedulerController.tick`: closes meetings, cleans up, repairs.
+  - Runs `MeetingSchedulerController.tick`: closes meetings, cleans up, repairs, and checks that Cal.com's Zoom
+    license limits (`Team.zoomLicenseLimit`, `EventType.usesZoomLicense`) fit the configured hosts.
 - `POST /webhook/zoom`
   - Validates Zoom signature (`x-zm-signature`, HMAC-SHA256 with the webhook secret token) and answers the
     `endpoint.url_validation` challenge; malformed payloads are acknowledged.

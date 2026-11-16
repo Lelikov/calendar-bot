@@ -55,6 +55,7 @@ def make_booking(**overrides: Any) -> BookingDTO:
         "status": "accepted",
         "title": "Consultation",
         "uid": "booking-uid",
+        "event_type_id": 100,
         "client": BookingClientDTO(name="Client", email="client@example.test", time_zone="Europe/Moscow"),
     }
     defaults.update(overrides)

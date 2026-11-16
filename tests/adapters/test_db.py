@@ -2,6 +2,7 @@ import datetime
 from typing import Any
 
 from app.adapters.db import BookingDatabaseAdapter
+from app.dtos import EventTypeLicenseDTO, ZoomLicenseLimitDTO
 from tests.fakes import FakeSqlExecutor
 
 
@@ -124,3 +125,50 @@ class TestGetBookings:
         assert social.event_type_parent_id is None
         assert social.user is not None
         assert social.user.username is None
+
+
+class TestZoomLicense:
+    async def test_reads_team_limits(self) -> None:
+        sql = FakeSqlExecutor(
+            fetch_all_result=[
+                {"team_slug": "zhivaya", "license_limit": 3},
+                {"team_slug": "other", "license_limit": None},
+            ],
+        )
+
+        limits = await BookingDatabaseAdapter(sql).get_zoom_license_limits()
+
+        assert limits == [
+            ZoomLicenseLimitDTO(team_slug="zhivaya", limit=3),
+            ZoomLicenseLimitDTO(team_slug="other", limit=None),
+        ]
+        query, _ = sql.fetch_all_calls[0]
+        assert '"zoomLicenseLimit"' in query
+        assert '"usesZoomLicense"' in query
+
+    async def test_reads_event_type_license(self) -> None:
+        sql = FakeSqlExecutor(
+            fetch_one_result={
+                "id": 36,
+                "slug": "test",
+                "uses_zoom_license": True,
+                "team_slug": "zhivaya",
+                "team_limit": 1,
+            },
+        )
+
+        event_type = await BookingDatabaseAdapter(sql).get_event_type_license(36)
+
+        assert event_type == EventTypeLicenseDTO(
+            event_type_id=36,
+            slug="test",
+            uses_zoom_license=True,
+            team_slug="zhivaya",
+            team_limit=1,
+        )
+        assert sql.fetch_one_calls[0][1] == {"event_type_id": 36}
+
+    async def test_missing_event_type_is_none(self) -> None:
+        sql = FakeSqlExecutor(fetch_one_result=None)
+
+        assert await BookingDatabaseAdapter(sql).get_event_type_license(36) is None
