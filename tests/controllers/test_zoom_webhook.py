@@ -1,6 +1,9 @@
+import dataclasses
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
+
+import pytest
 
 from app.controllers.meeting_log import MeetingLogController
 from app.controllers.zoom_webhook import ZoomWebhookController
@@ -188,3 +191,23 @@ async def test_unknown_meeting_event_is_still_logged() -> None:
         None,
         123,
     )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"payload": {"object": {"participant": ["not", "a", "dict"]}}},
+        {"payload": {"object": "not a dict"}},
+        {"payload": None},
+        {"payload": {"object": {"participant": {"leave_reason": {"nested": True}}}}},
+    ],
+)
+async def test_malformed_raw_payload_does_not_break_the_event(raw: dict[str, Any]) -> None:
+    s = Setup()
+    event = dataclasses.replace(make_event({"registrant_id": "reg-cl", "participant_uuid": "p1"}), raw=raw)
+
+    await s.controller.handle_event(event)
+
+    [entry] = s.log_db.entries
+    assert "leave_reason" not in entry.data
+    s.notifications.notify_organizer_telegram.assert_awaited_once()

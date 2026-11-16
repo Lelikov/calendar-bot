@@ -30,6 +30,18 @@ LOG_KINDS = {
 }
 
 
+def _raw_leave_reason(raw: object) -> str | None:
+    """leave_reason is only in the raw payload; its shape is not validated, and logging must not break the event."""
+    for key in ("payload", "object", "participant"):
+        if not isinstance(raw, dict):
+            return None
+        raw = raw.get(key)
+    if not isinstance(raw, dict):
+        return None
+    reason = raw.get("leave_reason")
+    return reason if isinstance(reason, str) else None
+
+
 class ZoomWebhookController(IZoomWebhookController):
     def __init__(
         self,
@@ -70,12 +82,11 @@ class ZoomWebhookController(IZoomWebhookController):
         dedup_key = (
             f"webhook:{event.event}:{event.meeting_uuid}:{participant_uuid or ''}:{event.event_time.isoformat()}"
         )
-        participant_data = event.raw.get("payload", {}).get("object", {}).get("participant") or {}
         data = {
             "user_name": participant.user_name if participant else None,
             "email": participant.email if participant else None,
             "registrant_id": participant.registrant_id if participant else None,
-            "leave_reason": participant_data.get("leave_reason"),
+            "leave_reason": _raw_leave_reason(event.raw),
         }
         await self.meeting_log.record(
             MeetingLogEntryDTO(
