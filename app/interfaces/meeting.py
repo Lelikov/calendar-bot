@@ -40,6 +40,7 @@ class IMeetingLogController(Protocol):
         booking_uid: str,
         meeting: ZoomMeetingDTO | None = None,
         data: dict | None = None,
+        repeat_key: str | None = None,
     ) -> bool: ...
 
     async def record(self, entry: MeetingLogEntryDTO) -> bool: ...

@@ -113,10 +113,15 @@
 | `kind` | Источник | `dedup_key` | `data` |
 |---|---|---|---|
 | `meeting_created`, `meeting_moved`, `meeting_recreated`, `links_published`, `organizer_reassigned`, `meeting_cancelled`, `meeting_closed`, `meeting_deleted`, `marked_manual`, `late_link_sent` | бот | `NULL` | хост, окно, ID встречи, короткие ссылки (без токенов Zoom), новый uid при переносе и т.п. |
-| `no_free_host`, `zoom_error`, `shortener_error`, `close_failed` | бот | `NULL` | текст ошибки, шаг |
+| `no_free_host`, `zoom_error`, `close_failed` | бот | `NULL` | текст ошибки, шаг |
+| `shortener_error` | бот | `shortener_error:{meeting_row_id}:{version}:{external_id}:{step}:{sha256(ошибки)[:16]}` | `step` (`get`/`create`/`update`), `external_id`, `error` (для `get`), `count`, `last_at` |
 | `meeting_started`, `meeting_ended`, `participant_joined`, `participant_left` | вебхук | `webhook:{event}:{meeting_uuid}:{participant_uuid}:{event_ts}` (тот же состав, что у уникального индекса `zoom_participant_event`) | имя, email, `registrant_id`, `leave_reason` если есть |
 | `connection` | Dashboard | `connection:{meeting_uuid}:{participant_uuid}:{user_id}` | устройство, клиент, ОС/браузер, `device_name`, город, `network_type`, `connection_type`, дата-центр, IP, `health`, `join_time`, `leave_time`, `leave_reason` |
 | `qos` | Dashboard | `qos:{meeting_uuid}:{participant_uuid}:{user_id}:{минута}` | см. «Нормализация QoS» |
+
+`shortener_error` пишется с подсчётом повторов: повтор той же ошибки (джоба ремонта ретраит каждую минуту, пока
+Shortify лежит) не создаёт новую запись, а оставляет `occurred_at` первой, увеличивает `data.count` и обновляет
+`data.last_at`. Версия строки в ключе меняется после успешной публикации, поэтому следующий сбой — новая запись.
 
 `connection` и `qos` пишутся **upsert'ом** по `dedup_key`: живой опрос каждую минуту перезаписывает ту же точку, а
 финальный сбор — более полной версией. `occurred_at` у `connection` — `join_time`.

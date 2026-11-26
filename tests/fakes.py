@@ -293,9 +293,15 @@ class FakeMeetingLogDb:
         if entry.dedup_key is not None:
             for index, item in enumerate(self.entries):
                 if item.dedup_key == entry.dedup_key:
-                    self.entries[index] = entry
+                    self.entries[index] = self._counted(item, entry) if entry.count_repeats else entry
                     return
         self.entries.append(entry)
+
+    @staticmethod
+    def _counted(item: MeetingLogEntryDTO, repeat: MeetingLogEntryDTO) -> MeetingLogEntryDTO:
+        # Like COUNT_ON_CONFLICT: the first entry stays, only data.count and data.last_at move on.
+        data = {**item.data, "count": item.data.get("count", 1) + 1, "last_at": repeat.data.get("last_at")}
+        return replace(item, data=data)
 
     def _newest_owned(self, zoom_meeting_id: int) -> MeetingLogEntryDTO | None:
         # Like ORDER BY occurred_at DESC, id DESC: insertion order stands in for id.

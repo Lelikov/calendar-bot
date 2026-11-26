@@ -335,6 +335,8 @@ class MeetingLogEntryDTO:
     participant_user_id: str | None = None
     dedup_key: str | None = None
     data: dict = field(default_factory=dict)
+    # With a dedup_key: a repeat keeps the first occurred_at and only bumps data.count and data.last_at.
+    count_repeats: bool = False
 
 
 @dataclass(frozen=True, slots=True)

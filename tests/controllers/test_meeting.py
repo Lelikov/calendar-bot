@@ -1421,6 +1421,51 @@ async def test_create_logs_created_and_published(env: Env) -> None:
     assert not any("tk=" in str(value) for entry in env.log_db.entries for value in entry.data.values())
 
 
+async def test_failed_short_link_create_is_logged(env: Env) -> None:
+    env.shortener.failing_ids.add("client_booking-uid")
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    assert env.log_kinds() == ["meeting_created", "shortener_error"]
+    error = env.log_db.entries[1]
+    assert error.data["step"] == "create"
+    assert error.data["external_id"] == "client_booking-uid"
+    assert error.data["count"] == 1
+    assert error.meeting_row_id is not None
+
+
+async def test_repeated_short_link_failure_is_one_entry_counting_retries(env: Env) -> None:
+    env.shortener.failing_ids.add("client_booking-uid")
+
+    for _ in range(3):
+        await env.controller.create_meeting(booking=booking_at())
+
+    assert env.log_kinds() == ["meeting_created", "shortener_error"]
+    assert env.log_db.entries[1].data["count"] == 3
+
+
+async def test_short_link_failure_at_another_step_is_a_new_entry(env: Env) -> None:
+    env.shortener.failing_ids.add("client_booking-uid")
+    await env.controller.create_meeting(booking=booking_at())
+    env.shortener.failing_gets.add("client_booking-uid")
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    errors = [entry.data for entry in env.log_db.entries if entry.kind == "shortener_error"]
+    assert [(error["step"], error["count"]) for error in errors] == [("create", 1), ("get", 1)]
+    assert errors[1]["error"] == "Shortify is unavailable for client_booking-uid"
+
+
+async def test_failed_short_link_update_is_logged(env: Env) -> None:
+    await add_links(env, "booking-uid")
+    env.shortener.failing_ids.add("booking-uid")
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    errors = [entry.data for entry in env.log_db.entries if entry.kind == "shortener_error"]
+    assert [(error["step"], error["external_id"]) for error in errors] == [("update", "booking-uid")]
+
+
 async def test_reschedule_logs_move(env: Env) -> None:
     env.zoom_db.add(make_row(booking_uid="old-uid"))
     await add_links(env, "old-uid")

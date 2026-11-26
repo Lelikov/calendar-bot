@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from structlog.testing import capture_logs
 
 from app.controllers.meeting_log import MeetingLogController
@@ -214,3 +215,44 @@ async def test_fake_find_owner_takes_newest_by_insertion_on_equal_time() -> None
     ]
 
     assert await log_db.find_owner(555) == (2, "new")
+
+
+class SteppingClock:
+    """datetime stand-in whose now() moves a minute forward on every call, like repair job retries."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def now(self, tz: object = None) -> datetime:  # noqa: ARG002
+        self.calls += 1
+        return NOW + timedelta(minutes=self.calls - 1)
+
+
+async def test_repeated_entry_keeps_first_time_and_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.controllers.meeting_log.datetime", SteppingClock())
+    controller, log_db, _ = make_controller()
+
+    for _ in range(3):
+        written = await controller.record_bot(
+            kind="shortener_error",
+            booking_uid="booking-uid",
+            meeting=make_row(),
+            data={"step": "create"},
+            repeat_key="7:0:booking-uid:create:x",
+        )
+        assert written
+
+    (entry,) = log_db.entries
+    assert entry.occurred_at == NOW
+    assert entry.dedup_key == "shortener_error:7:0:booking-uid:create:x"
+    assert entry.data == {"step": "create", "count": 3, "last_at": (NOW + timedelta(minutes=2)).isoformat()}
+
+
+async def test_repeat_with_another_key_is_a_new_entry() -> None:
+    controller, log_db, _ = make_controller()
+
+    await controller.record_bot(kind="shortener_error", booking_uid="b", data={"step": "create"}, repeat_key="a")
+    await controller.record_bot(kind="shortener_error", booking_uid="b", data={"step": "update"}, repeat_key="b")
+
+    assert [entry.data["step"] for entry in log_db.entries] == ["create", "update"]
+    assert [entry.data["count"] for entry in log_db.entries] == [1, 1]

@@ -11,6 +11,32 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
+REPLACE_ON_CONFLICT = """
+    ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO UPDATE
+    SET occurred_at    = EXCLUDED.occurred_at,
+        data           = EXCLUDED.data,
+        role           = EXCLUDED.role,
+        -- A later write that could not find the owner must not erase the one already known.
+        booking_uid    = COALESCE(EXCLUDED.booking_uid, zoom_meeting_log.booking_uid),
+        meeting_row_id = COALESCE(EXCLUDED.meeting_row_id, zoom_meeting_log.meeting_row_id),
+        updated_at     = now()
+    """
+
+COUNT_ON_CONFLICT = """
+    ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO UPDATE
+    SET data       = zoom_meeting_log.data || jsonb_build_object(
+            'count', COALESCE((zoom_meeting_log.data ->> 'count')::int, 1) + 1,
+            'last_at', EXCLUDED.data -> 'last_at'),
+        updated_at = now()
+    """
+
+
+def _upsert_clause(entry: MeetingLogEntryDTO) -> str:
+    if entry.dedup_key is None:
+        return ""
+    return COUNT_ON_CONFLICT if entry.count_repeats else REPLACE_ON_CONFLICT
+
+
 class ZoomMeetingLogDatabaseAdapter(IMeetingLogDatabaseAdapter):
     """Storage for the chronological log of Zoom meetings (see migrations/003_zoom_meeting_log.sql)."""
 
@@ -18,19 +44,12 @@ class ZoomMeetingLogDatabaseAdapter(IMeetingLogDatabaseAdapter):
         self.sql = sql
 
     async def add(self, entry: MeetingLogEntryDTO) -> None:
-        """Insert an entry; one with a dedup_key replaces the earlier entry that has the same key."""
-        upsert = ""
-        if entry.dedup_key is not None:
-            upsert = """
-                ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO UPDATE
-                SET occurred_at    = EXCLUDED.occurred_at,
-                    data           = EXCLUDED.data,
-                    role           = EXCLUDED.role,
-                    -- A later write that could not find the owner must not erase the one already known.
-                    booking_uid    = COALESCE(EXCLUDED.booking_uid, zoom_meeting_log.booking_uid),
-                    meeting_row_id = COALESCE(EXCLUDED.meeting_row_id, zoom_meeting_log.meeting_row_id),
-                    updated_at     = now()
-                """
+        """Insert an entry; one with a dedup_key replaces the earlier entry that has the same key.
+
+        With count_repeats the earlier entry stays as it was and only counts the repeat: a failure retried every
+        minute during an outage is one entry with its first time, the number of failures and the latest time.
+        """
+        upsert = _upsert_clause(entry)
         query = f"""
                 INSERT INTO zoom_meeting_log (meeting_row_id, booking_uid, zoom_meeting_id, meeting_uuid, occurred_at,
                                               source, kind, role, participant_uuid, participant_user_id, dedup_key,

@@ -50,6 +50,18 @@ async def test_add_with_dedup_key_upserts() -> None:
     assert "COALESCE(EXCLUDED.meeting_row_id, zoom_meeting_log.meeting_row_id)" in query
 
 
+async def test_add_counting_repeats_keeps_first_entry() -> None:
+    sql = FakeSqlExecutor()
+
+    await ZoomMeetingLogDatabaseAdapter(sql).add(_entry(dedup_key="k1", count_repeats=True))
+
+    query = " ".join(sql.execute_calls[0][0].split())
+    assert "ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO UPDATE" in query
+    assert "'count', COALESCE((zoom_meeting_log.data ->> 'count')::int, 1) + 1" in query
+    assert "'last_at', EXCLUDED.data -> 'last_at'" in query
+    assert "occurred_at = EXCLUDED.occurred_at" not in query
+
+
 async def test_find_owner_returns_newest_row() -> None:
     sql = FakeSqlExecutor(fetch_one_result={"meeting_row_id": 5, "booking_uid": "uid1"})
 

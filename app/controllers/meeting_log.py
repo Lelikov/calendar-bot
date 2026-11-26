@@ -28,19 +28,31 @@ class MeetingLogController(IMeetingLogController):
         booking_uid: str,
         meeting: ZoomMeetingDTO | None = None,
         data: dict | None = None,
+        repeat_key: str | None = None,
     ) -> bool:
-        try:
-            await self.log_db.add(
-                MeetingLogEntryDTO(
-                    occurred_at=datetime.now(UTC),
-                    source=MeetingLogSource.BOT,
-                    kind=kind,
-                    booking_uid=booking_uid,
-                    meeting_row_id=meeting.id if meeting else None,
-                    zoom_meeting_id=meeting.zoom_meeting_id if meeting else None,
-                    data=data or {},
-                ),
+        """Write a bot entry; with a repeat_key, entries of the same kind and key are one entry counting repeats.
+
+        A failure retried by the repair job every minute would otherwise bury the chronology under copies.
+        """
+        now = datetime.now(UTC)
+        entry = MeetingLogEntryDTO(
+            occurred_at=now,
+            source=MeetingLogSource.BOT,
+            kind=kind,
+            booking_uid=booking_uid,
+            meeting_row_id=meeting.id if meeting else None,
+            zoom_meeting_id=meeting.zoom_meeting_id if meeting else None,
+            data=data or {},
+        )
+        if repeat_key is not None:
+            entry = replace(
+                entry,
+                dedup_key=f"{kind}:{repeat_key}",
+                count_repeats=True,
+                data={**entry.data, "count": 1, "last_at": now.isoformat()},
             )
+        try:
+            await self.log_db.add(entry)
         except Exception:
             logger.exception(f"Failed to write meeting log entry {kind} for booking {booking_uid}")
             return False

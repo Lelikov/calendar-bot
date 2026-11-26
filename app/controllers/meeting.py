@@ -1,3 +1,4 @@
+import hashlib
 import html
 from asyncio import sleep
 from dataclasses import replace
@@ -931,11 +932,11 @@ class MeetingController(IMeetingController):
             except UrlShortenerError as error:
                 # Creating a link now could leave people with a dead one; the repair job publishes later.
                 logger.exception(f"Could not look up short link {existing_external_id}, it is not published")
-                await self.meeting_log.record_bot(
-                    kind="shortener_error",
-                    booking_uid=meeting.booking_uid,
+                await self._log_shortener_failure(
                     meeting=meeting,
-                    data={"error": str(error)},
+                    step="get",
+                    external_id=existing_external_id,
+                    error=str(error),
                 )
                 return None, False
             # Checked right before the write: the lookups above may outlast the booking lock.
@@ -949,6 +950,8 @@ class MeetingController(IMeetingController):
                     new_external_id=new_external_id,
                     old_external_id=existing_external_id,
                 )
+                if url is None:
+                    await self._log_shortener_failure(meeting=meeting, step="update", external_id=new_external_id)
                 return url, True
         url = await self.shortener.create_url(
             long_url=registrant.join_url,
@@ -956,7 +959,34 @@ class MeetingController(IMeetingController):
             not_before=not_before,
             external_id=new_external_id,
         )
+        if url is None:
+            await self._log_shortener_failure(meeting=meeting, step="create", external_id=new_external_id)
         return url, True
+
+    async def _log_shortener_failure(
+        self,
+        *,
+        meeting: ZoomMeetingDTO,
+        step: str,
+        external_id: str,
+        error: str | None = None,
+    ) -> None:
+        """Log which Shortify call failed, never the join url it carried; a failed write has no error text.
+
+        The repair job retries every minute during an outage, so the same failure is one entry counting repeats.
+        The row version is in the key: it changes once the links are published, so a later outage is a new entry.
+        """
+        data = {"step": step, "external_id": external_id}
+        if error is not None:
+            data["error"] = error
+        error_digest = hashlib.sha256((error or "").encode()).hexdigest()[:16]
+        await self.meeting_log.record_bot(
+            kind="shortener_error",
+            booking_uid=meeting.booking_uid,
+            meeting=meeting,
+            data=data,
+            repeat_key=f"{meeting.id}:{meeting.version}:{external_id}:{step}:{error_digest}",
+        )
 
     async def _read_published_links(self, *, booking: BookingDTO, meeting: ZoomMeetingDTO) -> MeetingLinksDTO:
         organizer_url = await self.get_meeting_url(booking)
