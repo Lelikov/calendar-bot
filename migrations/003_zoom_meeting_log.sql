@@ -40,3 +40,7 @@ CREATE INDEX IF NOT EXISTS zoom_meeting_log_booking_uid_idx
 -- Finding the owner and the sessions of a Zoom meeting by its Zoom id.
 CREATE INDEX IF NOT EXISTS zoom_meeting_log_zoom_meeting_kind_idx
     ON zoom_meeting_log (zoom_meeting_id, kind);
+
+-- The final Dashboard collection looks for meetings that ended recently, every minute.
+CREATE INDEX IF NOT EXISTS zoom_meeting_log_end_time_idx
+    ON zoom_meeting_log (occurred_at) WHERE kind IN ('meeting_ended', 'meeting_closed');

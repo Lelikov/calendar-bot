@@ -19,3 +19,7 @@ class ZoomNotFoundError(ZoomError):
 
 class ZoomMeetingInProgressError(ZoomError):
     """Zoom code 3002: a meeting in progress cannot be deleted, and right after "end" it still counts as one."""
+
+
+class ZoomBudgetExceededError(ZoomError):
+    """The caller's deadline passed before a Dashboard request: the rest is read on its next pass."""

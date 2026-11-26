@@ -201,6 +201,14 @@ class ZoomMeetingDatabaseAdapter(IZoomMeetingDatabaseAdapter):
                 """  # noqa: S608
         return await self._fetch_meetings(query, {"now": now})
 
+    async def get_in_window(self, *, now: datetime) -> list[ZoomMeetingDTO]:
+        query = f"""
+                SELECT {_COLUMNS} FROM zoom_meeting
+                WHERE status = 'scheduled' AND window_start <= :now AND window_end > :now
+                ORDER BY window_start
+                """  # noqa: S608
+        return await self._fetch_meetings(query, {"now": now})
+
     async def get_expired_pending(self, *, now: datetime) -> list[ZoomMeetingDTO]:
         """Pending rows whose window is over: the booking never got a meeting."""
         query = f"""

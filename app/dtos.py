@@ -344,3 +344,36 @@ class MeetingSessionDTO:
     zoom_meeting_id: int
     meeting_uuid: str | None
     ended_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingSessionEventDTO:
+    kind: str
+    meeting_uuid: str | None
+    occurred_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class DashboardTickDTO:
+    polled: int
+    collected: int
+
+
+@dataclass(frozen=True, slots=True)
+class DashboardConnectionDTO:
+    participant_uuid: str
+    user_id: str
+    registrant_id: str | None
+    user_name: str | None
+    email: str | None
+    join_time: datetime | None
+    leave_time: datetime | None
+    leave_reason: str | None
+    raw: dict
+
+
+@dataclass(frozen=True, slots=True)
+class DashboardQosDTO:
+    participant_uuid: str
+    user_id: str
+    points: tuple[dict, ...]

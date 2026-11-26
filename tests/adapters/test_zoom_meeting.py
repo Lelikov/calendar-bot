@@ -261,3 +261,14 @@ async def test_insert_without_host_does_not_overwrite_an_existing_row() -> None:
         )
         is None
     )
+
+
+async def test_get_in_window_selects_scheduled_rows_covering_now() -> None:
+    sql = FakeSqlExecutor(fetch_all_result=[_row()])
+
+    rows = await ZoomMeetingDatabaseAdapter(sql).get_in_window(now=START)
+
+    assert [row.zoom_meeting_id for row in rows] == [77]
+    query, values = sql.fetch_all_calls[-1]
+    assert "status = 'scheduled' AND window_start <= :now AND window_end > :now" in query
+    assert values == {"now": START}

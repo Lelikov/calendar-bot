@@ -12,7 +12,10 @@ logger = structlog.get_logger(__name__)
 
 
 class MeetingLogController(IMeetingLogController):
-    """Writes the meeting log; a logging failure must never break the flow that produced the event."""
+    """Writes the meeting log; a logging failure must never break the flow that produced the event.
+
+    Both methods return whether the entry was written, for the callers that must not count a lost entry as done.
+    """
 
     def __init__(self, log_db: IMeetingLogDatabaseAdapter, zoom_db: IZoomMeetingDatabaseAdapter) -> None:
         self.log_db = log_db
@@ -25,7 +28,7 @@ class MeetingLogController(IMeetingLogController):
         booking_uid: str,
         meeting: ZoomMeetingDTO | None = None,
         data: dict | None = None,
-    ) -> None:
+    ) -> bool:
         try:
             await self.log_db.add(
                 MeetingLogEntryDTO(
@@ -40,12 +43,16 @@ class MeetingLogController(IMeetingLogController):
             )
         except Exception:
             logger.exception(f"Failed to write meeting log entry {kind} for booking {booking_uid}")
+            return False
+        return True
 
-    async def record(self, entry: MeetingLogEntryDTO) -> None:
+    async def record(self, entry: MeetingLogEntryDTO) -> bool:
         try:
             await self.log_db.add(await self._with_owner(entry))
         except Exception:
             logger.exception(f"Failed to write meeting log entry {entry.kind} for meeting {entry.zoom_meeting_id}")
+            return False
+        return True
 
     async def _with_owner(self, entry: MeetingLogEntryDTO) -> MeetingLogEntryDTO:
         if entry.meeting_row_id is not None or entry.zoom_meeting_id is None:

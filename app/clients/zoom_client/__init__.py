@@ -1,6 +1,7 @@
 from .client import ZoomClient, fetch_access_token
 from .exceptions import (
     ZoomAuthenticationError,
+    ZoomBudgetExceededError,
     ZoomError,
     ZoomMeetingInProgressError,
     ZoomNotFoundError,
@@ -10,6 +11,7 @@ from .exceptions import (
 
 __all__ = [
     "ZoomAuthenticationError",
+    "ZoomBudgetExceededError",
     "ZoomClient",
     "ZoomError",
     "ZoomMeetingInProgressError",

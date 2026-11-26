@@ -1,14 +1,19 @@
 import asyncio
+import json
+from copy import deepcopy
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import niquests
 import pytest
+from structlog.testing import capture_logs
 
 from app.adapters.zoom import ZoomAdapter
 from app.clients.zoom_client import (
     ZoomAuthenticationError,
+    ZoomBudgetExceededError,
     ZoomClient,
     ZoomError,
     ZoomMeetingInProgressError,
@@ -62,8 +67,20 @@ class FakeSession:
         self.request_error: Exception | None = None
         self.token_error: Exception | None = None
 
-    async def request(self, *, method: str, url: str, json: Any = None, headers: Any = None, **_: Any) -> FakeResponse:
-        self.calls.append({"method": method, "url": url, "json": json, "headers": headers})
+    async def request(
+        self,
+        *,
+        method: str,
+        url: str,
+        json: Any = None,
+        headers: Any = None,
+        params: Any = None,
+        timeout: Any = None,  # noqa: ASYNC109 - mirrors the niquests keyword
+        **_: Any,
+    ) -> FakeResponse:
+        self.calls.append(
+            {"method": method, "url": url, "json": json, "headers": headers, "params": params, "timeout": timeout},
+        )
         if self.request_error is not None:
             raise self.request_error
         return self.responses.pop(0) if self.responses else FakeResponse(200, {})
@@ -384,3 +401,202 @@ async def test_token_non_dict_error_body_raises_auth_error() -> None:
 
     with pytest.raises(ZoomAuthenticationError, match="HTTP 502"):
         await make_adapter(session).end_meeting(zoom_meeting_id=1)
+
+
+FIXTURES = Path(__file__).parent.parent / "fixtures" / "zoom_dashboard"
+
+
+def load_fixture(name: str) -> dict[str, Any]:
+    return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+
+
+async def test_live_participants_map_connections() -> None:
+    session = FakeSession([FakeResponse(200, load_fixture("live_participants"))])
+
+    connections = await make_adapter(session).get_participants(meeting="82078341660", live=True)
+
+    call = session.calls[0]
+    assert call["url"].endswith("/metrics/meetings/82078341660/participants")
+    assert call["params"]["type"] == "live"
+    assert call["timeout"] == 10
+    assert len(connections) == 2
+    client = next(item for item in connections if item.user_id == "16783360")
+    assert client.registrant_id == "KkxUUH3xRta1yOsZKIDkXA"
+    assert client.participant_uuid == "4FB03F7D-2728-F2FC-5DC1-F63ABB905431"
+    assert client.email == "chief.bread@ya.ru"
+    assert client.join_time == datetime(2026, 11, 16, 20, 19, 12, tzinfo=UTC)
+    assert client.raw["ip_address"] == "203.0.113.10"
+
+
+async def test_past_participants_request_registrant_id_and_leave_time() -> None:
+    session = FakeSession([FakeResponse(200, load_fixture("past_participants"))])
+
+    connections = await make_adapter(session).get_participants(meeting="E6rtbpI6R0abLKVdhRDuTw==", live=False)
+
+    params = session.calls[0]["params"]
+    assert params["type"] == "past"
+    assert params["include_fields"] == "registrant_id"
+    assert params["page_size"] == 30
+    assert all(item.leave_time is not None for item in connections)
+    assert all(item.leave_reason for item in connections)
+
+
+async def test_participants_follow_next_page_token() -> None:
+    body = load_fixture("past_participants")
+    first, second = deepcopy(body), deepcopy(body)
+    first["participants"] = body["participants"][:1]
+    first["next_page_token"] = "page-2-token"  # noqa: S105
+    second["participants"] = body["participants"][1:]
+    second["next_page_token"] = ""
+    session = FakeSession([FakeResponse(200, first), FakeResponse(200, second)])
+
+    connections = await make_adapter(session).get_participants(meeting="82078341660", live=False)
+
+    assert len(connections) == 2
+    assert len(session.calls) == 2
+    assert "next_page_token" not in session.calls[0]["params"]
+    assert session.calls[1]["params"]["next_page_token"] == "page-2-token"  # noqa: S105
+
+
+class SlowSession(FakeSession):
+    """Every Dashboard page takes `page_seconds` of the shared clock."""
+
+    def __init__(self, responses: list[FakeResponse], clock: list[float], page_seconds: float) -> None:
+        super().__init__(responses)
+        self.clock = clock
+        self.page_seconds = page_seconds
+
+    async def request(self, **kwargs: Any) -> FakeResponse:
+        self.clock[0] += self.page_seconds
+        return await super().request(**kwargs)
+
+
+def two_pages(name: str) -> list[FakeResponse]:
+    body = load_fixture(name)
+    first, second = deepcopy(body), deepcopy(body)
+    first["participants"] = body["participants"][:1]
+    first["next_page_token"] = "page-2-token"  # noqa: S105
+    second["participants"] = body["participants"][1:]
+    second["next_page_token"] = ""
+    return [FakeResponse(200, first), FakeResponse(200, second)]
+
+
+async def test_pagination_stops_once_the_deadline_passes() -> None:
+    clock = [100.0]
+    session = SlowSession(two_pages("past_participants"), clock, page_seconds=9)
+    adapter = make_adapter(session, clock)
+
+    with pytest.raises(ZoomBudgetExceededError):
+        await adapter.get_participants(meeting="82078341660", live=False, deadline=105.0)
+
+    assert len(session.calls) == 1
+
+
+async def test_qos_pagination_stops_once_the_deadline_passes() -> None:
+    clock = [100.0]
+    session = SlowSession(two_pages("past_qos"), clock, page_seconds=9)
+
+    with pytest.raises(ZoomBudgetExceededError):
+        await make_adapter(session, clock).get_participants_qos(meeting="uuid==", live=False, deadline=105.0)
+
+    assert len(session.calls) == 1
+
+
+async def test_passed_deadline_sends_no_request() -> None:
+    clock = [100.0]
+    session = FakeSession([FakeResponse(200, load_fixture("past_meeting"))])
+
+    with pytest.raises(ZoomBudgetExceededError):
+        await make_adapter(session, clock).get_meeting_metrics(meeting="82078341660", live=False, deadline=100.0)
+
+    assert session.calls == []
+
+
+async def test_pages_within_the_deadline_are_all_read() -> None:
+    clock = [100.0]
+    session = SlowSession(two_pages("past_participants"), clock, page_seconds=1)
+
+    connections = await make_adapter(session, clock).get_participants(
+        meeting="82078341660",
+        live=False,
+        deadline=105.0,
+    )
+
+    assert len(connections) == 2
+    assert len(session.calls) == 2
+
+
+async def test_past_qos_by_uuid_double_encodes_slash_uuid() -> None:
+    session = FakeSession([FakeResponse(200, load_fixture("past_qos"))])
+
+    result = await make_adapter(session).get_participants_qos(meeting="/ab//c==", live=False)
+
+    assert "%252Fab%252F%252Fc%253D%253D" in session.calls[0]["url"]
+    assert session.calls[0]["params"]["page_size"] == 10
+    assert len(result) == 2
+    assert {item.user_id for item in result} == {"16778240", "16783360"}
+    assert all(item.points for item in result)
+    assert "date_time" in result[0].points[0]
+
+
+async def test_plain_uuid_is_encoded_once() -> None:
+    session = FakeSession([FakeResponse(200, load_fixture("past_qos"))])
+
+    await make_adapter(session).get_participants_qos(meeting="E6rtbpI6R0abLKVdhRDuTw==", live=False)
+
+    assert "/metrics/meetings/E6rtbpI6R0abLKVdhRDuTw%3D%3D/participants/qos" in session.calls[0]["url"]
+
+
+async def test_dashboard_429_is_not_retried() -> None:
+    session = FakeSession([FakeResponse(429, {"code": 429, "message": "Too many"})])
+
+    with pytest.raises(ZoomRateLimitError):
+        await make_adapter(session).get_participants(meeting="82078341660", live=False)
+
+    assert len(session.calls) == 1
+
+
+async def test_dashboard_404_raises_not_found() -> None:
+    session = FakeSession([FakeResponse(404, {"code": 3001, "message": "Meeting does not exist"})])
+
+    with pytest.raises(ZoomNotFoundError):
+        await make_adapter(session).get_participants(meeting="82078341660", live=True)
+
+
+async def test_404_is_logged_as_warning_not_error() -> None:
+    session = FakeSession([FakeResponse(404, {"code": 3001, "message": "Meeting ID is not found or has not started"})])
+
+    with capture_logs() as logs, pytest.raises(ZoomNotFoundError):
+        await make_adapter(session).get_participants(meeting="82078341660", live=True)
+
+    levels = {entry["log_level"] for entry in logs if entry["event"] in {"not_found", "request_failed"}}
+    assert levels == {"warning"}
+
+
+async def test_live_metrics_of_not_started_meeting_is_none() -> None:
+    session = FakeSession([FakeResponse(404, {"code": 3001, "message": "Meeting ID is not found or has not started"})])
+
+    assert await make_adapter(session).get_meeting_metrics(meeting="82078341660", live=True) is None
+
+
+async def test_past_metrics_returns_body() -> None:
+    session = FakeSession([FakeResponse(200, load_fixture("past_meeting"))])
+
+    metrics = await make_adapter(session).get_meeting_metrics(meeting="E6rtbpI6R0abLKVdhRDuTw==", live=False)
+
+    assert metrics is not None
+    assert metrics["participants"] == 2
+    assert session.calls[0]["params"] == {"type": "past"}
+
+
+async def test_rejoin_gives_two_connections() -> None:
+    body = load_fixture("past_participants")
+    first = body["participants"][0]
+    rejoin = {**first, "user_id": "16778241", "join_time": "2026-11-16T20:20:00Z"}
+    body["participants"] = [first, rejoin]
+    session = FakeSession([FakeResponse(200, body)])
+
+    connections = await make_adapter(session).get_participants(meeting="82078341660", live=False)
+
+    assert [item.user_id for item in connections] == [first["user_id"], "16778241"]
+    assert len({item.participant_uuid for item in connections}) == 1

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from structlog.testing import capture_logs
 
@@ -8,6 +8,7 @@ from tests.fakes import FakeMeetingLogDb, FakeZoomMeetingDb
 
 
 NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
+SINCE = NOW - timedelta(days=1)
 
 
 def make_row(*, row_id: int = 7, zoom_meeting_id: int | None = 555) -> ZoomMeetingDTO:
@@ -78,10 +79,18 @@ async def test_failed_write_does_not_raise() -> None:
     log_db.failing = True
 
     with capture_logs() as logs:
-        await controller.record_bot(kind="meeting_created", booking_uid="booking-uid")
+        assert await controller.record_bot(kind="meeting_created", booking_uid="booking-uid") is False
+        assert await controller.record(make_entry()) is False
 
-    assert [log["log_level"] for log in logs] == ["error"]
-    assert logs[0]["exc_info"]
+    assert [log["log_level"] for log in logs] == ["error", "error"]
+    assert all(log["exc_info"] for log in logs)
+
+
+async def test_successful_write_returns_true() -> None:
+    controller, _, _ = make_controller()
+
+    assert await controller.record_bot(kind="meeting_created", booking_uid="booking-uid") is True
+    assert await controller.record(make_entry()) is True
 
 
 def log_entry(kind: str, **overrides: object) -> MeetingLogEntryDTO:
@@ -120,7 +129,7 @@ async def test_fake_meeting_closed_counts_as_ended_and_owner_is_filled() -> None
         log_entry("meeting_closed"),
     ]
 
-    (session,) = await log_db.get_sessions_to_collect(ended_before=NOW)
+    (session,) = await log_db.get_sessions_to_collect(ended_after=SINCE, ended_before=NOW)
 
     assert (session.zoom_meeting_id, session.meeting_row_id, session.booking_uid) == (555, 7, "booking-uid")
     assert session.meeting_uuid is None
@@ -135,10 +144,23 @@ async def test_fake_session_uuid_comes_from_meeting_ended_with_earliest_end() ->
         log_entry("meeting_ended", meeting_uuid="u1"),
     ]
 
-    (session,) = await log_db.get_sessions_to_collect(ended_before=later)
+    (session,) = await log_db.get_sessions_to_collect(ended_after=SINCE, ended_before=later)
 
     assert (session.meeting_uuid, session.ended_at) == ("u1", NOW)
-    assert await log_db.get_sessions_to_collect(ended_before=datetime(2026, 11, 16, 11, 0, tzinfo=UTC)) == []
+    earlier = datetime(2026, 11, 16, 11, 0, tzinfo=UTC)
+    assert await log_db.get_sessions_to_collect(ended_after=SINCE, ended_before=earlier) == []
+
+
+async def test_fake_skips_meeting_that_ended_before_the_window() -> None:
+    log_db = FakeMeetingLogDb()
+    log_db.entries += [
+        log_entry("meeting_ended", occurred_at=SINCE, meeting_uuid="old"),
+        log_entry("meeting_ended", occurred_at=SINCE + timedelta(minutes=1), meeting_uuid="new", zoom_meeting_id=556),
+    ]
+
+    sessions = await log_db.get_sessions_to_collect(ended_after=SINCE, ended_before=NOW)
+
+    assert [session.meeting_uuid for session in sessions] == ["new"]
 
 
 async def test_fake_excludes_meeting_whose_sessions_are_all_collected() -> None:
@@ -148,18 +170,40 @@ async def test_fake_excludes_meeting_whose_sessions_are_all_collected() -> None:
         log_entry("meeting_ended", meeting_uuid="u2"),
         log_entry("qos_collected", meeting_uuid="u1", dedup_key="collected:u1"),
     ]
-    assert len(await log_db.get_sessions_to_collect(ended_before=NOW)) == 1
+    assert len(await log_db.get_sessions_to_collect(ended_after=SINCE, ended_before=NOW)) == 1
 
     log_db.entries.append(log_entry("qos_collected", meeting_uuid="u2", dedup_key="collected:u2"))
 
-    assert await log_db.get_sessions_to_collect(ended_before=NOW) == []
+    assert await log_db.get_sessions_to_collect(ended_after=SINCE, ended_before=NOW) == []
 
 
 async def test_fake_includes_meeting_with_no_known_session() -> None:
     log_db = FakeMeetingLogDb()
     log_db.entries.append(log_entry("meeting_closed"))
 
-    assert len(await log_db.get_sessions_to_collect(ended_before=NOW)) == 1
+    assert len(await log_db.get_sessions_to_collect(ended_after=SINCE, ended_before=NOW)) == 1
+
+
+async def test_fake_excludes_meeting_given_up_without_a_session() -> None:
+    log_db = FakeMeetingLogDb()
+    log_db.entries += [
+        log_entry("meeting_closed"),
+        log_entry("qos_collected", dedup_key="collected:meeting:555"),
+    ]
+
+    assert await log_db.get_sessions_to_collect(ended_after=SINCE, ended_before=NOW) == []
+
+
+async def test_fake_collection_pass_makes_its_session_known() -> None:
+    log_db = FakeMeetingLogDb()
+    log_db.entries += [
+        log_entry("meeting_closed"),
+        log_entry("qos_collect_pass", meeting_uuid="u1"),
+        log_entry("qos_collected", meeting_uuid="u1", dedup_key="collected:u1"),
+    ]
+
+    assert await log_db.get_session_uuids(555) == ["u1"]
+    assert await log_db.get_sessions_to_collect(ended_after=SINCE, ended_before=NOW) == []
 
 
 async def test_fake_find_owner_takes_newest_by_insertion_on_equal_time() -> None:

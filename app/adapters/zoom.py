@@ -7,8 +7,14 @@ import niquests
 import structlog
 from niquests import AsyncSession
 
-from app.clients.zoom_client import ZoomAuthenticationError, ZoomClient, ZoomError, fetch_access_token
-from app.dtos import ZoomRegistrantDTO
+from app.clients.zoom_client import (
+    ZoomAuthenticationError,
+    ZoomClient,
+    ZoomError,
+    ZoomNotFoundError,
+    fetch_access_token,
+)
+from app.dtos import DashboardConnectionDTO, DashboardQosDTO, ZoomRegistrantDTO
 from app.interfaces.zoom import IZoomClient
 from app.settings import Settings
 
@@ -18,6 +24,10 @@ logger = structlog.get_logger(__name__)
 TOKEN_REFRESH_MARGIN_SECONDS = 5 * 60
 
 T = TypeVar("T")
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
 
 
 class ZoomAdapter(IZoomClient):
@@ -71,11 +81,74 @@ class ZoomAdapter(IZoomClient):
     async def delete_meeting(self, *, zoom_meeting_id: int) -> None:
         await self._run(lambda client: client.delete_meeting(zoom_meeting_id=zoom_meeting_id))
 
+    async def get_meeting_metrics(
+        self,
+        *,
+        meeting: str,
+        live: bool,
+        deadline: float | None = None,
+    ) -> dict | None:
+        try:
+            return await self._run(
+                lambda client: client.get_dashboard_meeting(meeting=meeting, live=live, deadline=deadline),
+            )
+        except ZoomNotFoundError:
+            return None
+
+    async def get_participants(
+        self,
+        *,
+        meeting: str,
+        live: bool,
+        deadline: float | None = None,
+    ) -> list[DashboardConnectionDTO]:
+        items = await self._run(
+            lambda client: client.get_dashboard_participants(meeting=meeting, live=live, deadline=deadline),
+        )
+        return [
+            DashboardConnectionDTO(
+                participant_uuid=str(item["participant_uuid"]),
+                user_id=str(item["user_id"]),
+                registrant_id=item.get("registrant_id") or None,
+                user_name=item.get("user_name") or None,
+                email=item.get("email") or None,
+                join_time=_parse_time(item.get("join_time")),
+                leave_time=_parse_time(item.get("leave_time")),
+                leave_reason=item.get("leave_reason") or None,
+                raw=item,
+            )
+            for item in items
+        ]
+
+    async def get_participants_qos(
+        self,
+        *,
+        meeting: str,
+        live: bool,
+        deadline: float | None = None,
+    ) -> list[DashboardQosDTO]:
+        items = await self._run(
+            lambda client: client.get_dashboard_participants_qos(meeting=meeting, live=live, deadline=deadline),
+        )
+        return [
+            DashboardQosDTO(
+                participant_uuid=str(item["participant_uuid"]),
+                user_id=str(item["user_id"]),
+                points=tuple(item.get("user_qos") or []),
+            )
+            for item in items
+        ]
+
     async def _run(self, operation: Callable[[ZoomClient], Awaitable[T]]) -> T:
         session = self._session_factory()
         try:
             token = await self._get_token(session)
-            async with ZoomClient(api_url=self.settings.zoom_api_url, api_key=token, session=session) as client:
+            async with ZoomClient(
+                api_url=self.settings.zoom_api_url,
+                api_key=token,
+                session=session,
+                clock=self._clock,
+            ) as client:
                 return await operation(client)
         except ZoomAuthenticationError:
             logger.warning("Zoom rejected the access token, dropping cached token")

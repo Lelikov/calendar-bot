@@ -1,12 +1,13 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from app.adapters.zoom_meeting_log import ZoomMeetingLogDatabaseAdapter
-from app.dtos import MeetingLogEntryDTO, MeetingLogSource, MeetingSessionDTO
+from app.dtos import MeetingLogEntryDTO, MeetingLogSource, MeetingSessionDTO, MeetingSessionEventDTO
 from tests.fakes import FakeSqlExecutor
 
 
 AT = datetime(2026, 1, 1, 12, tzinfo=UTC)
+SINCE = AT - timedelta(days=1)
 
 
 def _entry(**overrides: object) -> MeetingLogEntryDTO:
@@ -45,6 +46,8 @@ async def test_add_with_dedup_key_upserts() -> None:
     query, values = sql.execute_calls[0]
     assert "ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO UPDATE" in query
     assert values["dedup_key"] == "k1"
+    assert "COALESCE(EXCLUDED.booking_uid, zoom_meeting_log.booking_uid)" in query
+    assert "COALESCE(EXCLUDED.meeting_row_id, zoom_meeting_log.meeting_row_id)" in query
 
 
 async def test_find_owner_returns_newest_row() -> None:
@@ -71,6 +74,7 @@ async def test_get_session_uuids_reads_started_and_connection_entries() -> None:
     assert "'meeting_started'" in query
     assert "'connection'" in query
     assert "'meeting_ended'" in query
+    assert "'qos_collect_pass'" in query
     assert values == {"zoom_meeting_id": 555}
     assert result == ["u1", "u2"]
 
@@ -88,9 +92,9 @@ async def test_get_sessions_to_collect_maps_rows() -> None:
         ],
     )
 
-    result = await ZoomMeetingLogDatabaseAdapter(sql).get_sessions_to_collect(ended_before=AT)
+    result = await ZoomMeetingLogDatabaseAdapter(sql).get_sessions_to_collect(ended_after=SINCE, ended_before=AT)
 
-    assert sql.fetch_all_calls[0][1] == {"ended_before": AT}
+    assert sql.fetch_all_calls[0][1] == {"ended_after": SINCE, "ended_before": AT}
     assert result == [MeetingSessionDTO(5, "uid1", 555, "u1", AT)]
 
 
@@ -98,3 +102,55 @@ async def test_get_collection_passes_counts_entries() -> None:
     sql = FakeSqlExecutor(fetch_one_result={"passes": 2})
 
     assert await ZoomMeetingLogDatabaseAdapter(sql).get_collection_passes("u1") == 2
+
+
+async def test_get_sessions_to_collect_skips_meetings_given_up_without_a_session() -> None:
+    sql = FakeSqlExecutor()
+
+    await ZoomMeetingLogDatabaseAdapter(sql).get_sessions_to_collect(ended_after=SINCE, ended_before=AT)
+
+    query = sql.fetch_all_calls[0][0]
+    assert "'collected:meeting:' || e.zoom_meeting_id" in query
+    assert "'qos_collect_pass'" in query
+
+
+async def test_get_sessions_to_collect_reads_only_recent_ends_and_their_meetings() -> None:
+    sql = FakeSqlExecutor()
+
+    await ZoomMeetingLogDatabaseAdapter(sql).get_sessions_to_collect(ended_after=SINCE, ended_before=AT)
+
+    query = " ".join(sql.fetch_all_calls[0][0].split())
+    assert "occurred_at > :ended_after AND occurred_at <= :ended_before" in query
+    assert "l.zoom_meeting_id IN (SELECT zoom_meeting_id FROM ended)" in query
+    assert "LEFT JOIN LATERAL" in query
+    assert "DISTINCT ON" not in query
+
+
+async def test_get_session_events_maps_rows() -> None:
+    sql = FakeSqlExecutor(
+        fetch_all_result=[
+            {"kind": "meeting_started", "meeting_uuid": "u1", "occurred_at": AT.replace(tzinfo=None)},
+            {"kind": "meeting_closed", "meeting_uuid": None, "occurred_at": AT},
+        ],
+    )
+
+    result = await ZoomMeetingLogDatabaseAdapter(sql).get_session_events(555)
+
+    query, values = sql.fetch_all_calls[0]
+    assert "'meeting_closed'" in query
+    assert values == {"zoom_meeting_id": 555}
+    assert result == [
+        MeetingSessionEventDTO(kind="meeting_started", meeting_uuid="u1", occurred_at=AT),
+        MeetingSessionEventDTO(kind="meeting_closed", meeting_uuid=None, occurred_at=AT),
+    ]
+
+
+async def test_get_entry_data_decodes_json() -> None:
+    sql = FakeSqlExecutor(fetch_one_result={"data": json.dumps({"participants": 2})})
+
+    assert await ZoomMeetingLogDatabaseAdapter(sql).get_entry_data("collect_pass:u1:0") == {"participants": 2}
+    assert sql.fetch_one_calls[0][1] == {"dedup_key": "collect_pass:u1:0"}
+
+
+async def test_get_entry_data_without_entry() -> None:
+    assert await ZoomMeetingLogDatabaseAdapter(FakeSqlExecutor()).get_entry_data("collect_pass:u1:0") is None

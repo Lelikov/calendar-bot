@@ -28,6 +28,7 @@ from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.cache import ICacheController
 from app.interfaces.meeting import (
     IMeetingController,
+    IMeetingDashboardController,
     IMeetingLogController,
     IMeetingSchedulerController,
     INotificationStateController,
@@ -53,6 +54,7 @@ CLOSE_ALERT_KEY = "zoom_close_alert"
 CLEANUP_ALERT_KEY = "zoom_cleanup_alert"
 REPAIR_ALERT_KEY = "zoom_repair_alert"
 LICENSE_CONFIG_ALERT_KEY = "zoom_license_config_alert"
+TICK_RESULT_KEYS = ("closed", "cleaned", "polled", "collected", "repaired")
 ALERT_TTL_SECONDS = 24 * 60 * 60
 # Restored meetings whose admin alert was not delivered yet, as a JSON list of booking uids.
 UNANNOUNCED_REPAIRS_CACHE_KEY = "zoom:unannounced_repairs"
@@ -97,6 +99,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         notification_state_controller: INotificationStateController,
         cache: ICacheController,
         meeting_log: IMeetingLogController,
+        dashboard: IMeetingDashboardController,
         settings: Settings,
     ) -> None:
         self.zoom_db = zoom_db
@@ -107,19 +110,23 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         self.notification_state_controller = notification_state_controller
         self.cache = cache
         self.meeting_log = meeting_log
+        self.dashboard = dashboard
         self.settings = settings
 
     async def tick(self, *, now: datetime) -> dict[str, int]:
         # Cleanup runs after close, so the deletion queued for an expired pending row is tried in the same tick.
-        parts: dict[str, Callable[[datetime], Awaitable[int]]] = {
+        # Dashboard polling and collection are one step: they share one lock and one time budget.
+        # A step is named by the result keys it fills, so a failure in the log points at the zero it caused.
+        parts: dict[str, Callable[[datetime], Awaitable[dict[str, int]]]] = {
             "closed": self._close_due,
             "cleaned": self._clean_up,
+            "polled/collected": self._read_dashboard,
             "repaired": self._repair,
         }
-        result = dict.fromkeys(parts, 0)
+        result = dict.fromkeys(TICK_RESULT_KEYS, 0)
         for name, part in parts.items():
             try:
-                result[name] = await part(now)
+                result.update(await part(now))
             except Exception:
                 logger.exception(f"Meeting scheduler step {name} failed")
         try:
@@ -128,6 +135,10 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             logger.exception("Zoom license limit check failed")
         logger.info(f"Meeting scheduler tick done: {result}")
         return result
+
+    async def _read_dashboard(self, now: datetime) -> dict[str, int]:
+        result = await self.dashboard.run(now=now)
+        return {"polled": result.polled, "collected": result.collected}
 
     async def _check_license_config(self) -> None:
         """Cal.com's license limit is the first guard against more meetings than hosts; tell when it cannot hold."""
@@ -145,7 +156,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             f"Хостов Zoom у бота: {len(self.settings.zoom_host_user_ids)}",
         )
 
-    async def _close_due(self, now: datetime) -> int:
+    async def _close_due(self, now: datetime) -> dict[str, int]:
         closed = 0
         for meeting in await self.zoom_db.get_due_for_close(now=now):
             try:
@@ -163,7 +174,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
                 logger.warning(f"Booking {meeting.booking_uid} is locked, its pending meeting expires on the next tick")
             except Exception:
                 logger.exception(f"Failed to expire pending meeting of booking {meeting.booking_uid}")
-        return closed
+        return {"closed": closed}
 
     async def _close(self, *, booking_uid: str, now: datetime) -> bool:
         meeting = await self.zoom_db.get_by_booking_uid(booking_uid)
@@ -216,14 +227,14 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             return
         logger.warning(f"Meeting for booking {booking_uid} was never created, its window is over")
 
-    async def _clean_up(self, now: datetime) -> int:
+    async def _clean_up(self, now: datetime) -> dict[str, int]:
         cleaned = 0
         for meeting in await self.zoom_db.get_with_pending_cleanup():
             try:
                 cleaned += await self._clean_up_row(booking_uid=meeting.booking_uid, now=now)
             except Exception:
                 logger.exception(f"Failed to check cleanup of booking {meeting.booking_uid}")
-        return cleaned
+        return {"cleaned": cleaned}
 
     async def _clean_up_row(self, *, booking_uid: str, now: datetime) -> int:
         cleaned = 0
@@ -249,7 +260,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             f"{action.zoom_meeting_id} больше 5 минут — проверьте вручную",
         )
 
-    async def _repair(self, now: datetime) -> int:
+    async def _repair(self, now: datetime) -> dict[str, int]:
         booking_uids = await self.zoom_db.get_booking_uids_needing_repair(
             now=now,
             settled_before=now - REPAIR_SETTLE_DELAY,
@@ -265,7 +276,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             except Exception:
                 logger.exception(f"Failed to repair meeting of booking {booking_uid}")
         await self._announce_repaired(repaired)
-        return len(repaired)
+        return {"repaired": len(repaired)}
 
     async def _announce_repaired(self, booking_uids: list[str]) -> None:
         """Tell the admins about restored meetings; the undelivered ones are kept and tried on every next tick.

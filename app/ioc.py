@@ -24,6 +24,7 @@ from app.controllers.mail import EmailController
 from app.controllers.mail_webhook import MailWebhookController
 from app.controllers.meet_notification_state import NotificationStateController
 from app.controllers.meeting import MeetingController
+from app.controllers.meeting_dashboard import MeetingDashboardController
 from app.controllers.meeting_log import MeetingLogController
 from app.controllers.meeting_scheduler import MeetingSchedulerController
 from app.controllers.notification import NotificationController
@@ -40,6 +41,7 @@ from app.interfaces.mail import (
 )
 from app.interfaces.meeting import (
     IMeetingController,
+    IMeetingDashboardController,
     IMeetingLogController,
     IMeetingSchedulerController,
     INotificationStateController,
@@ -203,6 +205,23 @@ class AppProvider(Provider):
         )
 
     @provide(scope=Scope.REQUEST)
+    def provide_meeting_dashboard_controller(
+        self,
+        zoom_db: IZoomMeetingDatabaseAdapter,
+        zoom_client: IZoomClient,
+        log_db: IMeetingLogDatabaseAdapter,
+        cache: ICacheController,
+        meeting_log: IMeetingLogController,
+    ) -> IMeetingDashboardController:
+        return MeetingDashboardController(
+            zoom_db=zoom_db,
+            zoom_client=zoom_client,
+            log_db=log_db,
+            cache=cache,
+            meeting_log=meeting_log,
+        )
+
+    @provide(scope=Scope.REQUEST)
     def provide_meeting_scheduler_controller(
         self,
         zoom_db: IZoomMeetingDatabaseAdapter,
@@ -213,6 +232,7 @@ class AppProvider(Provider):
         notification_state_controller: INotificationStateController,
         cache: ICacheController,
         meeting_log: IMeetingLogController,
+        dashboard: IMeetingDashboardController,
         settings: Settings,
     ) -> IMeetingSchedulerController:
         return MeetingSchedulerController(
@@ -224,6 +244,7 @@ class AppProvider(Provider):
             notification_state_controller=notification_state_controller,
             cache=cache,
             meeting_log=meeting_log,
+            dashboard=dashboard,
             settings=settings,
         )
 

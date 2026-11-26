@@ -8,9 +8,12 @@ from typing import Any
 
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
+    DashboardConnectionDTO,
+    DashboardQosDTO,
     HostWindowDTO,
     MeetingLogEntryDTO,
     MeetingSessionDTO,
+    MeetingSessionEventDTO,
     ZoomMeetingDTO,
     ZoomMeetingStatus,
     ZoomRegistrantDTO,
@@ -236,6 +239,17 @@ class FakeZoomMeetingDb:
         await asyncio.sleep(0)
         return self._select(lambda row: row.status == ZoomMeetingStatus.SCHEDULED and row.window_end <= now)
 
+    async def get_in_window(self, *, now: datetime) -> list[ZoomMeetingDTO]:
+        await asyncio.sleep(0)
+        return sorted(
+            (
+                row
+                for row in self.rows.values()
+                if row.status == ZoomMeetingStatus.SCHEDULED and row.window_start <= now < row.window_end
+            ),
+            key=lambda row: row.window_start,
+        )
+
     async def get_expired_pending(self, *, now: datetime) -> list[ZoomMeetingDTO]:
         await asyncio.sleep(0)
         return self._select(lambda row: row.status == ZoomMeetingStatus.PENDING and row.window_end <= now)
@@ -260,7 +274,7 @@ class FakeZoomMeetingDb:
         return [uid for uid in self.repair_uids if uid not in rows or _needs_repair(rows[uid])]
 
 
-SESSION_KINDS = frozenset({"meeting_started", "connection", "meeting_ended"})
+SESSION_KINDS = frozenset({"meeting_started", "connection", "meeting_ended", "qos_collect_pass"})
 
 
 class FakeMeetingLogDb:
@@ -269,9 +283,11 @@ class FakeMeetingLogDb:
     def __init__(self) -> None:
         self.entries: list[MeetingLogEntryDTO] = []
         self.failing = False
+        # Entries whose dedup_key starts with one of these fail to write, e.g. a single QoS point.
+        self.failing_keys: set[str] = set()
 
     async def add(self, entry: MeetingLogEntryDTO) -> None:
-        if self.failing:
+        if self.failing or any((entry.dedup_key or "").startswith(key) for key in self.failing_keys):
             msg = "log db is down"
             raise RuntimeError(msg)
         if entry.dedup_key is not None:
@@ -306,20 +322,27 @@ class FakeMeetingLogDb:
     async def get_session_uuids(self, zoom_meeting_id: int) -> list[str]:
         return sorted(self._session_uuids(zoom_meeting_id))
 
-    async def get_sessions_to_collect(self, *, ended_before: datetime) -> list[MeetingSessionDTO]:
+    async def get_sessions_to_collect(
+        self,
+        *,
+        ended_after: datetime,
+        ended_before: datetime,
+    ) -> list[MeetingSessionDTO]:
         collected = {item.dedup_key for item in self.entries if item.kind == "qos_collected"}
         ended: dict[int, list[MeetingLogEntryDTO]] = {}
         for item in self.entries:
             if (
                 item.kind in {"meeting_ended", "meeting_closed"}
                 and item.zoom_meeting_id is not None
-                and item.occurred_at <= ended_before
+                and ended_after < item.occurred_at <= ended_before
             ):
                 ended.setdefault(item.zoom_meeting_id, []).append(item)
         sessions = []
         for zoom_meeting_id, items in ended.items():
             uuids = self._session_uuids(zoom_meeting_id)
             if uuids and all(f"collected:{uuid_}" in collected for uuid_ in uuids):
+                continue
+            if not uuids and f"collected:meeting:{zoom_meeting_id}" in collected:
                 continue
             owner = self._newest_owned(zoom_meeting_id)
             ended_uuids = [item.meeting_uuid for item in items if item.kind == "meeting_ended" and item.meeting_uuid]
@@ -337,17 +360,34 @@ class FakeMeetingLogDb:
     async def get_collection_passes(self, meeting_uuid: str) -> int:
         return sum(1 for item in self.entries if item.kind == "qos_collect_pass" and item.meeting_uuid == meeting_uuid)
 
+    async def get_session_events(self, zoom_meeting_id: int) -> list[MeetingSessionEventDTO]:
+        events = [
+            MeetingSessionEventDTO(kind=item.kind, meeting_uuid=item.meeting_uuid, occurred_at=item.occurred_at)
+            for item in self.entries
+            if item.zoom_meeting_id == zoom_meeting_id
+            and item.kind in {"meeting_started", "meeting_ended", "meeting_closed"}
+        ]
+        return sorted(events, key=lambda event: event.occurred_at)
+
+    async def get_entry_data(self, dedup_key: str) -> dict | None:
+        return next((item.data for item in self.entries if item.dedup_key == dedup_key), None)
+
 
 class FakeZoomClient:
     """Records calls; `failures[method]` raises, `hooks[method]` runs before the method does its work."""
 
     def __init__(self) -> None:
-        self.failures: dict[str, Exception] = {}
+        self.failures: dict[str | tuple[str, Any], Exception] = {}
         self.hooks: dict[str, Callable[[], Awaitable[None]]] = {}
         self.calls: list[tuple[str, dict]] = []
         self.created: list[int] = []
         self.deleted: list[int] = []
         self.missing_meetings: set[int] = set()
+        # Dashboard answers keyed by the `meeting` argument (numeric id or session uuid). No data: metrics -> None,
+        # live participants/qos raise ZoomNotFoundError (meeting not running, like the real adapter), past -> [].
+        self.metrics: dict[str, dict] = {}
+        self.connections: dict[str, list[DashboardConnectionDTO]] = {}
+        self.qos: dict[str, list[DashboardQosDTO]] = {}
         self._next_meeting_id = 1000
 
     async def _enter(self, method: str, **kwargs: Any) -> None:
@@ -356,6 +396,9 @@ class FakeZoomClient:
         if hook := self.hooks.get(method):
             await hook()
         if error := self.failures.get(method):
+            raise error
+        # A failure for one meeting only, e.g. failures[("get_participants", "82078341660")].
+        if error := self.failures.get((method, kwargs.get("meeting"))):
             raise error
         if kwargs.get("zoom_meeting_id") in self.missing_meetings:
             msg = f"Meeting {kwargs['zoom_meeting_id']} not found"
@@ -392,6 +435,44 @@ class FakeZoomClient:
     async def delete_meeting(self, *, zoom_meeting_id: int) -> None:
         await self._enter("delete_meeting", zoom_meeting_id=zoom_meeting_id)
         self.deleted.append(zoom_meeting_id)
+
+    async def get_meeting_metrics(
+        self,
+        *,
+        meeting: str,
+        live: bool,
+        deadline: float | None = None,
+    ) -> dict | None:
+        await self._enter("get_meeting_metrics", meeting=meeting, live=live, deadline=deadline)
+        return self.metrics.get(meeting)
+
+    async def get_participants(
+        self,
+        *,
+        meeting: str,
+        live: bool,
+        deadline: float | None = None,
+    ) -> list[DashboardConnectionDTO]:
+        await self._enter("get_participants", meeting=meeting, live=live, deadline=deadline)
+        self._require_live_data(self.connections, meeting=meeting, live=live)
+        return list(self.connections.get(meeting, []))
+
+    async def get_participants_qos(
+        self,
+        *,
+        meeting: str,
+        live: bool,
+        deadline: float | None = None,
+    ) -> list[DashboardQosDTO]:
+        await self._enter("get_participants_qos", meeting=meeting, live=live, deadline=deadline)
+        self._require_live_data(self.qos, meeting=meeting, live=live)
+        return list(self.qos.get(meeting, []))
+
+    @staticmethod
+    def _require_live_data(data: dict, *, meeting: str, live: bool) -> None:
+        if live and meeting not in data:
+            msg = f"Meeting {meeting} is not running"
+            raise ZoomNotFoundError(msg)
 
 
 @dataclass

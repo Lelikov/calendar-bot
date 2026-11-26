@@ -1,5 +1,7 @@
 # Лог встречи Zoom: события, устройства и качество связи
 
+> Статус: реализовано в боте (ветка `feat/zoom-meetings`); панель в календаре — отдельно.
+
 Второй этап перехода на Zoom (первый — `2026-11-15-zoom-meetings-design.md`).
 
 ## Зачем
@@ -173,8 +175,9 @@ email сохраняются в `data`. Сопоставления по имен
 ?type=past` по числовому ID: Zoom отдаёт последний сеанс и его UUID. Для каждого сеанса, когда прошло время после его
 конца (`meeting_ended` из вебхука, а без него — закрытие строки ботом):
 
-- проходы через **5 и 30 минут** после конца: `GET /metrics/meetings/{uuid}?type=past`,
-  `.../participants?type=past&include_fields=registrant_id`, `.../participants/qos?type=past`. UUID кодируется
+- проходы через **5 и 30 минут** после конца: `GET /metrics/meetings/{uuid}/participants?type=past
+  &include_fields=registrant_id` и `.../participants/qos?type=past` (метрики самой встречи на проходе не нужны —
+  `GET /metrics/meetings/{id}?type=past` только находит UUID, когда сеансы неизвестны). UUID кодируется
   дважды, если начинается с `/` или содержит `//` (требование Zoom). Пишем upsert'ом поверх живых точек;
 - после второго прохода — запись `kind = 'qos_collected'` (`dedup_key = collected:{uuid}`), по ней сеанс больше не
   выбирается;

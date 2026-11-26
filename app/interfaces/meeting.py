@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from app.dtos import BookingDTO, MeetingLinksDTO, MeetingLogEntryDTO, ZoomMeetingDTO
+    from app.dtos import BookingDTO, DashboardTickDTO, MeetingLinksDTO, MeetingLogEntryDTO, ZoomMeetingDTO
 
 
 class IMeetingController(Protocol):
@@ -40,6 +40,10 @@ class IMeetingLogController(Protocol):
         booking_uid: str,
         meeting: ZoomMeetingDTO | None = None,
         data: dict | None = None,
-    ) -> None: ...
+    ) -> bool: ...
 
-    async def record(self, entry: MeetingLogEntryDTO) -> None: ...
+    async def record(self, entry: MeetingLogEntryDTO) -> bool: ...
+
+
+class IMeetingDashboardController(Protocol):
+    async def run(self, *, now: datetime) -> DashboardTickDTO: ...

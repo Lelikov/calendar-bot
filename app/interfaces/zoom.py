@@ -6,9 +6,12 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from app.dtos import (
+        DashboardConnectionDTO,
+        DashboardQosDTO,
         HostWindowDTO,
         MeetingLogEntryDTO,
         MeetingSessionDTO,
+        MeetingSessionEventDTO,
         ZoomMeetingDTO,
         ZoomMeetingStatus,
         ZoomRegistrantDTO,
@@ -56,6 +59,8 @@ class IZoomMeetingDatabaseAdapter(Protocol):
 
     async def get_due_for_close(self, *, now: datetime) -> list[ZoomMeetingDTO]: ...
 
+    async def get_in_window(self, *, now: datetime) -> list[ZoomMeetingDTO]: ...
+
     async def get_expired_pending(self, *, now: datetime) -> list[ZoomMeetingDTO]: ...
 
     async def get_with_pending_cleanup(self) -> list[ZoomMeetingDTO]: ...
@@ -82,6 +87,26 @@ class IZoomClient(Protocol):
 
     async def delete_meeting(self, *, zoom_meeting_id: int) -> None: ...
 
+    # deadline is an absolute time.monotonic() value: a Dashboard method checks it before every page it requests
+    # and raises ZoomBudgetExceededError once it has passed.
+    async def get_meeting_metrics(self, *, meeting: str, live: bool, deadline: float | None = None) -> dict | None: ...
+
+    async def get_participants(
+        self,
+        *,
+        meeting: str,
+        live: bool,
+        deadline: float | None = None,
+    ) -> list[DashboardConnectionDTO]: ...
+
+    async def get_participants_qos(
+        self,
+        *,
+        meeting: str,
+        live: bool,
+        deadline: float | None = None,
+    ) -> list[DashboardQosDTO]: ...
+
 
 class IZoomEventDatabaseAdapter(Protocol):
     async def save_event(self, *, event: ZoomWebhookEventDTO, booking_uid: str | None, role: str | None) -> bool: ...
@@ -98,6 +123,15 @@ class IMeetingLogDatabaseAdapter(Protocol):
 
     async def get_session_uuids(self, zoom_meeting_id: int) -> list[str]: ...
 
-    async def get_sessions_to_collect(self, *, ended_before: datetime) -> list[MeetingSessionDTO]: ...
+    async def get_sessions_to_collect(
+        self,
+        *,
+        ended_after: datetime,
+        ended_before: datetime,
+    ) -> list[MeetingSessionDTO]: ...
 
     async def get_collection_passes(self, meeting_uuid: str) -> int: ...
+
+    async def get_session_events(self, zoom_meeting_id: int) -> list[MeetingSessionEventDTO]: ...
+
+    async def get_entry_data(self, dedup_key: str) -> dict | None: ...

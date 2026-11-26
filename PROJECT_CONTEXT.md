@@ -39,8 +39,9 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
   - Validates Telegram secret token, forwards update to Aiogram dispatcher.
 - `POST /meeting/tick`
   - Protected by `admin-api-token` header; called by a minute cron.
-  - Runs `MeetingSchedulerController.tick`: closes meetings, cleans up, repairs, and checks that Cal.com's Zoom
-    license limits (`Team.zoomLicenseLimit`, `EventType.usesZoomLicense`) fit the configured hosts.
+  - Runs `MeetingSchedulerController.tick`: closes meetings, cleans up, reads Zoom Dashboard quality, repairs, and
+    checks that Cal.com's Zoom license limits (`Team.zoomLicenseLimit`, `EventType.usesZoomLicense`) fit the
+    configured hosts. Answers `{"closed", "cleaned", "polled", "collected", "repaired"}` counts.
 - `POST /webhook/zoom`
   - Validates Zoom signature (`x-zm-signature`, HMAC-SHA256 with the webhook secret token) and answers the
     `endpoint.url_validation` challenge; malformed payloads are acknowledged.
@@ -50,8 +51,10 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
 Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/interfaces/__init__.py`:
 - Booking: `IBookingDatabaseAdapter`, `IBookingController`
 - Booking constraints: `IBookingConstraintsAnalyzer`
-- Meeting: `IMeetingController`, `IMeetingSchedulerController`, `INotificationStateController`
-- Zoom: `IZoomClient`, `IZoomMeetingDatabaseAdapter`, `IZoomEventDatabaseAdapter`, `IZoomWebhookController`
+- Meeting: `IMeetingController`, `IMeetingSchedulerController`, `IMeetingLogController`,
+  `IMeetingDashboardController`, `INotificationStateController`
+- Zoom: `IZoomClient`, `IZoomMeetingDatabaseAdapter`, `IZoomEventDatabaseAdapter`, `IMeetingLogDatabaseAdapter`,
+  `IZoomWebhookController`
 - Mail: `IEmailClient`, `IEmailController`, `IMailWebhookController`, `IEmailEventDatabaseAdapter`
 - Notification: `INotificationController`
 - Cache: `ICacheController`
@@ -91,6 +94,38 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     undelivered "meeting restored" alerts are queued in the cache and retried every tick.
   - A participant notified without a link ("it comes later"; `BookingController` marks them in the cache) gets the
     link once the repair publishes it: `TriggerEvent.MEETING_LINK_READY`.
+  - Tick steps in order: `closed`, `cleaned`, Dashboard (`polled` + `collected`), `repaired`; a failing step does
+    not stop the others. A failed step is logged under the result keys it fills (`closed`, `cleaned`,
+    `polled/collected`, `repaired`).
+- `MeetingLogController`
+  - Writes the chronological meeting log (`zoom_meeting_log`); never raises, returns whether the entry was written. An entry without `meeting_row_id`
+    gets its owner from `zoom_meeting` by Zoom ID, or from the log itself for a recreated meeting.
+- `MeetingDashboardController`
+  - Reads Zoom Dashboard (Metrics API) quality into the meeting log, one `run` per tick under the non-blocking
+    Redis lock `zoom:dashboard_poll` and a shared 20 s budget, checked before every Dashboard call and, through the
+    absolute `deadline` passed to `IZoomClient`, by `ZoomClient` before every page of a paginated list
+    (`next_page_token`): a passed deadline raises `ZoomBudgetExceededError`, which stops the step like a spent
+    budget. Only the request already in flight may run past it, by at most its 10 s timeout.
+  - Live poll (`polled`): every `scheduled` row in its window; `connection` and `qos` entries are upserted by
+    dedup keys `connection:{uuid}:{participant}:{user}` / `qos:{uuid}:{participant}:{user}:{minute}`. Only QoS
+    points of the last 5 minutes are written live; the final collection writes them all.
+  - A `connection` entry keeps only listed participant fields (device, client, OS/browser, location, network and
+    connection types, data center, IP, health, join/leave time and reason, role, status); hardware identifiers
+    of the raw object (`mac_addr`, `harddisk_id`, `pc_name`, ...) are dropped.
+  - Final collection (`collected`): sessions of ended meetings (`meeting_ended` webhook or bot `meeting_closed`)
+    get two passes of past data 5 and 30 min after their own end, overwriting live points under the same keys
+    (`qos_collect_pass`, `collect_pass:{uuid}:{n}`), then `qos_collected` (`collected:{uuid}`, `missing` when both
+    passes were empty). A pass with any entry not written (or whose own marker failed) is not counted and is read
+    again on the next tick; `qos_collected` is not written after it. A session ends only by its own `meeting_ended` or by the bot's `meeting_closed` (after its
+    start, if known); another session's `meeting_ended` never ends it, so a session still running after a restart,
+    even one known only from Dashboard data, waits for its own end. Without any known session
+    the last one is asked by numeric ID; Zoom knowing none by the second pass gives `collected:meeting:{id}`.
+  - Nothing is collected forever: only ends of the last day are read, and a session (or a meeting without a known
+    session) still not collected 3 h after its end is given up — `qos_collected` with `data.gave_up = true` (and
+    `missing` unless an earlier pass found data). A session with both passes but no marker (its write failed)
+    gets the marker without new Zoom requests.
+  - Rate limit stops the whole Dashboard step for the tick; a 404 skips the meeting (live) or counts as an empty
+    pass (past); other errors are logged and the next meeting/session goes on.
 - `NotificationController`
   - Sends organizer/client email notifications and organizer Telegram notifications.
   - Renders message content with timezone and duration helpers.
@@ -116,6 +151,11 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - `adapters/zoom_event.py`: `ZoomEventDatabaseAdapter` storing Zoom participant webhook events in the
     service-owned `zoom_participant_event` table (deduplicated by meeting uuid, event, participant and time).
   - DDL for both tables in `migrations/002_zoom_meeting.sql` (applied manually).
+  - `adapters/zoom_meeting_log.py`: `ZoomMeetingLogDatabaseAdapter` over the service-owned `zoom_meeting_log`
+    table (`migrations/003_zoom_meeting_log.sql`): one chronological log per meeting from the bot, Zoom webhooks
+    and the Dashboard; entries with a `dedup_key` are upserted. Also answers which sessions still need collection.
+  - `ZoomAdapter` Dashboard methods (`get_meeting_metrics`, `get_participants`, `get_participants_qos`, live or
+    past) go without retries on 429 and with a 10 s timeout.
   - Network errors that outlive the client's retries reach callers as `ZoomError`.
 - Meetings / URLs
   - `adapters/shortener.py`: URL shortener adapter for create/get/update/delete operations. `get_url` returns
@@ -131,7 +171,8 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
 - APP-scoped: `Settings`, `Bot`, DB engine/sessionmaker, Redis/cache controller, email client/controller,
   Zoom client, shortener, telegram controller, mail webhook controller, notification state controller.
 - REQUEST-scoped: DB session, SQL executor, booking DB adapter, meeting/notification controllers,
-  booking constraints analyzer, booking controller, meeting scheduler, Zoom DB adapters, Zoom webhook controller.
+  booking constraints analyzer, booking controller, meeting scheduler, meeting log and Dashboard controllers,
+  Zoom DB adapters (including the meeting log), Zoom webhook controller.
 
 All routes request dependencies via `FromDishka[...]`; some background processing explicitly creates a request
 scope to resolve `IBookingController`.
@@ -141,6 +182,10 @@ scope to resolve `IBookingController`.
 - Reminder notifications are deduplicated with TTL-based cache keys.
 - Booking constraints can be toggled by settings (`is_enable_booking_constraints`).
 - Signature/token checks are enforced for external webhook integrity.
+- Zoom meeting log and Dashboard quality need the Zoom app scopes `dashboard:read:meeting:admin`,
+  `dashboard:read:list_meeting_participants:admin` and `dashboard:read:list_meeting_participants_qos:admin`
+  (Business plan or higher). Deploy order: migration `003_zoom_meeting_log.sql` → Dashboard scopes on the Zoom app
+  → bot → calendar; the calendar tolerates the missing table, so it may also go before the bot.
 
 ## Notes for Future Changes
 - Keep adding protocols first in `app/interfaces`, then implementations/controllers.
