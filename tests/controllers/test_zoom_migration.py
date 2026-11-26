@@ -6,10 +6,11 @@ import pytest
 
 from app.controllers.meet_notification_state import NotificationStateController
 from app.controllers.meeting import MeetingController
+from app.controllers.meeting_log import MeetingLogController
 from app.controllers.zoom_migration import migrate_bookings
 from app.dtos import ZoomMeetingStatus
 from tests.factories import make_booking, make_settings, make_user
-from tests.fakes import FakeCache, FakeShortener, FakeZoomClient, FakeZoomMeetingDb
+from tests.fakes import FakeCache, FakeMeetingLogDb, FakeShortener, FakeZoomClient, FakeZoomMeetingDb
 
 
 class ReplacingShortener(FakeShortener):
@@ -41,6 +42,7 @@ START = NOW + timedelta(days=3)
 class Env:
     def __init__(self) -> None:
         self.zoom_db = FakeZoomMeetingDb()
+        self.log_db = FakeMeetingLogDb()
         self.zoom_client = FakeZoomClient()
         self.shortener = FakeShortener()
         cache = FakeCache()
@@ -54,6 +56,7 @@ class Env:
             cache=cache,
             notification_controller=AsyncMock(),
             notification_state_controller=NotificationStateController(cache_controller=cache),
+            meeting_log=MeetingLogController(log_db=self.log_db, zoom_db=self.zoom_db),
             settings=make_settings(),
         )
 

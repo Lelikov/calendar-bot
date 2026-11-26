@@ -5,7 +5,15 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from app.dtos import HostWindowDTO, ZoomMeetingDTO, ZoomMeetingStatus, ZoomRegistrantDTO, ZoomWebhookEventDTO
+    from app.dtos import (
+        HostWindowDTO,
+        MeetingLogEntryDTO,
+        MeetingSessionDTO,
+        ZoomMeetingDTO,
+        ZoomMeetingStatus,
+        ZoomRegistrantDTO,
+        ZoomWebhookEventDTO,
+    )
 
 
 class IZoomMeetingDatabaseAdapter(Protocol):
@@ -81,3 +89,15 @@ class IZoomEventDatabaseAdapter(Protocol):
 
 class IZoomWebhookController(Protocol):
     async def handle_event(self, event: ZoomWebhookEventDTO) -> None: ...
+
+
+class IMeetingLogDatabaseAdapter(Protocol):
+    async def add(self, entry: MeetingLogEntryDTO) -> None: ...
+
+    async def find_owner(self, zoom_meeting_id: int) -> tuple[int | None, str | None]: ...
+
+    async def get_session_uuids(self, zoom_meeting_id: int) -> list[str]: ...
+
+    async def get_sessions_to_collect(self, *, ended_before: datetime) -> list[MeetingSessionDTO]: ...
+
+    async def get_collection_passes(self, meeting_uuid: str) -> int: ...

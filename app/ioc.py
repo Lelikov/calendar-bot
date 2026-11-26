@@ -16,6 +16,7 @@ from app.adapters.sql import SqlExecutor
 from app.adapters.zoom import ZoomAdapter
 from app.adapters.zoom_event import ZoomEventDatabaseAdapter
 from app.adapters.zoom_meeting import ZoomMeetingDatabaseAdapter
+from app.adapters.zoom_meeting_log import ZoomMeetingLogDatabaseAdapter
 from app.controllers.booking import BookingController
 from app.controllers.booking_constraints import BookingConstraintsAnalyzer
 from app.controllers.cache import CacheController
@@ -23,6 +24,7 @@ from app.controllers.mail import EmailController
 from app.controllers.mail_webhook import MailWebhookController
 from app.controllers.meet_notification_state import NotificationStateController
 from app.controllers.meeting import MeetingController
+from app.controllers.meeting_log import MeetingLogController
 from app.controllers.meeting_scheduler import MeetingSchedulerController
 from app.controllers.notification import NotificationController
 from app.controllers.telegram import TelegramController
@@ -38,6 +40,7 @@ from app.interfaces.mail import (
 )
 from app.interfaces.meeting import (
     IMeetingController,
+    IMeetingLogController,
     IMeetingSchedulerController,
     INotificationStateController,
 )
@@ -46,6 +49,7 @@ from app.interfaces.sql import ISqlExecutor
 from app.interfaces.telegram import ITelegramController
 from app.interfaces.url_shortener import IUrlShortener
 from app.interfaces.zoom import (
+    IMeetingLogDatabaseAdapter,
     IZoomClient,
     IZoomEventDatabaseAdapter,
     IZoomMeetingDatabaseAdapter,
@@ -123,6 +127,18 @@ class AppProvider(Provider):
         return ZoomMeetingDatabaseAdapter(sql)
 
     @provide(scope=Scope.REQUEST)
+    def provide_meeting_log_db(self, sql: ISqlExecutor) -> IMeetingLogDatabaseAdapter:
+        return ZoomMeetingLogDatabaseAdapter(sql)
+
+    @provide(scope=Scope.REQUEST)
+    def provide_meeting_log_controller(
+        self,
+        log_db: IMeetingLogDatabaseAdapter,
+        zoom_db: IZoomMeetingDatabaseAdapter,
+    ) -> IMeetingLogController:
+        return MeetingLogController(log_db, zoom_db)
+
+    @provide(scope=Scope.REQUEST)
     def provide_zoom_event_db(self, sql: ISqlExecutor) -> IZoomEventDatabaseAdapter:
         return ZoomEventDatabaseAdapter(sql)
 
@@ -171,6 +187,7 @@ class AppProvider(Provider):
         cache: ICacheController,
         notification_controller: INotificationController,
         notification_state_controller: INotificationStateController,
+        meeting_log: IMeetingLogController,
         settings: Settings,
     ) -> IMeetingController:
         return MeetingController(
@@ -181,6 +198,7 @@ class AppProvider(Provider):
             cache=cache,
             notification_controller=notification_controller,
             notification_state_controller=notification_state_controller,
+            meeting_log=meeting_log,
             settings=settings,
         )
 
@@ -194,6 +212,7 @@ class AppProvider(Provider):
         notification_controller: INotificationController,
         notification_state_controller: INotificationStateController,
         cache: ICacheController,
+        meeting_log: IMeetingLogController,
         settings: Settings,
     ) -> IMeetingSchedulerController:
         return MeetingSchedulerController(
@@ -204,6 +223,7 @@ class AppProvider(Provider):
             notification_controller=notification_controller,
             notification_state_controller=notification_state_controller,
             cache=cache,
+            meeting_log=meeting_log,
             settings=settings,
         )
 
@@ -240,6 +260,7 @@ class AppProvider(Provider):
         booking_db: IBookingDatabaseAdapter,
         notification_controller: INotificationController,
         notification_state_controller: INotificationStateController,
+        meeting_log: IMeetingLogController,
     ) -> IZoomWebhookController:
         return ZoomWebhookController(
             zoom_db=zoom_db,
@@ -247,6 +268,7 @@ class AppProvider(Provider):
             booking_db=booking_db,
             notification_controller=notification_controller,
             notification_state_controller=notification_state_controller,
+            meeting_log=meeting_log,
         )
 
     @provide(scope=Scope.REQUEST)

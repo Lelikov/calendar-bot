@@ -78,7 +78,7 @@ calendar — Next.js, tRPC, kysely, vitest.
     - `async def find_owner(self, zoom_meeting_id: int) -> tuple[int | None, str | None]` — `(meeting_row_id,
       booking_uid)` of the newest log entry with that `zoom_meeting_id` and a non-null `meeting_row_id`; `(None, None)`.
     - `async def get_session_uuids(self, zoom_meeting_id: int) -> list[str]` — distinct non-null `meeting_uuid` of
-      entries with kind `meeting_started` or `connection` for that meeting.
+      entries with kind `meeting_started`, `connection` or `meeting_ended` for that meeting.
     - `async def get_sessions_to_collect(self, *, ended_before: datetime) -> list[MeetingSessionDTO]` — one row per
       Zoom meeting that has a `meeting_ended` (webhook) or `meeting_closed` (bot) entry with
       `occurred_at <= ended_before`, and no `qos_collected` entry for each of its sessions yet (see Task 7); `ended_at`

@@ -17,6 +17,7 @@ from app.controllers.meeting import (
     meeting_window,
     pick_host,
 )
+from app.controllers.meeting_log import MeetingLogController
 from app.dtos import (
     CleanupActionDTO,
     CleanupKind,
@@ -28,7 +29,7 @@ from app.dtos import (
     ZoomRegistrantDTO,
 )
 from tests.factories import make_booking, make_settings, make_user
-from tests.fakes import FakeCache, FakeShortener, FakeZoomClient, FakeZoomMeetingDb
+from tests.fakes import FakeCache, FakeMeetingLogDb, FakeShortener, FakeZoomClient, FakeZoomMeetingDb
 
 
 START = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
@@ -63,6 +64,7 @@ PROTECTED_EVENT_TYPE = EventTypeLicenseDTO(
 class Env:
     def __init__(self) -> None:
         self.zoom_db = FakeZoomMeetingDb()
+        self.log_db = FakeMeetingLogDb()
         self.zoom_client = FakeZoomClient()
         self.shortener = FakeShortener()
         self.cache = FakeCache()
@@ -78,8 +80,12 @@ class Env:
             cache=self.cache,
             notification_controller=self.notifications,
             notification_state_controller=NotificationStateController(cache_controller=self.cache),
+            meeting_log=MeetingLogController(log_db=self.log_db, zoom_db=self.zoom_db),
             settings=make_settings(),
         )
+
+    def log_kinds(self) -> list[str]:
+        return [entry.kind for entry in self.log_db.entries]
 
     def metadata_writes(self) -> dict[str, str]:
         return {
@@ -1401,3 +1407,79 @@ async def test_undelivered_unprotected_alert_is_sent_again(env: Env) -> None:
     await env.controller.create_meeting(booking=booking_at(uid="other-uid"))
 
     assert env.notifications.notify_admins.await_count == 2
+
+
+async def test_create_logs_created_and_published(env: Env) -> None:
+    await env.controller.create_meeting(booking=booking_at())
+
+    assert env.log_kinds() == ["meeting_created", "links_published"]
+    created, published = env.log_db.entries
+    assert created.data["host_user_id"] == "host-1"
+    assert created.booking_uid == "booking-uid"
+    assert created.meeting_row_id is not None
+    assert published.data["organizer_url"].startswith("https://short.test/")
+    assert not any("tk=" in str(value) for entry in env.log_db.entries for value in entry.data.values())
+
+
+async def test_reschedule_logs_move(env: Env) -> None:
+    env.zoom_db.add(make_row(booking_uid="old-uid"))
+    await add_links(env, "old-uid")
+
+    await env.controller.reschedule_meeting(booking=rescheduled_booking())
+
+    moved = next(entry for entry in env.log_db.entries if entry.kind == "meeting_moved")
+    assert moved.booking_uid == "booking-uid"
+    assert moved.data["from_booking_uid"] == "old-uid"
+    assert moved.data["host_changed"] is False
+
+
+async def test_reassign_logs_organizer_change(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    await add_links(env, "booking-uid")
+
+    await env.controller.reassign_organizer(booking=reassigned_booking())
+
+    entry = next(entry for entry in env.log_db.entries if entry.kind == "organizer_reassigned")
+    assert (entry.data["old_email"], entry.data["new_email"]) == ("old@x", "new@x")
+
+
+async def test_cancel_logs_cancellation(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    await add_links(env, "booking-uid")
+
+    await env.controller.cancel_meeting(booking=booking_at())
+
+    assert env.log_kinds() == ["meeting_cancelled", "meeting_deleted"]
+    assert env.log_db.entries[1].zoom_meeting_id == 555
+    assert env.log_db.entries[1].booking_uid == "booking-uid"
+
+
+async def test_no_free_host_is_logged(env: Env) -> None:
+    for index in range(3):
+        await env.controller.create_meeting(booking=booking_at(uid=f"uid-{index}"))
+
+    await env.controller.create_meeting(booking=booking_at(uid="uid-4"))
+
+    entry = env.log_db.entries[-1]
+    assert (entry.kind, entry.booking_uid) == ("no_free_host", "uid-4")
+
+
+async def test_zoom_error_is_logged(env: Env) -> None:
+    env.zoom_client.failures["create_meeting"] = ZoomError("zoom is down")
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    assert env.log_kinds() == ["zoom_error"]
+    assert env.log_db.entries[0].data == {"step": "create_meeting", "error": "zoom is down"}
+
+
+async def test_log_failure_does_not_stop_meeting_creation(env: Env) -> None:
+    env.log_db.failing = True
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    row = await env.zoom_db.get_by_booking_uid("booking-uid")
+    assert row is not None
+    assert row.status == ZoomMeetingStatus.SCHEDULED
+    assert row.links_published_at is not None
+    assert env.log_db.entries == []

@@ -7,7 +7,14 @@ from datetime import datetime
 from typing import Any
 
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
-from app.dtos import HostWindowDTO, ZoomMeetingDTO, ZoomMeetingStatus, ZoomRegistrantDTO
+from app.dtos import (
+    HostWindowDTO,
+    MeetingLogEntryDTO,
+    MeetingSessionDTO,
+    ZoomMeetingDTO,
+    ZoomMeetingStatus,
+    ZoomRegistrantDTO,
+)
 from app.interfaces.url_shortener import UrlShortenerError
 
 
@@ -251,6 +258,84 @@ class FakeZoomMeetingDb:
         # The zoom_meeting half of the real condition: no row, a pending one or a scheduled unpublished one.
         rows = {row.booking_uid: row for row in self.rows.values()}
         return [uid for uid in self.repair_uids if uid not in rows or _needs_repair(rows[uid])]
+
+
+SESSION_KINDS = frozenset({"meeting_started", "connection", "meeting_ended"})
+
+
+class FakeMeetingLogDb:
+    """In-memory zoom_meeting_log mirroring ZoomMeetingLogDatabaseAdapter; a dedup_key upsert keeps the row's place."""
+
+    def __init__(self) -> None:
+        self.entries: list[MeetingLogEntryDTO] = []
+        self.failing = False
+
+    async def add(self, entry: MeetingLogEntryDTO) -> None:
+        if self.failing:
+            msg = "log db is down"
+            raise RuntimeError(msg)
+        if entry.dedup_key is not None:
+            for index, item in enumerate(self.entries):
+                if item.dedup_key == entry.dedup_key:
+                    self.entries[index] = entry
+                    return
+        self.entries.append(entry)
+
+    def _newest_owned(self, zoom_meeting_id: int) -> MeetingLogEntryDTO | None:
+        # Like ORDER BY occurred_at DESC, id DESC: insertion order stands in for id.
+        owned = [
+            (item.occurred_at, index, item)
+            for index, item in enumerate(self.entries)
+            if item.zoom_meeting_id == zoom_meeting_id and item.meeting_row_id is not None
+        ]
+        return max(owned, key=lambda triple: triple[:2])[2] if owned else None
+
+    async def find_owner(self, zoom_meeting_id: int) -> tuple[int | None, str | None]:
+        newest = self._newest_owned(zoom_meeting_id)
+        if newest is None:
+            return None, None
+        return newest.meeting_row_id, newest.booking_uid
+
+    def _session_uuids(self, zoom_meeting_id: int) -> set[str]:
+        return {
+            item.meeting_uuid
+            for item in self.entries
+            if item.zoom_meeting_id == zoom_meeting_id and item.kind in SESSION_KINDS and item.meeting_uuid
+        }
+
+    async def get_session_uuids(self, zoom_meeting_id: int) -> list[str]:
+        return sorted(self._session_uuids(zoom_meeting_id))
+
+    async def get_sessions_to_collect(self, *, ended_before: datetime) -> list[MeetingSessionDTO]:
+        collected = {item.dedup_key for item in self.entries if item.kind == "qos_collected"}
+        ended: dict[int, list[MeetingLogEntryDTO]] = {}
+        for item in self.entries:
+            if (
+                item.kind in {"meeting_ended", "meeting_closed"}
+                and item.zoom_meeting_id is not None
+                and item.occurred_at <= ended_before
+            ):
+                ended.setdefault(item.zoom_meeting_id, []).append(item)
+        sessions = []
+        for zoom_meeting_id, items in ended.items():
+            uuids = self._session_uuids(zoom_meeting_id)
+            if uuids and all(f"collected:{uuid_}" in collected for uuid_ in uuids):
+                continue
+            owner = self._newest_owned(zoom_meeting_id)
+            ended_uuids = [item.meeting_uuid for item in items if item.kind == "meeting_ended" and item.meeting_uuid]
+            sessions.append(
+                MeetingSessionDTO(
+                    meeting_row_id=owner.meeting_row_id if owner else None,
+                    booking_uid=owner.booking_uid if owner else None,
+                    zoom_meeting_id=zoom_meeting_id,
+                    meeting_uuid=max(ended_uuids) if ended_uuids else None,
+                    ended_at=min(item.occurred_at for item in items),
+                ),
+            )
+        return sorted(sessions, key=lambda session: session.ended_at)
+
+    async def get_collection_passes(self, meeting_uuid: str) -> int:
+        return sum(1 for item in self.entries if item.kind == "qos_collect_pass" and item.meeting_uuid == meeting_uuid)
 
 
 class FakeZoomClient:

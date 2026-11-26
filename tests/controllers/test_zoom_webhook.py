@@ -2,10 +2,19 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
 
+from app.controllers.meeting_log import MeetingLogController
 from app.controllers.zoom_webhook import ZoomWebhookController
-from app.dtos import ZoomMeetingDTO, ZoomMeetingStatus, ZoomParticipantDTO, ZoomRegistrantDTO, ZoomWebhookEventType
+from app.dtos import (
+    MeetingLogSource,
+    ZoomMeetingDTO,
+    ZoomMeetingStatus,
+    ZoomParticipantDTO,
+    ZoomRegistrantDTO,
+    ZoomWebhookEventType,
+)
 from app.schemas import ZoomWebhookEvent
 from tests.factories import make_booking, make_user
+from tests.fakes import FakeMeetingLogDb
 
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
@@ -54,12 +63,14 @@ class Setup:
         self.notifications = AsyncMock()
         self.state = AsyncMock()
         self.state.was_notified.return_value = notified
+        self.log_db = FakeMeetingLogDb()
         self.controller = ZoomWebhookController(
             zoom_db=self.zoom_db,
             zoom_event_db=self.event_db,
             booking_db=self.booking_db,
             notification_controller=self.notifications,
             notification_state_controller=self.state,
+            meeting_log=MeetingLogController(log_db=self.log_db, zoom_db=self.zoom_db),
         )
 
 
@@ -136,4 +147,44 @@ def test_schema_accepts_string_meeting_id() -> None:
         user_name=None,
         email=None,
         registrant_id=None,
+    )
+
+
+async def test_webhook_join_is_logged_with_role() -> None:
+    s = Setup()
+
+    await s.controller.handle_event(
+        make_event({"registrant_id": "reg-cl", "participant_uuid": "p1", "user_name": "Ann"}),
+    )
+
+    [entry] = s.log_db.entries
+    assert (entry.source, entry.kind, entry.role) == (MeetingLogSource.ZOOM_WEBHOOK, "participant_joined", "client")
+    assert (entry.booking_uid, entry.meeting_row_id, entry.zoom_meeting_id) == ("booking-uid", 1, 123)
+    assert (entry.meeting_uuid, entry.participant_uuid) == ("uuid-1", "p1")
+    assert entry.data == {"user_name": "Ann", "registrant_id": "reg-cl"}
+    assert entry.dedup_key == f"webhook:meeting.participant_joined:uuid-1:p1:{NOW.isoformat()}"
+
+
+async def test_duplicate_webhook_is_logged_once() -> None:
+    s = Setup()
+    event = make_event({"registrant_id": "reg-cl", "participant_uuid": "p1"})
+
+    await s.controller.handle_event(event)
+    await s.controller.handle_event(event)
+
+    assert len(s.log_db.entries) == 1
+
+
+async def test_unknown_meeting_event_is_still_logged() -> None:
+    s = Setup()
+    s.zoom_db.get_by_zoom_meeting_id.return_value = None
+
+    await s.controller.handle_event(make_event({"registrant_id": "reg-cl", "participant_uuid": "p1"}))
+
+    [entry] = s.log_db.entries
+    assert (entry.kind, entry.booking_uid, entry.meeting_row_id, entry.zoom_meeting_id) == (
+        "participant_joined",
+        None,
+        None,
+        123,
     )

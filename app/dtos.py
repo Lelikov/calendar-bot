@@ -1,5 +1,5 @@
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, TypedDict
 
@@ -313,3 +313,34 @@ class ZoomWebhookEventDTO:
     meeting_uuid: str
     participant: ZoomParticipantDTO | None
     raw: dict
+
+
+class MeetingLogSource(StrEnum):
+    BOT = "bot"
+    ZOOM_WEBHOOK = "zoom_webhook"
+    ZOOM_DASHBOARD = "zoom_dashboard"
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingLogEntryDTO:
+    occurred_at: datetime
+    source: MeetingLogSource
+    kind: str
+    booking_uid: str | None = None
+    meeting_row_id: int | None = None
+    zoom_meeting_id: int | None = None
+    meeting_uuid: str | None = None
+    role: str | None = None
+    participant_uuid: str | None = None
+    participant_user_id: str | None = None
+    dedup_key: str | None = None
+    data: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingSessionDTO:
+    meeting_row_id: int | None
+    booking_uid: str | None
+    zoom_meeting_id: int
+    meeting_uuid: str | None
+    ended_at: datetime

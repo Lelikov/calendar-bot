@@ -26,7 +26,12 @@ from app.dtos import (
 )
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.cache import ICacheController
-from app.interfaces.meeting import IMeetingController, IMeetingSchedulerController, INotificationStateController
+from app.interfaces.meeting import (
+    IMeetingController,
+    IMeetingLogController,
+    IMeetingSchedulerController,
+    INotificationStateController,
+)
 from app.interfaces.notification import INotificationController
 from app.interfaces.zoom import IZoomClient, IZoomMeetingDatabaseAdapter
 from app.settings import Settings
@@ -91,6 +96,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         notification_controller: INotificationController,
         notification_state_controller: INotificationStateController,
         cache: ICacheController,
+        meeting_log: IMeetingLogController,
         settings: Settings,
     ) -> None:
         self.zoom_db = zoom_db
@@ -100,6 +106,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         self.notification_controller = notification_controller
         self.notification_state_controller = notification_state_controller
         self.cache = cache
+        self.meeting_log = meeting_log
         self.settings = settings
 
     async def tick(self, *, now: datetime) -> dict[str, int]:
@@ -169,6 +176,12 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         # Not only ZoomError: a network fault that lasts must reach the admins too, not just the log.
         except Exception as error:
             logger.exception(f"Failed to close Zoom meeting {meeting.zoom_meeting_id} of booking {booking_uid}")
+            await self.meeting_log.record_bot(
+                kind="close_failed",
+                booking_uid=booking_uid,
+                meeting=meeting,
+                data={"error": str(error)},
+            )
             failed = replace(meeting, attempts=meeting.attempts + 1, last_error=str(error))
             if not await self.zoom_db.update(failed, expected_status=ZoomMeetingStatus.SCHEDULED):
                 logger.warning(f"Meeting for booking {booking_uid} changed while it was being closed")
@@ -185,6 +198,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             logger.warning(f"Meeting for booking {booking_uid} changed while it was being closed")
             return False
         logger.info(f"Zoom meeting {meeting.zoom_meeting_id} of booking {booking_uid} closed")
+        await self.meeting_log.record_bot(kind="meeting_closed", booking_uid=booking_uid, meeting=closed)
         return True
 
     async def _expire(self, *, booking_uid: str, now: datetime) -> None:
@@ -342,6 +356,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
                 logger.exception(f"Failed to send the late meeting link of booking {booking.uid} to {role}")
                 continue
             logger.info(f"Late meeting link of booking {booking.uid} sent to {role}")
+            await self.meeting_log.record_bot(kind="late_link_sent", booking_uid=booking.uid, data={"role": role})
             await self.notification_state_controller.mark_notified(
                 room,
                 ttl_seconds=meeting_link_ttl_seconds(booking),

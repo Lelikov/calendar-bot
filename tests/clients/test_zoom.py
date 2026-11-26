@@ -169,6 +169,7 @@ async def test_registrant_id_from_registration_identifies_client_and_is_cancelle
         booking_db=booking_db,
         notification_controller=notifications,
         notification_state_controller=state,
+        meeting_log=AsyncMock(),
     )
     # A participant joining by the registration link: Zoom sends the registrant id, not always an email.
     raw: dict[str, Any] = {

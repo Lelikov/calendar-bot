@@ -17,6 +17,7 @@ from app.controllers.meet_notification_state import (
     meeting_link_room,
 )
 from app.controllers.meeting import CLIENT_EXTERNAL_ID_PREFIX, MeetingController
+from app.controllers.meeting_log import MeetingLogController
 from app.controllers.meeting_scheduler import MeetingSchedulerController, license_config_problem
 from app.controllers.notification import NotificationController
 from app.controllers.zoom_migration import migrate_bookings
@@ -35,7 +36,7 @@ from app.interfaces.meeting import IMeetingSchedulerController
 from app.routes import root_router
 from app.settings import Settings
 from tests.factories import make_booking, make_settings, make_user
-from tests.fakes import FakeCache, FakeShortener, FakeZoomClient, FakeZoomMeetingDb
+from tests.fakes import FakeCache, FakeMeetingLogDb, FakeShortener, FakeZoomClient, FakeZoomMeetingDb
 
 
 START = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
@@ -81,6 +82,8 @@ class Env:
     def __init__(self) -> None:
         self.settings = make_settings()
         self.zoom_db = FakeZoomMeetingDb()
+        self.log_db = FakeMeetingLogDb()
+        self.meeting_log = MeetingLogController(log_db=self.log_db, zoom_db=self.zoom_db)
         self.zoom_client = FakeZoomClient()
         self.shortener = FakeShortener()
         self.cache = FakeCache()
@@ -104,6 +107,7 @@ class Env:
             cache=self.cache,
             notification_controller=self.notifications,
             notification_state_controller=NotificationStateController(cache_controller=self.cache),
+            meeting_log=self.meeting_log,
             settings=self.settings,
         )
         self.scheduler = MeetingSchedulerController(
@@ -114,6 +118,7 @@ class Env:
             notification_controller=self.notifications,
             notification_state_controller=NotificationStateController(cache_controller=self.cache),
             cache=self.cache,
+            meeting_log=self.meeting_log,
             settings=self.settings,
         )
 
@@ -843,3 +848,26 @@ async def test_failed_late_link_is_not_marked_sent(env: Env) -> None:
     await env.scheduler.tick(now=at(10, 1))
 
     assert env.notifications.notify_client.await_count == 2
+
+
+async def test_close_logs_closed(env: Env) -> None:
+    env.zoom_db.add(make_row())
+
+    await env.scheduler.tick(now=at(12, 55))
+
+    entry = env.log_db.entries[-1]
+    assert (entry.kind, entry.booking_uid, entry.zoom_meeting_id) == ("meeting_closed", "booking-uid", 555)
+
+
+async def test_close_failure_logs_close_failed(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.zoom_client.failures["delete_meeting"] = ZoomError("zoom is down")
+
+    await env.scheduler.tick(now=WINDOW_END + timedelta(minutes=2))
+
+    kinds = [entry.kind for entry in env.log_db.entries]
+    assert "close_failed" in kinds
+    assert "meeting_closed" not in kinds
+    assert next(entry for entry in env.log_db.entries if entry.kind == "close_failed").data == {
+        "error": "zoom is down",
+    }

@@ -14,13 +14,15 @@ from app.dtos import (
     CleanupKind,
     HostWindowDTO,
     MeetingLinksDTO,
+    MeetingLogEntryDTO,
+    MeetingLogSource,
     ZoomMeetingDTO,
     ZoomMeetingStatus,
     ZoomRegistrantDTO,
 )
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.cache import ICacheController
-from app.interfaces.meeting import IMeetingController, INotificationStateController
+from app.interfaces.meeting import IMeetingController, IMeetingLogController, INotificationStateController
 from app.interfaces.notification import INotificationController
 from app.interfaces.url_shortener import IUrlShortener, UrlShortenerError
 from app.interfaces.zoom import IZoomClient, IZoomMeetingDatabaseAdapter
@@ -190,6 +192,7 @@ class MeetingController(IMeetingController):
         cache: ICacheController,
         notification_controller: INotificationController,
         notification_state_controller: INotificationStateController,
+        meeting_log: IMeetingLogController,
         settings: Settings,
     ) -> None:
         self.booking_db = booking_db
@@ -199,6 +202,7 @@ class MeetingController(IMeetingController):
         self.cache = cache
         self.notification_controller = notification_controller
         self.notification_state_controller = notification_state_controller
+        self.meeting_log = meeting_log
         self.settings = settings
         self._cleanup_handlers: dict[CleanupKind, Callable[[CleanupActionDTO], Awaitable[None]]] = {
             CleanupKind.DELETE_MEETING: self._delete_meeting,
@@ -264,6 +268,7 @@ class MeetingController(IMeetingController):
         if saved is None:
             logger.warning(f"Meeting for booking {meeting.booking_uid} changed before it was marked manual")
             return
+        await self.meeting_log.record_bot(kind="marked_manual", booking_uid=meeting.booking_uid, meeting=saved)
         await self._run_cleanup(saved)
 
     async def _alert_manual(self, booking_uid: str) -> None:
@@ -340,6 +345,16 @@ class MeetingController(IMeetingController):
             # Another handler owns the row now; acting on our copy would make a second meeting for this booking.
             logger.warning(f"Meeting for booking {meeting.booking_uid} changed before it was moved to {booking.uid}")
             return False
+        await self.meeting_log.record_bot(
+            kind="meeting_moved",
+            booking_uid=booking.uid,
+            meeting=moved,
+            data={
+                "from_booking_uid": meeting.booking_uid,
+                "window_start": window_start.isoformat(),
+                "host_changed": moved.host_user_id != meeting.host_user_id,
+            },
+        )
         return True
 
     async def reassign_organizer(self, *, booking: BookingDTO) -> str | None:
@@ -417,6 +432,12 @@ class MeetingController(IMeetingController):
         if saved is None:
             logger.warning(f"Meeting for booking {meeting.booking_uid} changed while its organizer was reassigned")
             return False
+        await self.meeting_log.record_bot(
+            kind="organizer_reassigned",
+            booking_uid=meeting.booking_uid,
+            meeting=saved,
+            data={"old_email": organizer.email, "new_email": new_email},
+        )
         await self._run_cleanup(saved)
         return True
 
@@ -475,6 +496,7 @@ class MeetingController(IMeetingController):
             logger.warning(f"Meeting for booking {meeting.booking_uid} changed while it was cancelled")
             return
         logger.info(f"Meeting for booking {meeting.booking_uid} cancelled")
+        await self.meeting_log.record_bot(kind="meeting_cancelled", booking_uid=meeting.booking_uid, meeting=saved)
         await self._run_cleanup(saved)
 
     async def _create_or_resume(self, *, booking: BookingDTO, old_booking_uid: str) -> MeetingLinksDTO:
@@ -527,6 +549,12 @@ class MeetingController(IMeetingController):
             return await self._recreate(booking=booking, meeting=meeting, old_booking_uid=old_booking_uid)
         except ZoomError as error:
             logger.exception(f"Failed to set the time of Zoom meeting {meeting.zoom_meeting_id} of {booking.uid}")
+            await self.meeting_log.record_bot(
+                kind="zoom_error",
+                booking_uid=booking.uid,
+                meeting=meeting,
+                data={"step": "update_meeting_time", "error": str(error)},
+            )
             failed = replace(meeting, attempts=meeting.attempts + 1, last_error=str(error))
             if await self.zoom_db.update(failed, expected_status=ZoomMeetingStatus.SCHEDULED) is None:
                 logger.warning(f"Meeting for booking {booking.uid} changed while its time was being set")
@@ -539,6 +567,7 @@ class MeetingController(IMeetingController):
         if await self.zoom_db.update(recreated, expected_status=ZoomMeetingStatus.SCHEDULED) is None:
             logger.warning(f"Meeting for booking {booking.uid} changed while it was being recreated")
             return NO_LINKS
+        await self.meeting_log.record_bot(kind="meeting_recreated", booking_uid=booking.uid, meeting=meeting)
         return await self._create_or_resume(booking=booking, old_booking_uid=old_booking_uid)
 
     async def _reserve(self, booking: BookingDTO) -> ZoomMeetingDTO | None:
@@ -606,6 +635,11 @@ class MeetingController(IMeetingController):
             logger.warning(message)
             return
         logger.error(message)
+        await self.meeting_log.record_bot(
+            kind="no_free_host",
+            booking_uid=booking.uid,
+            data={"start_time": booking.start_time.isoformat()},
+        )
         delivered = await self.notification_controller.notify_admins(
             f"Нет свободного хоста Zoom для брони {booking.uid} "
             f"(начало {booking.start_time:%d.%m.%Y %H:%M} UTC). Встреча не создана, у участников нет ссылки — "
@@ -627,6 +661,12 @@ class MeetingController(IMeetingController):
         """
         progress, error = await self._create_zoom_parts(booking=booking, meeting=meeting)
         if error is not None:
+            await self.meeting_log.record_bot(
+                kind="zoom_error",
+                booking_uid=booking.uid,
+                meeting=progress,
+                data={"step": "create_meeting", "error": str(error)},
+            )
             failed = replace(progress, attempts=progress.attempts + 1, last_error=str(error))
             if await self.zoom_db.update(failed, expected_status=ZoomMeetingStatus.PENDING) is None:
                 await self._abandon_zoom_meeting(booking_uid=booking.uid, zoom_meeting_id=progress.zoom_meeting_id)
@@ -638,6 +678,17 @@ class MeetingController(IMeetingController):
             await self._abandon_zoom_meeting(booking_uid=booking.uid, zoom_meeting_id=scheduled.zoom_meeting_id)
             return None
         logger.info(f"Zoom meeting {saved.zoom_meeting_id} scheduled for booking {booking.uid}")
+        await self.meeting_log.record_bot(
+            kind="meeting_created",
+            booking_uid=booking.uid,
+            meeting=saved,
+            data={
+                "host_user_id": saved.host_user_id,
+                "zoom_meeting_id": saved.zoom_meeting_id,
+                "window_start": saved.window_start.isoformat(),
+                "window_end": saved.window_end.isoformat(),
+            },
+        )
         return saved
 
     async def _create_zoom_parts(
@@ -758,6 +809,16 @@ class MeetingController(IMeetingController):
 
     async def _delete_meeting(self, action: CleanupActionDTO) -> None:
         await end_and_delete(self.zoom_client, zoom_meeting_id=action.zoom_meeting_id)
+        # Only the Zoom ID is known here; the log resolves the owning row from it.
+        await self.meeting_log.record(
+            MeetingLogEntryDTO(
+                occurred_at=datetime.now(UTC),
+                source=MeetingLogSource.BOT,
+                kind="meeting_deleted",
+                zoom_meeting_id=action.zoom_meeting_id,
+                data={"zoom_meeting_id": action.zoom_meeting_id},
+            ),
+        )
 
     async def _cancel_registrant(self, action: CleanupActionDTO) -> None:
         if not action.registrant_id or not action.email:
@@ -816,6 +877,13 @@ class MeetingController(IMeetingController):
         if await self.zoom_db.update(published, expected_status=ZoomMeetingStatus.SCHEDULED) is None:
             logger.warning(f"Meeting for booking {booking.uid} changed while its links were published")
             await self._republish_later(booking.uid)
+            return MeetingLinksDTO(organizer_url=organizer_url, client_url=client_url)
+        await self.meeting_log.record_bot(
+            kind="links_published",
+            booking_uid=booking.uid,
+            meeting=meeting,
+            data={"organizer_url": organizer_url, "client_url": client_url},
+        )
         return MeetingLinksDTO(organizer_url=organizer_url, client_url=client_url)
 
     async def _republish_later(self, booking_uid: str) -> None:
@@ -860,9 +928,15 @@ class MeetingController(IMeetingController):
         for existing_external_id in dict.fromkeys((old_external_id, new_external_id)):
             try:
                 existing_url = await self.shortener.get_url(external_id=existing_external_id)
-            except UrlShortenerError:
+            except UrlShortenerError as error:
                 # Creating a link now could leave people with a dead one; the repair job publishes later.
                 logger.exception(f"Could not look up short link {existing_external_id}, it is not published")
+                await self.meeting_log.record_bot(
+                    kind="shortener_error",
+                    booking_uid=meeting.booking_uid,
+                    meeting=meeting,
+                    data={"error": str(error)},
+                )
                 return None, False
             # Checked right before the write: the lookups above may outlast the booking lock.
             if not await self._still_owned(meeting):

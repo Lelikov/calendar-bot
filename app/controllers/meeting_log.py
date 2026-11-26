@@ -1,0 +1,58 @@
+from dataclasses import replace
+from datetime import UTC, datetime
+
+import structlog
+
+from app.dtos import MeetingLogEntryDTO, MeetingLogSource, ZoomMeetingDTO
+from app.interfaces.meeting import IMeetingLogController
+from app.interfaces.zoom import IMeetingLogDatabaseAdapter, IZoomMeetingDatabaseAdapter
+
+
+logger = structlog.get_logger(__name__)
+
+
+class MeetingLogController(IMeetingLogController):
+    """Writes the meeting log; a logging failure must never break the flow that produced the event."""
+
+    def __init__(self, log_db: IMeetingLogDatabaseAdapter, zoom_db: IZoomMeetingDatabaseAdapter) -> None:
+        self.log_db = log_db
+        self.zoom_db = zoom_db
+
+    async def record_bot(
+        self,
+        *,
+        kind: str,
+        booking_uid: str,
+        meeting: ZoomMeetingDTO | None = None,
+        data: dict | None = None,
+    ) -> None:
+        try:
+            await self.log_db.add(
+                MeetingLogEntryDTO(
+                    occurred_at=datetime.now(UTC),
+                    source=MeetingLogSource.BOT,
+                    kind=kind,
+                    booking_uid=booking_uid,
+                    meeting_row_id=meeting.id if meeting else None,
+                    zoom_meeting_id=meeting.zoom_meeting_id if meeting else None,
+                    data=data or {},
+                ),
+            )
+        except Exception:
+            logger.exception(f"Failed to write meeting log entry {kind} for booking {booking_uid}")
+
+    async def record(self, entry: MeetingLogEntryDTO) -> None:
+        try:
+            await self.log_db.add(await self._with_owner(entry))
+        except Exception:
+            logger.exception(f"Failed to write meeting log entry {entry.kind} for meeting {entry.zoom_meeting_id}")
+
+    async def _with_owner(self, entry: MeetingLogEntryDTO) -> MeetingLogEntryDTO:
+        if entry.meeting_row_id is not None or entry.zoom_meeting_id is None:
+            return entry
+        meeting = await self.zoom_db.get_by_zoom_meeting_id(entry.zoom_meeting_id)
+        if meeting:
+            return replace(entry, meeting_row_id=meeting.id, booking_uid=meeting.booking_uid)
+        # The meeting may have been recreated under another Zoom ID; the log still remembers who owned this one.
+        row_id, booking_uid = await self.log_db.find_owner(entry.zoom_meeting_id)
+        return replace(entry, meeting_row_id=row_id, booking_uid=booking_uid)

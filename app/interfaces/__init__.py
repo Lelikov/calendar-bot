@@ -8,6 +8,7 @@ from app.interfaces.mail import (
 )
 from app.interfaces.meeting import (
     IMeetingController,
+    IMeetingLogController,
     IMeetingSchedulerController,
     INotificationStateController,
 )
@@ -16,6 +17,7 @@ from app.interfaces.sql import ISqlExecutor
 from app.interfaces.telegram import ITelegramController
 from app.interfaces.url_shortener import IUrlShortener
 from app.interfaces.zoom import (
+    IMeetingLogDatabaseAdapter,
     IZoomClient,
     IZoomEventDatabaseAdapter,
     IZoomMeetingDatabaseAdapter,
@@ -32,6 +34,8 @@ __all__ = [
     "IEmailEventDatabaseAdapter",
     "IMailWebhookController",
     "IMeetingController",
+    "IMeetingLogController",
+    "IMeetingLogDatabaseAdapter",
     "IMeetingSchedulerController",
     "INotificationController",
     "INotificationStateController",
