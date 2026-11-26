@@ -4,6 +4,7 @@ from typing import ClassVar
 import pytz
 import structlog
 from aiogram import Bot
+from aiogram.enums import ParseMode
 from aiogram.types import LinkPreviewOptions
 from babel.dates import get_timezone_location
 
@@ -458,3 +459,20 @@ class NotificationController(INotificationController):
                 booking_uid=booking.uid,
                 client_email=booking.client.email,
             )
+
+    async def notify_admins(self, text: str) -> bool:
+        """Send to every admin chat; True when at least one of them got it, so callers know to retry otherwise."""
+        delivered = False
+        for chat_id in self.settings.admin_chat_ids:
+            try:
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            except Exception:
+                logger.exception(f"Failed to send admin alert to chat {chat_id}", chat_id=chat_id)
+                continue
+            delivered = True
+        return delivered

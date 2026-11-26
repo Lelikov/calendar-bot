@@ -1,7 +1,9 @@
+from http import HTTPStatus
+
 import httpx
 import structlog
 
-from app.interfaces.url_shortener import IUrlShortener
+from app.interfaces.url_shortener import IUrlShortener, UrlShortenerError
 from app.settings import Settings
 
 
@@ -39,19 +41,33 @@ class UrlShortenerAdapter(IUrlShortener):
 
     async def get_url(self, external_id: str) -> str | None:
         if not self._check_api_key():
-            return None
-        async with httpx.AsyncClient() as client:
-            try:
+            msg = "Shortify API key is not set"
+            raise UrlShortenerError(msg)
+        try:
+            async with httpx.AsyncClient() as client:
                 response = await client.get(
                     f"{self.base_url}/api/v1/urls/external/{external_id}",
                     headers={"Content-Type": "application/json", "api-key": self.settings.shortify_api_key},
                 )
-                response.raise_for_status()
-                data = response.json()
-                if ident := data.get("ident"):
-                    return f"{self.base_url}/{ident}"
-            except Exception:
-                logger.exception("Failed to get shorten URL data")
+        except httpx.HTTPError as error:
+            msg = f"Shortify request for {external_id} failed: {error}"
+            raise UrlShortenerError(msg) from error
+        if response.status_code == HTTPStatus.NOT_FOUND:
+            logger.info(f"Short link {external_id} not found")
+            return None
+        if response.is_error:
+            msg = f"Shortify answered HTTP {response.status_code} for {external_id}: {response.text}"
+            raise UrlShortenerError(msg)
+        try:
+            data = response.json()
+        except ValueError as error:
+            msg = f"Shortify answered with non-JSON for {external_id}"
+            raise UrlShortenerError(msg) from error
+        ident = data.get("ident") if isinstance(data, dict) else None
+        if not ident:
+            msg = f"Shortify answer for {external_id} has no ident"
+            raise UrlShortenerError(msg)
+        return f"{self.base_url}/{ident}"
 
     async def update_url_data(
         self,

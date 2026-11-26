@@ -1,7 +1,7 @@
 # CLAUDE.md
 
-Сервис бронирования консультаций: FastAPI + Aiogram + Dishka. Принимает вебхуки Cal.com, Unisender Go и Jitsi,
-создаёт ссылки на встречи и чаты GetStream, рассылает email- и Telegram-уведомления.
+Сервис бронирования консультаций: FastAPI + Aiogram + Dishka. Принимает вебхуки Cal.com, Unisender Go и Zoom,
+создаёт встречи Zoom с персональными ссылками, рассылает email- и Telegram-уведомления.
 Подробное описание маршрутов, контроллеров и адаптеров — в `PROJECT_CONTEXT.md`. При изменении архитектуры обновляй его.
 
 ## Команды
@@ -24,10 +24,10 @@ app/
   routes.py        HTTP-эндпоинты: проверка подписи → вызов контроллера через FromDishka[I...]
   handlers/        хендлеры Aiogram (telegram_router из ioc.py)
   ioc.py           AppProvider: биндинг интерфейсов на реализации и выбор scope
-  interfaces/      Protocol-интерфейсы по доменам (booking, mail, meeting, chat, ...)
+  interfaces/      Protocol-интерфейсы по доменам (booking, mail, meeting, zoom, ...)
   controllers/     бизнес-логика и оркестрация
-  adapters/        внешний I/O: БД (SQL через ISqlExecutor), GetStream, shortener, email
-  clients/         низкоуровневые HTTP-клиенты (BaseClient, Unisender Go)
+  adapters/        внешний I/O: БД (SQL через ISqlExecutor), Zoom, shortener, email
+  clients/         низкоуровневые HTTP-клиенты (BaseClient, Unisender Go, Zoom)
   schemas.py       pydantic-модели входящих запросов, у каждой метод .to_dto()
   dtos.py          внутренние DTO: @dataclass(frozen=True, slots=True), StrEnum
   settings.py      pydantic-settings, читает .env

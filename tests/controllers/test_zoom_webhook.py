@@ -1,0 +1,139 @@
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import AsyncMock
+
+from app.controllers.zoom_webhook import ZoomWebhookController
+from app.dtos import ZoomMeetingDTO, ZoomMeetingStatus, ZoomParticipantDTO, ZoomRegistrantDTO, ZoomWebhookEventType
+from app.schemas import ZoomWebhookEvent
+from tests.factories import make_booking, make_user
+
+
+NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+
+
+def make_meeting() -> ZoomMeetingDTO:
+    return ZoomMeetingDTO(
+        id=1,
+        booking_uid="booking-uid",
+        host_user_id="host",
+        window_start=NOW,
+        window_end=NOW,
+        status=ZoomMeetingStatus.SCHEDULED,
+        zoom_meeting_id=123,
+        organizer=ZoomRegistrantDTO(registrant_id="reg-org", join_url="u1", email="Org@example.test"),
+        client=ZoomRegistrantDTO(registrant_id="reg-cl", join_url="u2", email="Client@example.test"),
+    )
+
+
+def make_event(participant: dict[str, Any] | None, *, meeting_id: int | str = 123) -> Any:
+    raw: dict[str, Any] = {
+        "event": "meeting.participant_joined",
+        "event_ts": 1767268800000,
+        "payload": {"object": {"id": meeting_id, "uuid": "uuid-1"}},
+    }
+    if participant is not None:
+        raw["payload"]["object"]["participant"] = participant
+    return ZoomWebhookEvent.model_validate(raw).to_dto(raw)
+
+
+class Setup:
+    def __init__(
+        self,
+        *,
+        meeting: ZoomMeetingDTO | None = None,
+        save_result: bool = True,
+        notified: bool = False,
+    ) -> None:
+        self.zoom_db = AsyncMock()
+        self.zoom_db.get_by_zoom_meeting_id.return_value = meeting if meeting is not None else make_meeting()
+        self.event_db = AsyncMock()
+        self.event_db.save_event.return_value = save_result
+        self.booking_db = AsyncMock()
+        self.booking = make_booking(user=make_user(), metadata={"videoCallUrl": "https://zoom/org"})
+        self.booking_db.get_booking.return_value = self.booking
+        self.notifications = AsyncMock()
+        self.state = AsyncMock()
+        self.state.was_notified.return_value = notified
+        self.controller = ZoomWebhookController(
+            zoom_db=self.zoom_db,
+            zoom_event_db=self.event_db,
+            booking_db=self.booking_db,
+            notification_controller=self.notifications,
+            notification_state_controller=self.state,
+        )
+
+
+async def test_client_joined_saves_event_and_notifies_organizer() -> None:
+    s = Setup()
+
+    await s.controller.handle_event(make_event({"registrant_id": "reg-cl", "participant_uuid": "p1"}))
+
+    assert s.event_db.save_event.await_args.kwargs["role"] == "client"
+    assert s.event_db.save_event.await_args.kwargs["booking_uid"] == "booking-uid"
+    s.notifications.notify_organizer_telegram.assert_awaited_once()
+    assert s.notifications.notify_organizer_telegram.await_args.kwargs["meeting_url"] == "https://zoom/org"
+    kwargs = s.state.mark_notified.await_args.kwargs
+    assert kwargs["room"] == "booking-uid"
+    assert kwargs["key"] == "client_enter_notified"
+    assert kwargs["ttl_seconds"] == 7200
+
+
+async def test_role_by_email_when_no_registrant_id() -> None:
+    s = Setup()
+
+    await s.controller.handle_event(make_event({"email": "client@EXAMPLE.test", "participant_uuid": "p1"}))
+
+    assert s.event_db.save_event.await_args.kwargs["role"] == "client"
+    s.notifications.notify_organizer_telegram.assert_awaited_once()
+
+
+async def test_external_participant_without_ids_saved_without_role() -> None:
+    s = Setup()
+
+    await s.controller.handle_event(make_event({"user_name": "Client"}))
+
+    assert s.event_db.save_event.await_args.kwargs["role"] is None
+    s.notifications.notify_organizer_telegram.assert_not_awaited()
+
+
+async def test_duplicate_delivery_notifies_once() -> None:
+    s = Setup(save_result=False, notified=True)
+
+    await s.controller.handle_event(make_event({"registrant_id": "reg-cl"}))
+
+    s.notifications.notify_organizer_telegram.assert_not_awaited()
+
+
+async def test_redelivery_after_crash_before_telegram_notifies() -> None:
+    s = Setup(save_result=False, notified=False)
+
+    await s.controller.handle_event(make_event({"registrant_id": "reg-cl"}))
+
+    s.notifications.notify_organizer_telegram.assert_awaited_once()
+
+
+async def test_unknown_meeting_saved_without_booking() -> None:
+    s = Setup()
+    s.zoom_db.get_by_zoom_meeting_id.return_value = None
+
+    await s.controller.handle_event(make_event({"registrant_id": "reg-cl"}))
+
+    kwargs = s.event_db.save_event.await_args.kwargs
+    assert kwargs["booking_uid"] is None
+    assert kwargs["role"] is None
+    s.notifications.notify_organizer_telegram.assert_not_awaited()
+
+
+def test_schema_accepts_string_meeting_id() -> None:
+    event = make_event({"user_id": 5, "participant_uuid": "p1"}, meeting_id="123")
+
+    assert event.zoom_meeting_id == 123
+    assert event.event == ZoomWebhookEventType.PARTICIPANT_JOINED
+    assert event.event_time == datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    assert event.participant == ZoomParticipantDTO(
+        participant_uuid="p1",
+        user_id="5",
+        user_name=None,
+        email=None,
+        registrant_id=None,
+    )

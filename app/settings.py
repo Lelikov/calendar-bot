@@ -1,6 +1,6 @@
 from typing import final
 
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 from pydantic_settings import BaseSettings
 
 
@@ -12,11 +12,7 @@ class Settings(BaseSettings):
     cal_signature: str = Field(strict=True)
     debug: bool = False
     is_check_first_run: bool = False
-    jitsi_jwt_token: str = Field(strict=True)
     log_level: str = "DEBUG"
-    meeting_host_url: str = "localhost:8080"
-    meeting_jwt_aud: str
-    meeting_jwt_iss: str
     openai_api_key: str = Field(strict=True, default="")
     postgres_dsn: str = Field(strict=True)
     redis_url: str = "redis://localhost:6379/0"
@@ -38,14 +34,19 @@ class Settings(BaseSettings):
     webhook_path: str = "/telegram"
     admin_chat_ids: list[int] = Field(default_factory=list)
     admin_api_token: str = Field(strict=True)
-    chat_api_key: str
-    chat_api_secret: str
-    chat_user_id_encryption_key: str
     offer_url: str
     is_enable_booking_constraints: bool = False
     social_booking_url: str = "https://booking.zhivaya.org/team/zhivaya/volunteer-psychologist"
     cal_public_url: str = "https://booking.zhivaya.org"
     full_price_event_slug: str = "consultation"
+    zoom_account_id: str
+    zoom_client_id: str
+    zoom_client_secret: str = Field(strict=True)
+    zoom_webhook_secret_token: str = Field(strict=True)
+    zoom_host_user_ids: list[str] = Field(min_length=1)
+    zoom_enabled_since: AwareDatetime
+    zoom_api_url: str = "https://api.zoom.us/v2"
+    zoom_oauth_url: str = "https://zoom.us/oauth/token"
 
     class Config:
         env_file = ".env"

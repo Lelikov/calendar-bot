@@ -19,6 +19,7 @@ FROM deps AS development
 
 COPY --from=deps ${HOME_PATH}/.venv ${HOME_PATH}/.venv
 COPY app ${HOME_PATH}/app
+COPY scripts ${HOME_PATH}/scripts
 COPY uvicorn_config.json ${HOME_PATH}
 WORKDIR ${HOME_PATH}
 

@@ -3,33 +3,27 @@ from typing import TYPE_CHECKING, Protocol
 
 
 if TYPE_CHECKING:
-    from app.dtos import BookingDTO, MeetWebhookEventDTO
+    from datetime import datetime
+
+    from app.dtos import BookingDTO, MeetingLinksDTO
 
 
 class IMeetingController(Protocol):
-    async def create_meeting_url(
-        self,
-        *,
-        booking: BookingDTO,
-        participant_id: str,
-        participant_name: str,
-        is_update_url_data: bool = False,
-        is_update_url_in_db: bool = False,
-        external_id_prefix: str = "",
-    ) -> str: ...
+    async def create_meeting(self, *, booking: BookingDTO) -> MeetingLinksDTO: ...
+
+    async def reschedule_meeting(self, *, booking: BookingDTO) -> MeetingLinksDTO: ...
+
+    async def reassign_organizer(self, *, booking: BookingDTO) -> str | None: ...
+
+    async def cancel_meeting(self, *, booking: BookingDTO) -> None: ...
+
+    async def run_cleanup(self, *, booking_uid: str) -> int: ...
 
     async def get_meeting_url(self, booking: BookingDTO, external_id_prefix: str = "") -> str | None: ...
 
-    async def delete_meeting_url(
-        self,
-        *,
-        booking: BookingDTO,
-        external_id_prefix: str = "",
-    ) -> None: ...
 
-
-class IMeetWebhookController(Protocol):
-    async def handle_webhook(self, event: MeetWebhookEventDTO) -> None: ...
+class IMeetingSchedulerController(Protocol):
+    async def tick(self, *, now: datetime) -> dict[str, int]: ...
 
 
 class INotificationStateController(Protocol):

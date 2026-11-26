@@ -105,7 +105,7 @@ class BaseClient(ABC):
 
             self._handle_response_errors(response)
 
-            response_data = response.json()
+            response_data = response.json() if response.content else {}
 
             self.logger.debug(
                 "request_successful",

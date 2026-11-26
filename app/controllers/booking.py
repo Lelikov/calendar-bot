@@ -5,13 +5,11 @@ from contextlib import contextmanager
 import structlog
 from structlog.contextvars import bind_contextvars, unbind_contextvars
 
-from app.dtos import BookingDTO, BookingEventDTO, TriggerEvent
+from app.dtos import BookingDTO, BookingEventDTO, MeetingLinksDTO, TriggerEvent
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
-from app.interfaces.chat import IChatController
 from app.interfaces.meeting import IMeetingController, INotificationStateController
 from app.interfaces.notification import INotificationController
-from app.interfaces.url_shortener import IUrlShortener
 from app.settings import Settings
 
 
@@ -32,8 +30,6 @@ class BookingController:
     def __init__(
         self,
         db: IBookingDatabaseAdapter,
-        shortener: IUrlShortener,
-        chat_controller: IChatController,
         meeting_controller: IMeetingController,
         notification_controller: INotificationController,
         notification_state_controller: INotificationStateController,
@@ -41,8 +37,6 @@ class BookingController:
         settings: Settings,
     ) -> None:
         self.db = db
-        self.shortener = shortener
-        self.chat_controller = chat_controller
         self.meeting_controller = meeting_controller
         self.notification_controller = notification_controller
         self.notification_state_controller = notification_state_controller
@@ -125,43 +119,32 @@ class BookingController:
             logger.warning("Booking not found")
             return None
 
-        await self._create_new_chat(booking=booking)
-
         if booking.from_reschedule:
             booking.previous_booking = await self.db.get_booking(booking.from_reschedule)
-            try:
-                await self.chat_controller.delete_chat(channel_id=booking.previous_booking.uid)
-            except Exception:
-                logger.exception("Error while deleting chat for previous booking")
 
-        organizer_meeting_url = await self.meeting_controller.create_meeting_url(
-            booking=booking,
-            participant_id=booking.user.email,
-            participant_name=booking.user.name,
-            is_update_url_data=is_update_url_data,
-            is_update_url_in_db=True,
-        )
+        links = await self._ensure_meeting(booking=booking, is_update_url_data=is_update_url_data)
         await self.notification_controller.notify_organizer(
             user=booking.user,
             booking=booking,
             trigger_event=booking_event.trigger_event,
-            meeting_url=organizer_meeting_url,
-        )
-
-        client_meeting_url = await self.meeting_controller.create_meeting_url(
-            booking=booking,
-            participant_id=booking.client.email,
-            participant_name=booking.client.name,
-            is_update_url_data=is_update_url_data,
-            is_update_url_in_db=True,
-            external_id_prefix=self.client_meeting_prefix,
+            meeting_url=links.organizer_url,
         )
         await self.notification_controller.notify_client(
             booking=booking,
             trigger_event=booking_event.trigger_event,
-            meeting_url=client_meeting_url,
+            meeting_url=links.client_url,
         )
         return None
+
+    async def _ensure_meeting(self, *, booking: BookingDTO, is_update_url_data: bool) -> MeetingLinksDTO:
+        """Create or move the meeting; a failure must not stop notifications, the repair job finishes it later."""
+        try:
+            if is_update_url_data:
+                return await self.meeting_controller.reschedule_meeting(booking=booking)
+            return await self.meeting_controller.create_meeting(booking=booking)
+        except Exception:
+            logger.exception("Error while creating Zoom meeting, notifying without links")
+            return MeetingLinksDTO(organizer_url=None, client_url=None)
 
     async def _validate_booking_constraints_on_create(self, booking_uid: str) -> bool:
         if not self.settings.is_enable_booking_constraints:
@@ -221,22 +204,10 @@ class BookingController:
                 meeting_url=None,
             )
         try:
-            await self.chat_controller.delete_chat(channel_id=booking.uid)
+            meeting_url = await self.meeting_controller.reassign_organizer(booking=booking)
         except Exception:
-            logger.exception("Error while deleting chat for booking")
-
-        await self._create_new_chat(booking=booking)
-
-        if booking.from_reschedule:
-            booking.from_reschedule = None
-
-        meeting_url = await self.meeting_controller.create_meeting_url(
-            booking=booking,
-            participant_id=booking.user.email,
-            participant_name=booking.user.name,
-            is_update_url_data=True,
-            is_update_url_in_db=True,
-        )
+            logger.exception("Error while reassigning Zoom organizer, notifying without link")
+            meeting_url = None
         await self.notification_controller.notify_organizer(
             user=booking.user,
             booking=booking,
@@ -250,8 +221,8 @@ class BookingController:
         # calendar-pay cancelled this booking because it was never paid for. Such a
         # booking was never confirmed: creating it fires BOOKING_REQUESTED, which is
         # not in TriggerEvent, so the organizer was never told about the meeting. The
-        # chat and the meeting URL do not exist either - those are created in
-        # _handle_created. There is nothing to announce and nothing to clean up, and a
+        # meeting does not exist either - it is created in _handle_created.
+        # There is nothing to announce and nothing to clean up, and a
         # cancellation email plus a Telegram message would just be spam - worse, the
         # client's one promises a refund of money that was never taken.
         #
@@ -286,11 +257,9 @@ class BookingController:
             refund=booking_event.payload.refund,
         )
         try:
-            await self.chat_controller.delete_chat(channel_id=booking.uid)
+            await self.meeting_controller.cancel_meeting(booking=booking)
         except Exception:
-            logger.exception("Error while deleting chat for booking")
-        await self.meeting_controller.delete_meeting_url(booking=booking)
-        await self.meeting_controller.delete_meeting_url(booking=booking, external_id_prefix=self.client_meeting_prefix)
+            logger.exception("Error while cancelling Zoom meeting")
 
     async def _background_processing(self, booking_event: BookingEventDTO) -> None:
         booking = await self.db.get_booking(booking_event.payload.uid)
@@ -310,29 +279,3 @@ class BookingController:
                         logger.warning("Unknown trigger event", event=booking_event.trigger_event)
             except Exception:
                 logger.exception("Error in background processing")
-
-    async def _create_new_chat(self, *, booking: BookingDTO) -> None:
-        try:
-            await self.chat_controller.create_chat(
-                channel_id=booking.uid,
-                organizer_id=booking.user.email,
-                client_id=booking.client.email,
-            )
-            await self.chat_controller.send_message(
-                channel_id=booking.uid,
-                user_id=booking.user.email,
-                message={
-                    "text": f"Добрый день! Меня зовут {booking.user.name}. Сегодня я буду вашим психологом.",
-                },
-            )
-            await self.chat_controller.send_message(
-                channel_id=booking.uid,
-                user_id=booking.user.email,
-                message={
-                    "text": "Программа попросит дать разрешение к микрофону и видеокамере вашего компьютера - "
-                    "РАЗРЕШИТЕ, так мы сможем говорить и видеть друг друга. "
-                    "Чтобы подключиться к встрече нажмите на кнопку “Присоединиться к вызову”",
-                },
-            )
-        except Exception:
-            logger.exception("Error while creating chat")

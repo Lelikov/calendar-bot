@@ -1,0 +1,274 @@
+import html
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
+
+import structlog
+
+from app.controllers.locks import LockTimeoutError, hold_booking_locks
+from app.controllers.meeting import ACCEPTED_BOOKING_STATUS, end_and_delete, meeting_window, queue_deletion
+from app.dtos import CleanupActionDTO, ZoomMeetingDTO, ZoomMeetingStatus
+from app.interfaces.booking import IBookingDatabaseAdapter
+from app.interfaces.cache import ICacheController
+from app.interfaces.meeting import IMeetingController, IMeetingSchedulerController, INotificationStateController
+from app.interfaces.notification import INotificationController
+from app.interfaces.zoom import IZoomClient, IZoomMeetingDatabaseAdapter
+from app.settings import Settings
+
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+
+logger = structlog.get_logger(__name__)
+
+CLOSE_ALERT_DELAY = timedelta(minutes=5)
+CLEANUP_ALERT_DELAY = timedelta(minutes=5)
+# A booking whose row was touched less than this ago may still be in the hands of its webhook.
+REPAIR_SETTLE_DELAY = timedelta(minutes=5)
+URGENT_REPAIR_BEFORE_START = timedelta(hours=1)
+
+CLOSE_ALERT_KEY = "zoom_close_alert"
+CLEANUP_ALERT_KEY = "zoom_cleanup_alert"
+REPAIR_ALERT_KEY = "zoom_repair_alert"
+ALERT_TTL_SECONDS = 24 * 60 * 60
+# Restored meetings whose admin alert was not delivered yet, as a JSON list of booking uids.
+UNANNOUNCED_REPAIRS_CACHE_KEY = "zoom:unannounced_repairs"
+
+
+def _is_published(row: ZoomMeetingDTO | None) -> bool:
+    return row is not None and row.status == ZoomMeetingStatus.SCHEDULED and row.links_published_at is not None
+
+
+class MeetingSchedulerController(IMeetingSchedulerController):
+    """Work driven by an external cron once a minute: close finished meetings, retry cleanups, repair bookings.
+
+    Every row is handled under its booking lock and read again once locked: a webhook may have rescheduled or
+    cancelled it between the listing and the lock.
+    """
+
+    def __init__(
+        self,
+        *,
+        zoom_db: IZoomMeetingDatabaseAdapter,
+        zoom_client: IZoomClient,
+        booking_db: IBookingDatabaseAdapter,
+        meeting_controller: IMeetingController,
+        notification_controller: INotificationController,
+        notification_state_controller: INotificationStateController,
+        cache: ICacheController,
+        settings: Settings,
+    ) -> None:
+        self.zoom_db = zoom_db
+        self.zoom_client = zoom_client
+        self.booking_db = booking_db
+        self.meeting_controller = meeting_controller
+        self.notification_controller = notification_controller
+        self.notification_state_controller = notification_state_controller
+        self.cache = cache
+        self.settings = settings
+
+    async def tick(self, *, now: datetime) -> dict[str, int]:
+        # Cleanup runs after close, so the deletion queued for an expired pending row is tried in the same tick.
+        parts: dict[str, Callable[[datetime], Awaitable[int]]] = {
+            "closed": self._close_due,
+            "cleaned": self._clean_up,
+            "repaired": self._repair,
+        }
+        result = dict.fromkeys(parts, 0)
+        for name, part in parts.items():
+            try:
+                result[name] = await part(now)
+            except Exception:
+                logger.exception(f"Meeting scheduler step {name} failed")
+        logger.info(f"Meeting scheduler tick done: {result}")
+        return result
+
+    async def _close_due(self, now: datetime) -> int:
+        closed = 0
+        for meeting in await self.zoom_db.get_due_for_close(now=now):
+            try:
+                async with hold_booking_locks(self.cache, booking_uids=[meeting.booking_uid]):
+                    closed += await self._close(booking_uid=meeting.booking_uid, now=now)
+            except LockTimeoutError:
+                logger.warning(f"Booking {meeting.booking_uid} is locked, its meeting is closed on the next tick")
+            except Exception:
+                logger.exception(f"Failed to close meeting of booking {meeting.booking_uid}")
+        for meeting in await self.zoom_db.get_expired_pending(now=now):
+            try:
+                async with hold_booking_locks(self.cache, booking_uids=[meeting.booking_uid]):
+                    await self._expire(booking_uid=meeting.booking_uid, now=now)
+            except LockTimeoutError:
+                logger.warning(f"Booking {meeting.booking_uid} is locked, its pending meeting expires on the next tick")
+            except Exception:
+                logger.exception(f"Failed to expire pending meeting of booking {meeting.booking_uid}")
+        return closed
+
+    async def _close(self, *, booking_uid: str, now: datetime) -> bool:
+        meeting = await self.zoom_db.get_by_booking_uid(booking_uid)
+        if meeting is None or meeting.status != ZoomMeetingStatus.SCHEDULED or meeting.window_end > now:
+            logger.info(f"Meeting for booking {booking_uid} changed before closing, skipped")
+            return False
+        try:
+            if meeting.zoom_meeting_id is not None:
+                await end_and_delete(self.zoom_client, zoom_meeting_id=meeting.zoom_meeting_id)
+        # Not only ZoomError: a network fault that lasts must reach the admins too, not just the log.
+        except Exception as error:
+            logger.exception(f"Failed to close Zoom meeting {meeting.zoom_meeting_id} of booking {booking_uid}")
+            failed = replace(meeting, attempts=meeting.attempts + 1, last_error=str(error))
+            if not await self.zoom_db.update(failed, expected_status=ZoomMeetingStatus.SCHEDULED):
+                logger.warning(f"Meeting for booking {booking_uid} changed while it was being closed")
+            if now - meeting.window_end > CLOSE_ALERT_DELAY:
+                await self._alert_once(
+                    room=booking_uid,
+                    key=CLOSE_ALERT_KEY,
+                    text=f"Встреча Zoom {meeting.zoom_meeting_id} брони {booking_uid} не закрыта больше 5 минут "
+                    f"после окончания: {html.escape(str(error))}. Доступ участников не отозван — проверьте вручную",
+                )
+            return False
+        closed = replace(meeting, status=ZoomMeetingStatus.CLOSED)
+        if not await self.zoom_db.update(closed, expected_status=ZoomMeetingStatus.SCHEDULED):
+            logger.warning(f"Meeting for booking {booking_uid} changed while it was being closed")
+            return False
+        logger.info(f"Zoom meeting {meeting.zoom_meeting_id} of booking {booking_uid} closed")
+        return True
+
+    async def _expire(self, *, booking_uid: str, now: datetime) -> None:
+        """Cancel a row that never got its meeting; a meeting a failed attempt left in Zoom goes to cleanup."""
+        meeting = await self.zoom_db.get_by_booking_uid(booking_uid)
+        if meeting is None or meeting.status != ZoomMeetingStatus.PENDING or meeting.window_end > now:
+            return
+        cancelled = replace(
+            meeting,
+            status=ZoomMeetingStatus.CANCELLED,
+            pending_cleanup=queue_deletion(meeting.pending_cleanup, zoom_meeting_id=meeting.zoom_meeting_id),
+        )
+        if not await self.zoom_db.update(cancelled, expected_status=ZoomMeetingStatus.PENDING):
+            logger.warning(f"Meeting for booking {booking_uid} changed while it was being expired")
+            return
+        logger.warning(f"Meeting for booking {booking_uid} was never created, its window is over")
+
+    async def _clean_up(self, now: datetime) -> int:
+        cleaned = 0
+        for meeting in await self.zoom_db.get_with_pending_cleanup():
+            try:
+                cleaned += await self._clean_up_row(booking_uid=meeting.booking_uid, now=now)
+            except Exception:
+                logger.exception(f"Failed to check cleanup of booking {meeting.booking_uid}")
+        return cleaned
+
+    async def _clean_up_row(self, *, booking_uid: str, now: datetime) -> int:
+        cleaned = 0
+        try:
+            cleaned = await self.meeting_controller.run_cleanup(booking_uid=booking_uid)
+        except LockTimeoutError:
+            logger.warning(f"Booking {booking_uid} is locked, its cleanup runs on the next tick")
+        # Whatever went wrong, items stuck for too long are still reported.
+        except Exception:
+            logger.exception(f"Cleanup of booking {booking_uid} failed")
+        remaining = await self.zoom_db.get_by_booking_uid(booking_uid)
+        for action in remaining.pending_cleanup if remaining else ():
+            if now - action.queued_at > CLEANUP_ALERT_DELAY:
+                await self._alert_cleanup(booking_uid=booking_uid, action=action)
+        return cleaned
+
+    async def _alert_cleanup(self, *, booking_uid: str, action: CleanupActionDTO) -> None:
+        logger.error(f"Cleanup {action.kind} of Zoom meeting {action.zoom_meeting_id} is failing for over 5 minutes")
+        await self._alert_once(
+            room=f"{booking_uid}:{action.kind}:{action.zoom_meeting_id}:{action.registrant_id}",
+            key=CLEANUP_ALERT_KEY,
+            text=f"Бронь {booking_uid}: не удаётся выполнить {action.kind} для встречи Zoom "
+            f"{action.zoom_meeting_id} больше 5 минут — проверьте вручную",
+        )
+
+    async def _repair(self, now: datetime) -> int:
+        booking_uids = await self.zoom_db.get_booking_uids_needing_repair(
+            now=now,
+            settled_before=now - REPAIR_SETTLE_DELAY,
+            starting_from=self.settings.zoom_enabled_since,
+        )
+        repaired: list[str] = []
+        for booking_uid in booking_uids:
+            try:
+                if await self._repair_booking(booking_uid=booking_uid, now=now):
+                    repaired.append(booking_uid)
+            except LockTimeoutError:
+                logger.warning(f"Booking {booking_uid} is locked, it is repaired on the next tick")
+            except Exception:
+                logger.exception(f"Failed to repair meeting of booking {booking_uid}")
+        await self._announce_repaired(repaired)
+        return len(repaired)
+
+    async def _announce_repaired(self, booking_uids: list[str]) -> None:
+        """Tell the admins about restored meetings; the undelivered ones are kept and tried on every next tick.
+
+        A restored row is published, so the repair listing never returns it again: without the queue a Telegram
+        failure would lose the alert for good. The queue lives in the cache for a day; two overlapping ticks may
+        drop an entry, which only costs an alert, not a meeting.
+        """
+        raw = await self.cache.get(UNANNOUNCED_REPAIRS_CACHE_KEY)
+        queued: list[str] = json.loads(raw) if raw else []
+        pending = list(dict.fromkeys([*queued, *booking_uids]))
+        undelivered = [
+            booking_uid
+            for booking_uid in pending
+            if not await self.notification_controller.notify_admins(
+                f"Встреча восстановлена для брони {booking_uid}, проверьте, что у участников есть ссылка",
+            )
+        ]
+        if undelivered == queued:
+            return
+        if undelivered:
+            logger.warning(f"Restored meeting alerts not delivered, retried on the next tick: {undelivered}")
+        await self.cache.set(UNANNOUNCED_REPAIRS_CACHE_KEY, json.dumps(undelivered), ttl_seconds=ALERT_TTL_SECONDS)
+
+    async def _repair_booking(self, *, booking_uid: str, now: datetime) -> bool:
+        """Carry the webhook's work on; participants are not notified, it is unknown whether they were."""
+        booking = await self.booking_db.get_booking(booking_uid)
+        if booking is None:
+            logger.warning(f"Booking {booking_uid} to repair is gone")
+            return False
+        # The listing is a snapshot; the meeting controller checks the status again under the booking lock.
+        if booking.status != ACCEPTED_BOOKING_STATUS:
+            logger.info(f"Booking {booking_uid} to repair is {booking.status} now, skipped")
+            return False
+        row = await self.zoom_db.get_by_booking_uid(booking_uid)
+        if row is not None and row.status == ZoomMeetingStatus.MANUAL:
+            logger.info(f"Booking {booking_uid} is left to manual migration, not repaired")
+            return False
+        # The listing is a snapshot: a webhook may have finished the booking since, then there is nothing to restore.
+        if _is_published(row):
+            logger.info(f"Meeting for booking {booking_uid} is already published, no repair needed")
+            return False
+        # Without a row of its own a rescheduled booking still has to take the old booking's meeting over.
+        repair = (
+            self.meeting_controller.reschedule_meeting
+            if booking.from_reschedule and row is None
+            else self.meeting_controller.create_meeting
+        )
+        await repair(booking=booking)
+        row = await self.zoom_db.get_by_booking_uid(booking_uid)
+        if _is_published(row):
+            logger.info(f"Meeting for booking {booking_uid} repaired")
+            return True
+        logger.warning(f"Meeting for booking {booking_uid} is still not repaired")
+        window_start, _ = meeting_window(booking.start_time)
+        if window_start - now < URGENT_REPAIR_BEFORE_START:
+            error = html.escape(row.last_error) if row and row.last_error else "нет данных"
+            await self._alert_once(
+                room=booking_uid,
+                key=REPAIR_ALERT_KEY,
+                text=f"Срочно: встреча для брони {booking_uid} (начало {booking.start_time:%d.%m.%Y %H:%M} UTC) "
+                f"не создана, до начала меньше часа. Ошибка: {error}",
+            )
+        return False
+
+    async def _alert_once(self, *, room: str, key: str, text: str) -> None:
+        """Send the alert once; it is marked as sent only when delivered, so a Telegram failure is retried."""
+        if await self.notification_state_controller.was_notified(room, key=key):
+            return
+        if not await self.notification_controller.notify_admins(text):
+            logger.warning(f"Alert {key} for {room} was not delivered, it is retried")
+            return
+        await self.notification_state_controller.mark_notified(room, ttl_seconds=ALERT_TTL_SECONDS, key=key)

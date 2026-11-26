@@ -2,6 +2,7 @@ import datetime
 from typing import Any
 
 from app.adapters.db import BookingDatabaseAdapter
+from tests.fakes import FakeSqlExecutor
 
 
 BASE_BOOKING_ROW: dict[str, Any] = {
@@ -60,31 +61,6 @@ BASE_BOOKING_ROW: dict[str, Any] = {
     "client_email": "client@example.test",
     "client_time_zone": "Europe/Moscow",
 }
-
-
-class FakeSqlExecutor:
-    def __init__(self, *, fetch_one_result: dict | None = None, fetch_all_result: list[dict] | None = None) -> None:
-        self.fetch_one_result = fetch_one_result
-        self.fetch_all_result = fetch_all_result or []
-        self.fetch_one_calls: list[tuple[str, dict]] = []
-        self.fetch_all_calls: list[tuple[str, dict]] = []
-
-    async def fetch_one(self, query: str, values: dict) -> dict | None:
-        self.fetch_one_calls.append((query, values))
-        return self.fetch_one_result
-
-    async def fetch_all(self, query: str, values: dict) -> list[dict]:
-        self.fetch_all_calls.append((query, values))
-        return self.fetch_all_result
-
-    async def execute(self, query: str, values: dict) -> None:
-        raise NotImplementedError
-
-    async def execute_returning(self, query: str, values: dict) -> dict | None:
-        raise NotImplementedError
-
-    async def execute_in_transaction(self, statements: list[tuple[str, dict]]) -> None:
-        raise NotImplementedError
 
 
 class TestGetBooking:

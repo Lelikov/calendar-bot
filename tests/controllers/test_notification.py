@@ -1,67 +1,11 @@
-from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from app.controllers.notification import NotificationController
-from app.dtos import BookingClientDTO, BookingDTO, CancellationRefund, TriggerEvent, UserDTO
-from app.settings import Settings
-
-
-def make_settings(**overrides: Any) -> Settings:
-    defaults: dict[str, Any] = {
-        "base_webhook_url": "https://example.test/webhook",
-        "bot_token": "test-bot-token",
-        "cal_signature": "test-cal-signature",
-        "jitsi_jwt_token": "test-jitsi-token",
-        "meeting_jwt_aud": "test-aud",
-        "meeting_jwt_iss": "test-iss",
-        "postgres_dsn": "postgresql://user:pass@localhost/test",
-        "shortner_url": "https://short.test",
-        "from_email": "noreply@example.test",
-        "email_api_url": "https://email.test",
-        "email_api_key": "test-email-key",
-        "telegram_my_token": "test-telegram-token",
-        "admin_api_token": "test-admin-token",
-        "chat_api_key": "test-chat-key",
-        "chat_api_secret": "test-chat-secret",
-        "chat_user_id_encryption_key": "test-chat-enc-key",
-        "offer_url": "https://offer.test",
-    }
-    defaults.update(overrides)
-    return Settings(**defaults)
-
-
-def make_user(**overrides: Any) -> UserDTO:
-    defaults: dict[str, Any] = {
-        "id": 1,
-        "name": "Psychologist",
-        "email": "psychologist@example.test",
-        "locked": False,
-        "time_zone": "Europe/Moscow",
-    }
-    defaults.update(overrides)
-    return UserDTO(**defaults)
-
-
-def make_booking(**overrides: Any) -> BookingDTO:
-    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
-    defaults: dict[str, Any] = {
-        "created_at": now,
-        "end_time": now,
-        "ical_sequence": 0,
-        "id": 1,
-        "is_recorded": False,
-        "paid": True,
-        "responses": {"name": "Client", "email": "client@example.test"},
-        "start_time": now,
-        "status": "accepted",
-        "title": "Consultation",
-        "uid": "booking-uid",
-        "client": BookingClientDTO(name="Client", email="client@example.test", time_zone="Europe/Moscow"),
-    }
-    defaults.update(overrides)
-    return BookingDTO(**defaults)
+from app.dtos import CancellationRefund, TriggerEvent
+from tests.factories import make_booking, make_settings, make_user
 
 
 class TestBuildRebookUrl:
@@ -231,3 +175,48 @@ class TestClientCancellationEmailRebookUrl:
         assert len(email_controller.calls) == 1
         context = email_controller.calls[0]["context"]
         assert context["RebookUrl"] == "https://booking.zhivaya.org/team/zhivaya/volunteer-psychologist"
+
+
+class TestNotifyAdmins:
+    async def test_notify_admins_sends_to_every_admin_and_survives_failure(self) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = [RuntimeError("blocked"), None]
+        controller = NotificationController(
+            db=None,
+            bot=bot,
+            settings=make_settings(admin_chat_ids=[1, 2]),
+            email_controller=FakeEmailController(),
+        )
+
+        await controller.notify_admins("<b>alert</b>")
+
+        assert [call.kwargs["chat_id"] for call in bot.send_message.await_args_list] == [1, 2]
+        first = bot.send_message.await_args_list[0].kwargs
+        assert first["text"] == "<b>alert</b>"
+        assert first["parse_mode"] == "HTML"
+        assert first["link_preview_options"].is_disabled is True
+
+
+class TestNotifyAdminsDelivery:
+    def controller(self, bot: AsyncMock, admin_chat_ids: list[int]) -> NotificationController:
+        return NotificationController(
+            db=None,
+            bot=bot,
+            settings=make_settings(admin_chat_ids=admin_chat_ids),
+            email_controller=FakeEmailController(),
+        )
+
+    async def test_delivered_when_one_admin_received_it(self) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = [RuntimeError("blocked"), None]
+
+        assert await self.controller(bot, [1, 2]).notify_admins("alert") is True
+
+    async def test_not_delivered_when_every_send_failed(self) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = RuntimeError("Telegram unavailable")
+
+        assert await self.controller(bot, [1, 2]).notify_admins("alert") is False
+
+    async def test_not_delivered_without_admin_chats(self) -> None:
+        assert await self.controller(AsyncMock(), []).notify_admins("alert") is False
