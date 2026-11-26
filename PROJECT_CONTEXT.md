@@ -22,6 +22,9 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
     dry run by default, `--apply` to write. Logic in `controllers/zoom_migration.py`; bookings whose window has
     opened or whose organizer was reassigned go to "manual"; `--apply` persists that as a `zoom_meeting` row with
     status `manual` (no host), which the repair job and webhooks then leave alone. Exits with 1 when any booking failed.
+  - The repair job never takes a booking without a `zoom_meeting` row that was created before `zoom_released_at`
+    (the moment this service started making Zoom meetings; unset, it is `zoom_enabled_since`):
+    such bookings are migrated only by this script, so a `failed` one stays without Zoom until the script is re-run.
   - Shipped in the Docker image: `python -m scripts.migrate_to_zoom [--apply]`.
 
 ## HTTP Routes
@@ -43,7 +46,8 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
     checks that Cal.com's Zoom license limits (`Team.zoomLicenseLimit`, `EventType.usesZoomLicense`) fit the
     configured hosts. Answers `{"closed", "cleaned", "polled", "collected", "repaired"}` counts.
 - `POST /webhook/zoom`
-  - Validates Zoom signature (`x-zm-signature`, HMAC-SHA256 with the webhook secret token) and answers the
+  - Validates Zoom signature (`x-zm-signature`, HMAC-SHA256 with the webhook secret token), rejects a
+    `x-zm-request-timestamp` more than 90 minutes away from now (replay protection; the window covers Zoom's own retries) and answers the
     `endpoint.url_validation` challenge; malformed payloads are acknowledged.
   - Stores participant events and forwards them to `ZoomWebhookController`.
 
@@ -86,6 +90,11 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     handler that outlived its lock stops. The version is checked before every Shortify write; a stale write that
     was sent anyway (answered or not) unpublishes the current row for the repair job. A lost row deletes its Zoom meeting only if no
     active row (looked up by `zoom_meeting_id`) still uses it.
+  - Every meeting is created with the agenda `booking:{uid}`. Creation is not repeated after a network error;
+    a run that resumes a row left by an earlier one first looks the meeting up in the host's list by that agenda and takes it, so a
+    meeting whose create answer was lost is not left behind (needs the Zoom scope to list a user's meetings; when
+    the list cannot be read the meeting is created anyway). An unfinished row registered for an organizer the
+    booking no longer has (a reschedule that changed the organizer) drops that registration before publishing.
   - Deleting a meeting (close and cleanup queue) ends it first: Zoom does not delete a meeting in progress.
     Ending is asynchronous, so after a successful end the delete is retried a few times on code 3002.
 - `MeetingSchedulerController`

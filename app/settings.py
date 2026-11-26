@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import final
 
 from pydantic import AwareDatetime, Field
@@ -45,8 +46,15 @@ class Settings(BaseSettings):
     zoom_webhook_secret_token: str = Field(strict=True)
     zoom_host_user_ids: list[str] = Field(min_length=1)
     zoom_enabled_since: AwareDatetime
+    # When this service started making Zoom meetings. A booking created earlier and still without a meeting belongs
+    # to scripts/migrate_to_zoom.py, the repair job leaves it alone. Unset, it is zoom_enabled_since.
+    zoom_released_at: AwareDatetime | None = None
     zoom_api_url: str = "https://api.zoom.us/v2"
     zoom_oauth_url: str = "https://zoom.us/oauth/token"
+
+    @property
+    def zoom_repair_created_since(self) -> datetime:
+        return self.zoom_released_at or self.zoom_enabled_since
 
     class Config:
         env_file = ".env"

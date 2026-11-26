@@ -47,6 +47,8 @@ DELETE_AFTER_END_DELAY_SECONDS = 2
 ORGANIZER_URL_METADATA_KEY = "videoCallUrl"
 CLIENT_URL_METADATA_KEY = "clientVideoCallUrl"
 CLIENT_EXTERNAL_ID_PREFIX = "client_"
+# Written to the agenda of every meeting we create: the only way to find a meeting whose create answer was lost.
+AGENDA_PREFIX = "booking:"
 
 WINDOW_BEFORE_START = timedelta(minutes=4)
 WINDOW_AFTER_START = timedelta(minutes=54)
@@ -59,6 +61,8 @@ MANUAL_ALERT_KEY = "zoom_manual_alert"
 MANUAL_ALERT_TTL_SECONDS = 30 * 24 * 60 * 60
 UNPROTECTED_ALERT_KEY = "zoom_unprotected_alert"
 UNPROTECTED_ALERT_TTL_SECONDS = 7 * 24 * 60 * 60
+STUCK_LINK_ALERT_KEY = "zoom_stuck_link_alert"
+STUCK_LINK_ALERT_TTL_SECONDS = 24 * 60 * 60
 
 NO_LINKS = MeetingLinksDTO(organizer_url=None, client_url=None)
 ACCEPTED_BOOKING_STATUS = "accepted"
@@ -381,7 +385,7 @@ class MeetingController(IMeetingController):
 
     async def _alert_reassign_without_meeting(self, booking: BookingDTO) -> None:
         # A booking under Zoom gets its meeting from the repair job, already registered for the new organizer.
-        if booking.start_time >= self.settings.zoom_enabled_since:
+        if self._is_repaired_without_row(booking):
             logger.warning(f"Booking {booking.uid} has no Zoom meeting yet, the repair job creates it")
             await self.notification_controller.notify_admins(
                 f"Бронь {booking.uid}: Zoom-встреча ещё не создана, переназначение выполнит доделывание",
@@ -390,6 +394,16 @@ class MeetingController(IMeetingController):
         logger.error(f"Booking {booking.uid} has no Zoom meeting, organizer must be reassigned by hand")
         await self.notification_controller.notify_admins(
             f"Бронь {booking.uid} без Zoom-встречи: переназначение организатора нужно сделать вручную",
+        )
+
+    def _is_repaired_without_row(self, booking: BookingDTO) -> bool:
+        """Mirror the repair listing: a booking made before Zoom belongs to the migration script, not to the repair."""
+        created_at = booking.created_at
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        return (
+            booking.start_time >= self.settings.zoom_enabled_since
+            and created_at >= self.settings.zoom_repair_created_since
         )
 
     async def _drop_organizer(self, *, meeting: ZoomMeetingDTO, new_email: str, old_booking_uid: str) -> bool:
@@ -409,11 +423,7 @@ class MeetingController(IMeetingController):
         # A rescheduled booking's link may still be under the old uid if the move was never published.
         if not await self._delete_links(meeting.booking_uid, old_booking_uid):
             logger.error(f"Short link of booking {meeting.booking_uid} was not deleted, organizer is not reassigned")
-            # Cal.com does not resend the webhook, so without this nobody learns the new organizer has no link.
-            await self.notification_controller.notify_admins(
-                f"Бронь {meeting.booking_uid}: не удалось удалить короткую ссылку прежнего организатора, "
-                f"переназначение не выполнено — сделайте вручную",
-            )
+            await self._alert_stuck_link(booking_uid=meeting.booking_uid, new_email=new_email)
             return False
         action = CleanupActionDTO(
             kind=CleanupKind.CANCEL_REGISTRANT,
@@ -441,6 +451,26 @@ class MeetingController(IMeetingController):
         )
         await self._run_cleanup(saved)
         return True
+
+    async def _alert_stuck_link(self, *, booking_uid: str, new_email: str) -> None:
+        """Alert once per booking and new organizer: the repair job may come back to an unfinished row many times.
+
+        Cal.com does not resend the webhook, so without the alert nobody learns the new organizer has no link.
+        """
+        room = f"{booking_uid}:{new_email}"
+        if await self.notification_state_controller.was_notified(room, key=STUCK_LINK_ALERT_KEY):
+            return
+        delivered = await self.notification_controller.notify_admins(
+            f"Бронь {booking_uid}: не удалось удалить короткую ссылку прежнего организатора, "
+            f"переназначение не выполнено — сделайте вручную",
+        )
+        if not delivered:
+            return
+        await self.notification_state_controller.mark_notified(
+            room,
+            ttl_seconds=STUCK_LINK_ALERT_TTL_SECONDS,
+            key=STUCK_LINK_ALERT_KEY,
+        )
 
     async def _delete_links(self, *external_ids: str) -> bool:
         """Delete the links that exist; True only when none of them is left or could be left."""
@@ -503,6 +533,8 @@ class MeetingController(IMeetingController):
     async def _create_or_resume(self, *, booking: BookingDTO, old_booking_uid: str) -> MeetingLinksDTO:
         """Carry the booking's meeting on from whatever step a previous run stopped at. Caller holds the lock."""
         meeting = await self.zoom_db.get_by_booking_uid(booking.uid)
+        # A row found here was left by an earlier run, which may have died right after Zoom created its meeting.
+        resumed = meeting is not None
         if meeting is None:
             meeting = await self._reserve(booking)
         if meeting is None:
@@ -510,8 +542,11 @@ class MeetingController(IMeetingController):
         if meeting.status == ZoomMeetingStatus.MANUAL:
             await self._alert_manual(booking.uid)
             return NO_LINKS
+        meeting = await self._drop_stale_organizer(booking=booking, meeting=meeting, old_booking_uid=old_booking_uid)
+        if meeting is None:
+            return NO_LINKS
         if meeting.status == ZoomMeetingStatus.PENDING:
-            scheduled = await self._schedule(booking=booking, meeting=meeting)
+            scheduled = await self._schedule(booking=booking, meeting=meeting, resumed=resumed)
             if scheduled is None:
                 return NO_LINKS
             # A meeting kept from an earlier run (a reassignment, a failed attempt) may still carry an old time:
@@ -525,6 +560,33 @@ class MeetingController(IMeetingController):
         if meeting.links_published_at is None:
             return await self._resume_publish(booking=booking, meeting=meeting, old_booking_uid=old_booking_uid)
         return await self._read_published_links(booking=booking, meeting=meeting)
+
+    async def _drop_stale_organizer(
+        self,
+        *,
+        booking: BookingDTO,
+        meeting: ZoomMeetingDTO,
+        old_booking_uid: str,
+    ) -> ZoomMeetingDTO | None:
+        """Make sure an unfinished row is not published for an organizer the booking no longer has; None to stop.
+
+        A reschedule may change the organizer too (round-robin picks another one), and the moved row still holds
+        the old organizer's registration: published as it is, the new organizer would join as the old one, who
+        would keep access. A published row is left alone: its organizer changes only through reassign_organizer.
+        """
+        organizer = meeting.organizer
+        if booking.user is None or organizer is None or not is_unfinished(meeting):
+            return meeting
+        if organizer.email == booking.user.email:
+            return meeting
+        logger.warning(f"Unfinished meeting of booking {booking.uid} is registered for another organizer, dropping it")
+        if not await self._drop_organizer(
+            meeting=meeting,
+            new_email=booking.user.email,
+            old_booking_uid=old_booking_uid,
+        ):
+            return None
+        return await self.zoom_db.get_by_booking_uid(booking.uid)
 
     async def _resume_publish(
         self,
@@ -655,12 +717,18 @@ class MeetingController(IMeetingController):
             key=NO_HOST_ALERT_KEY,
         )
 
-    async def _schedule(self, *, booking: BookingDTO, meeting: ZoomMeetingDTO) -> ZoomMeetingDTO | None:
+    async def _schedule(
+        self,
+        *,
+        booking: BookingDTO,
+        meeting: ZoomMeetingDTO,
+        resumed: bool,
+    ) -> ZoomMeetingDTO | None:
         """Create the Zoom meeting and both registrations for a pending row; None if it did not get scheduled.
 
         Steps already done by an earlier attempt are skipped, so a retry does not leave a second meeting behind.
         """
-        progress, error = await self._create_zoom_parts(booking=booking, meeting=meeting)
+        progress, error = await self._create_zoom_parts(booking=booking, meeting=meeting, resumed=resumed)
         if error is not None:
             await self.meeting_log.record_bot(
                 kind="zoom_error",
@@ -697,32 +765,38 @@ class MeetingController(IMeetingController):
         *,
         booking: BookingDTO,
         meeting: ZoomMeetingDTO,
+        resumed: bool,
     ) -> tuple[ZoomMeetingDTO, ZoomError | None]:
-        progress, error = await self._try_create_zoom_parts(booking=booking, meeting=meeting)
+        progress, error = await self._try_create_zoom_parts(booking=booking, meeting=meeting, search_lost=resumed)
         if not isinstance(error, ZoomNotFoundError) or meeting.zoom_meeting_id is None:
             return progress, error
         # The meeting saved by an earlier attempt is gone in Zoom; retrying it would fail until the window ends.
+        # No search here: the host's list may still show the very meeting that has just answered "not found".
         logger.warning(f"Zoom meeting {meeting.zoom_meeting_id} of booking {booking.uid} is gone, creating a new one")
         fresh = replace(meeting, zoom_meeting_id=None, organizer=None, client=None)
-        return await self._try_create_zoom_parts(booking=booking, meeting=fresh)
+        return await self._try_create_zoom_parts(booking=booking, meeting=fresh, search_lost=False)
 
     async def _try_create_zoom_parts(
         self,
         *,
         booking: BookingDTO,
         meeting: ZoomMeetingDTO,
+        search_lost: bool,
     ) -> tuple[ZoomMeetingDTO, ZoomError | None]:
         """Return what got created even on failure, so it is saved and not created twice."""
         progress = meeting
         try:
             zoom_meeting_id = progress.zoom_meeting_id
+            if zoom_meeting_id is None and search_lost:
+                zoom_meeting_id = await self._find_lost_meeting(booking=booking, meeting=progress)
             if zoom_meeting_id is None:
                 zoom_meeting_id = await self.zoom_client.create_meeting(
                     host_user_id=progress.host_user_id,
                     topic=booking.title,
                     start_time=booking.start_time,
+                    agenda=f"{AGENDA_PREFIX}{booking.uid}",
                 )
-                progress = replace(progress, zoom_meeting_id=zoom_meeting_id)
+            progress = replace(progress, zoom_meeting_id=zoom_meeting_id)
             if progress.organizer is None and booking.user is not None:
                 organizer = await self.zoom_client.add_registrant(
                     zoom_meeting_id=zoom_meeting_id,
@@ -741,6 +815,28 @@ class MeetingController(IMeetingController):
             logger.exception(f"Failed to create Zoom meeting for booking {booking.uid}")
             return progress, error
         return progress, None
+
+    async def _find_lost_meeting(self, *, booking: BookingDTO, meeting: ZoomMeetingDTO) -> int | None:
+        """Find the meeting an earlier run may have left in Zoom: created there, the answer lost or never saved here.
+
+        Creating again would leave that one on the host for good. A meeting already queued for deletion is not
+        taken back. When the list cannot be read the meeting is created anyway: a possible stray meeting on the
+        host costs less than a booking that never gets one.
+        """
+        try:
+            found = await self.zoom_client.find_meetings(
+                host_user_id=meeting.host_user_id,
+                agenda=f"{AGENDA_PREFIX}{booking.uid}",
+            )
+        except ZoomError:
+            logger.exception(f"Could not look for a lost Zoom meeting of booking {booking.uid}, creating a new one")
+            return None
+        queued = {item.zoom_meeting_id for item in meeting.pending_cleanup if item.kind == CleanupKind.DELETE_MEETING}
+        lost = [zoom_meeting_id for zoom_meeting_id in found if zoom_meeting_id not in queued]
+        if not lost:
+            return None
+        logger.warning(f"Zoom meeting {lost[0]} of booking {booking.uid} was left by an earlier attempt, taking it")
+        return lost[0]
 
     async def _abandon_zoom_meeting(self, *, booking_uid: str, zoom_meeting_id: int | None) -> None:
         """Queue a meeting created for a row that moved on (e.g. cancelled meanwhile) for deletion."""
@@ -1003,7 +1099,29 @@ class MeetingController(IMeetingController):
             return await self.shortener.get_url(external_id=external_id)
         except UrlShortenerError:
             logger.exception(f"Could not read short link {external_id}")
+        return await self._url_without_shortener(
+            booking,
+            is_client=external_id_prefix == CLIENT_EXTERNAL_ID_PREFIX,
+        )
+
+    async def _url_without_shortener(self, booking: BookingDTO, *, is_client: bool) -> str | None:
+        """Find a link that works while Shortify cannot be asked; None only when the meeting is not ready yet.
+
+        The caller tells a participant without a link that it comes later, and only the repair job sends it then.
+        The repair job never returns to a published meeting or to one it does not own, so those must get a link now.
+        """
+        row = await self.zoom_db.get_by_booking_uid(booking.uid)
+        if row is None and self._is_repaired_without_row(booking):
+            # Ours, only not made yet: the metadata holds at most Cal.com's own video link, never a Zoom one.
             return None
+        if row is None or row.status == ZoomMeetingStatus.MANUAL:
+            # Not our meeting (before Zoom or migrated by hand): the short link itself is kept in Cal.com's metadata.
+            metadata = booking.metadata if isinstance(booking.metadata, dict) else {}
+            return metadata.get(CLIENT_URL_METADATA_KEY if is_client else ORGANIZER_URL_METADATA_KEY) or None
+        if row.status != ZoomMeetingStatus.SCHEDULED or row.links_published_at is None:
+            return None
+        registrant = row.client if is_client else row.organizer
+        return registrant.join_url if registrant else None
 
     async def _ensure_metadata_sync(self, uid: str) -> None:
         """Wait until Cal.com has written its own metadata, so our merge is not overwritten.

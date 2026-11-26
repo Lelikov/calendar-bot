@@ -82,6 +82,9 @@ class FakeCache:
     async def set(self, key: str, value: Any, ttl_seconds: int | None = None) -> None:
         self.store[key] = (value, None if ttl_seconds is None else self.clock() + ttl_seconds)
 
+    async def delete(self, key: str) -> None:
+        self.store.pop(key, None)
+
     async def acquire_lock(self, *, key: str, ttl_seconds: int) -> str | None:
         if self._alive(key):
             return None
@@ -263,10 +266,22 @@ class FakeZoomMeetingDb:
         *,
         now: datetime,
         settled_before: datetime,
+        urgent_starting_before: datetime,
+        urgent_settled_before: datetime,
         starting_from: datetime,
+        created_from: datetime,
     ) -> list[str]:
         await asyncio.sleep(0)
-        self.repair_calls.append({"now": now, "settled_before": settled_before, "starting_from": starting_from})
+        self.repair_calls.append(
+            {
+                "now": now,
+                "settled_before": settled_before,
+                "urgent_starting_before": urgent_starting_before,
+                "urgent_settled_before": urgent_settled_before,
+                "starting_from": starting_from,
+                "created_from": created_from,
+            },
+        )
         if not self.respect_rows_in_repair:
             return list(self.repair_uids)
         # The zoom_meeting half of the real condition: no row, a pending one or a scheduled unpublished one.
@@ -389,6 +404,8 @@ class FakeZoomClient:
         self.created: list[int] = []
         self.deleted: list[int] = []
         self.missing_meetings: set[int] = set()
+        # What Zoom holds, as id -> (host, agenda); put one here to play a meeting whose create answer was lost.
+        self.host_meetings: dict[int, tuple[str, str]] = {}
         # Dashboard answers keyed by the `meeting` argument (numeric id or session uuid). No data: metrics -> None,
         # live participants/qos raise ZoomNotFoundError (meeting not running, like the real adapter), past -> [].
         self.metrics: dict[str, dict] = {}
@@ -410,11 +427,20 @@ class FakeZoomClient:
             msg = f"Meeting {kwargs['zoom_meeting_id']} not found"
             raise ZoomNotFoundError(msg)
 
-    async def create_meeting(self, *, host_user_id: str, topic: str, start_time: datetime) -> int:
+    async def create_meeting(self, *, host_user_id: str, topic: str, start_time: datetime, agenda: str) -> int:
         await self._enter("create_meeting", host_user_id=host_user_id, topic=topic, start_time=start_time)
         self._next_meeting_id += 1
         self.created.append(self._next_meeting_id)
+        self.host_meetings[self._next_meeting_id] = (host_user_id, agenda)
         return self._next_meeting_id
+
+    async def find_meetings(self, *, host_user_id: str, agenda: str) -> list[int]:
+        await self._enter("find_meetings", host_user_id=host_user_id, agenda=agenda)
+        return [
+            meeting_id
+            for meeting_id, found in self.host_meetings.items()
+            if found == (host_user_id, agenda) and meeting_id not in self.deleted
+        ]
 
     async def update_meeting_time(self, *, zoom_meeting_id: int, start_time: datetime) -> None:
         await self._enter("update_meeting_time", zoom_meeting_id=zoom_meeting_id, start_time=start_time)

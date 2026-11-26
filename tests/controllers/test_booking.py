@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.controllers.booking import CALENDAR_PAY_CANCELLATION_PREFIX, BookingController
-from app.controllers.meet_notification_state import MEETING_LINK_PENDING_KEY
+from app.controllers.meet_notification_state import MEETING_LINK_PENDING_KEY, MEETING_LINK_SENT_KEY
 from app.dtos import (
     BookingDTO,
     BookingEventDTO,
@@ -168,6 +168,8 @@ async def test_reassignment_without_link_marks_organizer_pending(env: Env) -> No
     await env.controller.handle_booking(make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED))
 
     assert pending_link_rooms(env) == ["booking-uid:organizer"]
+    # A link sent to the previous organizer must not count as sent to the new one.
+    env.state.clear_notified.assert_awaited_once_with(room="booking-uid:organizer", key=MEETING_LINK_SENT_KEY)
 
 
 async def test_reminder_without_link_marks_client_pending(env: Env) -> None:

@@ -26,6 +26,9 @@ from app.settings import Settings
 
 logger = structlog.get_logger(__name__)
 background_tasks: set[Task[Awaitable[None] | None]] = set()
+# Zoom repeats an undelivered webhook 5, 25 and 85 minutes after the first try and does not document whether the
+# repeat is signed with a new timestamp. A 403 is never repeated, so the tolerance has to cover the last one.
+ZOOM_TIMESTAMP_TOLERANCE_SECONDS = 90 * 60
 
 root_router = APIRouter(
     prefix="",
@@ -60,7 +63,15 @@ async def validate_mail_signature(request: Request, settings: Settings) -> bool:
 def validate_zoom_signature(*, body: bytes, timestamp: str, signature: str, secret: str) -> bool:
     message = b"v0:" + timestamp.encode() + b":" + body
     expected = "v0=" + hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(signature, expected)
+    # Compared as bytes: compare_digest raises on a non-ASCII str, and the header comes from anyone.
+    return hmac.compare_digest(signature.encode(), expected.encode())
+
+
+def is_fresh_zoom_timestamp(*, timestamp: str, now: datetime) -> bool:
+    """Tell whether the signed timestamp is close to now, so a recorded request cannot be sent again later."""
+    if not timestamp.isascii() or not timestamp.isdigit():
+        return False
+    return abs(now.timestamp() - int(timestamp)) <= ZOOM_TIMESTAMP_TOLERANCE_SECONDS
 
 
 def zoom_url_validation_response(*, plain_token: str, secret: str) -> dict[str, str]:
@@ -159,6 +170,7 @@ async def zoom_webhook(
     if (
         not signature
         or not timestamp
+        or not is_fresh_zoom_timestamp(timestamp=timestamp, now=datetime.now(UTC))
         or not validate_zoom_signature(
             body=body,
             timestamp=timestamp,

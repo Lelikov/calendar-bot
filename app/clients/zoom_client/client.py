@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 import niquests
 from niquests import AsyncSession
-from tenacity import stop_after_attempt
+from tenacity import retry_if_exception_type, stop_after_attempt
 
 from app.clients.base_client import BaseClient
 from .exceptions import (
@@ -26,6 +26,7 @@ MEETING_IN_PROGRESS_CODE = 3002
 DASHBOARD_TIMEOUT_SECONDS = 10
 PARTICIPANTS_PAGE_SIZE = 30
 QOS_PAGE_SIZE = 10
+MEETINGS_PAGE_SIZE = 300
 MEETING_SETTINGS: dict[str, Any] = {
     "join_before_host": True,
     "jbh_time": 5,
@@ -95,6 +96,7 @@ async def fetch_access_token(
 class ZoomClient(BaseClient):
     def __init__(
         self,
+        *,
         api_url: str,
         api_key: str,
         timeout: int = 30,
@@ -113,12 +115,24 @@ class ZoomClient(BaseClient):
             session=session,
         )
 
-    async def create_meeting(self, *, host_user_id: str, topic: str, start_time: datetime) -> dict[str, Any]:
-        return await self._make_request(
+    async def create_meeting(
+        self,
+        *,
+        host_user_id: str,
+        topic: str,
+        start_time: datetime,
+        agenda: str,
+    ) -> dict[str, Any]:
+        # Creating is not idempotent: after a network error Zoom may have made the meeting, and a repeat would
+        # leave a second one nobody knows about. A 429 is safe to repeat - nothing was created.
+        request = ZoomClient._make_request.retry_with(retry=retry_if_exception_type(ZoomRateLimitError))
+        return await request(
+            self,
             method="POST",
             endpoint=f"/users/{host_user_id}/meetings",
             json_data={
                 "topic": topic,
+                "agenda": agenda,
                 "type": 2,
                 "start_time": start_time.strftime(TIME_FORMAT),
                 "timezone": "UTC",
@@ -126,6 +140,18 @@ class ZoomClient(BaseClient):
                 "settings": dict(MEETING_SETTINGS),
             },
         )
+
+    async def list_meetings(self, *, host_user_id: str) -> list[dict[str, Any]]:
+        """List the host's scheduled meetings that have not expired, whether or not their start time has passed."""
+        meetings: list[dict[str, Any]] = []
+        params: dict[str, Any] = {"type": "scheduled", "page_size": MEETINGS_PAGE_SIZE}
+        while True:
+            body = await self._make_request(method="GET", endpoint=f"/users/{host_user_id}/meetings", params=params)
+            meetings.extend(body.get("meetings") or [])
+            next_page_token = body.get("next_page_token")
+            if not next_page_token:
+                return meetings
+            params = {**params, "next_page_token": next_page_token}
 
     async def update_meeting_time(self, *, zoom_meeting_id: int, start_time: datetime) -> None:
         await self._make_request(

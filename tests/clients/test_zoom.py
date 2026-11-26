@@ -110,16 +110,34 @@ async def test_create_meeting_sends_spec_settings() -> None:
         host_user_id="host-1",
         topic="Консультация",
         start_time=START,
+        agenda="booking:uid-1",
     )
 
     call = session.calls[0]
     assert call["url"].endswith("/users/host-1/meetings")
     assert call["headers"]["Authorization"] == "Bearer token-1"
     assert call["json"]["duration"] == 54
+    assert call["json"]["agenda"] == "booking:uid-1"
     assert call["json"]["start_time"] == "2026-01-01T12:00:00Z"
     assert call["json"]["settings"] == EXPECTED_SETTINGS
     assert call["json"]["settings"]["registrants_confirmation_email"] is False
     assert meeting_id == 123456
+
+
+async def test_find_meetings_pages_through_the_host_list_and_matches_the_agenda() -> None:
+    session = FakeSession(
+        [
+            FakeResponse(200, {"meetings": [{"id": 1, "agenda": "booking:other"}], "next_page_token": "next"}),
+            FakeResponse(200, {"meetings": [{"id": 2, "agenda": "booking:uid-1"}, {"id": 3}]}),
+        ],
+    )
+
+    found = await make_adapter(session).find_meetings(host_user_id="host-1", agenda="booking:uid-1")
+
+    assert found == [2]
+    assert session.calls[0]["url"].endswith("/users/host-1/meetings")
+    assert session.calls[0]["params"] == {"type": "scheduled", "page_size": 300}
+    assert session.calls[1]["params"] == {"type": "scheduled", "page_size": 300, "next_page_token": "next"}
 
 
 def registrant_response(registrant_id: str = "reg-1", join_url: str = "https://zoom.test/j/1") -> dict[str, Any]:
@@ -362,6 +380,31 @@ def no_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
         return None
 
     monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+
+@pytest.mark.usefixtures("no_retry_sleep")
+async def test_create_meeting_is_not_repeated_after_network_error() -> None:
+    session = FakeSession()
+    session.request_error = niquests.exceptions.ConnectionError("connection reset")
+
+    with pytest.raises(ZoomError, match="connection reset"):
+        await make_adapter(session).create_meeting(host_user_id="host-1", topic="t", start_time=START, agenda="a")
+
+    # Zoom may have created the meeting before the connection broke; a second POST would leave a stray one.
+    assert len(session.calls) == 1
+
+
+@pytest.mark.usefixtures("no_retry_sleep")
+async def test_create_meeting_is_repeated_after_rate_limit() -> None:
+    session = FakeSession(
+        [FakeResponse(429, {"code": 429, "message": "Too many"}), FakeResponse(201, {"id": 123456})],
+    )
+
+    assert (
+        await make_adapter(session).create_meeting(host_user_id="host-1", topic="t", start_time=START, agenda="a")
+        == 123456
+    )
+    assert len(session.calls) == 2
 
 
 @pytest.mark.usefixtures("no_retry_sleep")

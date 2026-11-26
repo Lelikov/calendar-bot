@@ -461,7 +461,14 @@ async def test_repair_passes_zoom_enabled_since(env: Env) -> None:
     await env.scheduler.tick(now=now)
 
     assert env.zoom_db.repair_calls == [
-        {"now": now, "settled_before": now - timedelta(minutes=5), "starting_from": env.settings.zoom_enabled_since},
+        {
+            "now": now,
+            "settled_before": now - timedelta(minutes=5),
+            "urgent_starting_before": now + timedelta(hours=1),
+            "urgent_settled_before": now - timedelta(minutes=1),
+            "starting_from": env.settings.zoom_enabled_since,
+            "created_from": env.settings.zoom_enabled_since,
+        },
     ]
 
 

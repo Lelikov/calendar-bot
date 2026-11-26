@@ -45,6 +45,7 @@ def _raw_leave_reason(raw: object) -> str | None:
 class ZoomWebhookController(IZoomWebhookController):
     def __init__(
         self,
+        *,
         zoom_db: IZoomMeetingDatabaseAdapter,
         zoom_event_db: IZoomEventDatabaseAdapter,
         booking_db: IBookingDatabaseAdapter,

@@ -44,11 +44,20 @@ class ZoomAdapter(IZoomClient):
         self._token: str | None = None
         self._expires_at = 0.0
 
-    async def create_meeting(self, *, host_user_id: str, topic: str, start_time: datetime) -> int:
+    async def create_meeting(self, *, host_user_id: str, topic: str, start_time: datetime, agenda: str) -> int:
         response = await self._run(
-            lambda client: client.create_meeting(host_user_id=host_user_id, topic=topic, start_time=start_time),
+            lambda client: client.create_meeting(
+                host_user_id=host_user_id,
+                topic=topic,
+                start_time=start_time,
+                agenda=agenda,
+            ),
         )
         return int(response["id"])
+
+    async def find_meetings(self, *, host_user_id: str, agenda: str) -> list[int]:
+        meetings = await self._run(lambda client: client.list_meetings(host_user_id=host_user_id))
+        return [int(meeting["id"]) for meeting in meetings if meeting.get("agenda") == agenda]
 
     async def update_meeting_time(self, *, zoom_meeting_id: int, start_time: datetime) -> None:
         await self._run(

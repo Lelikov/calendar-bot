@@ -8,6 +8,7 @@ from app.interfaces.mail import (
 )
 from app.interfaces.meeting import (
     IMeetingController,
+    IMeetingDashboardController,
     IMeetingLogController,
     IMeetingSchedulerController,
     INotificationStateController,
@@ -34,6 +35,7 @@ __all__ = [
     "IEmailEventDatabaseAdapter",
     "IMailWebhookController",
     "IMeetingController",
+    "IMeetingDashboardController",
     "IMeetingLogController",
     "IMeetingLogDatabaseAdapter",
     "IMeetingSchedulerController",

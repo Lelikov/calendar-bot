@@ -27,6 +27,9 @@ class CacheController(ICacheController):
     async def set(self, key: str, value: Any, ttl_seconds: int | None = None) -> None:
         await self.client.set(key, value, ex=ttl_seconds)
 
+    async def delete(self, key: str) -> None:
+        await self.client.delete(key)
+
     async def acquire_lock(self, *, key: str, ttl_seconds: int) -> str | None:
         token = uuid.uuid4().hex
         acquired = await self.client.set(key, token, nx=True, ex=ttl_seconds)

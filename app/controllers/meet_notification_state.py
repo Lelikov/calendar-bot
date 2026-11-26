@@ -35,3 +35,6 @@ class NotificationStateController(INotificationStateController):
 
     async def mark_notified(self, room: str, ttl_seconds: int, key: str) -> None:
         await self.cache_controller.set(self._build_key(room, key=key), 1, ttl_seconds=ttl_seconds)
+
+    async def clear_notified(self, *, room: str, key: str) -> None:
+        await self.cache_controller.delete(self._build_key(room, key=key))

@@ -175,11 +175,21 @@ async def test_needing_repair_passes_bounds() -> None:
     result = await ZoomMeetingDatabaseAdapter(sql).get_booking_uids_needing_repair(
         now=now,
         settled_before=settled,
+        urgent_starting_before=settled,
+        urgent_settled_before=now,
         starting_from=starting,
+        created_from=starting,
     )
 
     assert result == ["a", "b"]
-    assert sql.fetch_all_calls[0][1] == {"now": now, "settled_before": settled, "starting_from": starting}
+    assert sql.fetch_all_calls[0][1] == {
+        "now": now,
+        "settled_before": settled,
+        "urgent_starting_before": settled,
+        "urgent_settled_before": now,
+        "starting_from": starting,
+        "created_from": starting,
+    }
 
 
 async def test_needing_repair_waits_for_booking_to_settle() -> None:
@@ -188,14 +198,23 @@ async def test_needing_repair_waits_for_booking_to_settle() -> None:
     await ZoomMeetingDatabaseAdapter(sql).get_booking_uids_needing_repair(
         now=START,
         settled_before=END,
+        urgent_starting_before=END,
+        urgent_settled_before=START,
         starting_from=datetime(2025, 12, 1, tzinfo=UTC),
+        created_from=datetime(2025, 11, 1, tzinfo=UTC),
     )
 
     query = " ".join(sql.fetch_all_calls[0][0].split())
     assert (
-        '( b."updatedAt" IS NULL OR b."updatedAt" < (CAST(:settled_before AS timestamptz) AT TIME ZONE \'UTC\') )'
+        '( b."updatedAt" IS NULL OR b."updatedAt" < (CAST(:settled_before AS timestamptz) AT TIME ZONE \'UTC\') OR'
         in query
     )
+    urgent = (
+        "OR ( b.\"startTime\" < (CAST(:urgent_starting_before AS timestamptz) AT TIME ZONE 'UTC') "
+        "AND b.\"{column}\" < (CAST(:urgent_settled_before AS timestamptz) AT TIME ZONE 'UTC') )"
+    )
+    assert urgent.format(column="createdAt") in query
+    assert urgent.format(column="updatedAt") in query
 
 
 async def test_update_checks_version_and_returns_the_stored_row() -> None:
@@ -272,3 +291,36 @@ async def test_get_in_window_selects_scheduled_rows_covering_now() -> None:
     query, values = sql.fetch_all_calls[-1]
     assert "status = 'scheduled' AND window_start <= :now AND window_end > :now" in query
     assert values == {"now": START}
+
+
+async def test_needing_repair_leaves_rowless_bookings_made_before_zoom_to_the_migration() -> None:
+    sql = FakeSqlExecutor()
+
+    await ZoomMeetingDatabaseAdapter(sql).get_booking_uids_needing_repair(
+        now=START,
+        settled_before=END,
+        urgent_starting_before=END,
+        urgent_settled_before=START,
+        starting_from=datetime(2025, 12, 1, tzinfo=UTC),
+        created_from=datetime(2025, 11, 1, tzinfo=UTC),
+    )
+
+    query = " ".join(sql.fetch_all_calls[0][0].split())
+    assert "(zm.id IS NULL AND b.\"createdAt\" >= (CAST(:created_from AS timestamptz) AT TIME ZONE 'UTC'))" in query
+
+
+async def test_needing_repair_does_not_wait_after_its_own_failed_attempt() -> None:
+    sql = FakeSqlExecutor()
+
+    await ZoomMeetingDatabaseAdapter(sql).get_booking_uids_needing_repair(
+        now=START,
+        settled_before=END,
+        urgent_starting_before=END,
+        urgent_settled_before=START,
+        starting_from=datetime(2025, 12, 1, tzinfo=UTC),
+        created_from=datetime(2025, 11, 1, tzinfo=UTC),
+    )
+
+    query = " ".join(sql.fetch_all_calls[0][0].split())
+    assert "( zm.updated_at < :settled_before OR zm.last_error IS NOT NULL OR (" in query
+    assert "AND zm.updated_at < :urgent_settled_before )" in query

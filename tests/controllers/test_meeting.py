@@ -12,6 +12,7 @@ from app.controllers.meet_notification_state import NotificationStateController
 from app.controllers.meeting import (
     CLIENT_EXTERNAL_ID_PREFIX,
     DELETE_AFTER_END_ATTEMPTS,
+    NO_LINKS,
     MeetingController,
     end_and_delete,
     meeting_window,
@@ -188,7 +189,11 @@ async def test_resume_scheduled_unpublished_only_publishes(env: Env) -> None:
             window_end=WINDOW_END,
             status=ZoomMeetingStatus.SCHEDULED,
             zoom_meeting_id=555,
-            organizer=ZoomRegistrantDTO(registrant_id="r1", join_url="https://zoom.test/o", email="o@x"),
+            organizer=ZoomRegistrantDTO(
+                registrant_id="r1",
+                join_url="https://zoom.test/o",
+                email="psychologist@example.test",
+            ),
             client=ZoomRegistrantDTO(registrant_id="r2", join_url="https://zoom.test/c", email="c@x"),
         ),
     )
@@ -404,6 +409,8 @@ async def test_publish_retry_refreshes_link_already_renamed(env: Env) -> None:
 
 ORGANIZER = ZoomRegistrantDTO(registrant_id="r1", join_url="https://zoom.test/o", email="old@x")
 CLIENT = ZoomRegistrantDTO(registrant_id="r2", join_url="https://zoom.test/c", email="c@x")
+# Registered for the organizer the test bookings have (make_user); ORGANIZER is someone the booking no longer has.
+CURRENT_ORGANIZER = dataclasses.replace(ORGANIZER, email="psychologist@example.test")
 
 
 def make_row(**overrides: Any) -> ZoomMeetingDTO:
@@ -438,7 +445,7 @@ def rescheduled_booking() -> Any:
 
 
 async def test_reschedule_same_host_patches_meeting(env: Env) -> None:
-    env.zoom_db.add(make_row(booking_uid="old-uid"))
+    env.zoom_db.add(make_row(organizer=CURRENT_ORGANIZER, booking_uid="old-uid"))
     await add_links(env, "old-uid")
 
     links = await env.controller.reschedule_meeting(booking=rescheduled_booking())
@@ -490,7 +497,7 @@ async def test_reschedule_old_delete_fails_stays_in_cleanup(env: Env) -> None:
 
 
 async def test_reschedule_patch_failure_leaves_row_for_repair(env: Env) -> None:
-    env.zoom_db.add(make_row(booking_uid="old-uid"))
+    env.zoom_db.add(make_row(organizer=CURRENT_ORGANIZER, booking_uid="old-uid"))
     await add_links(env, "old-uid")
     env.zoom_client.failures["update_meeting_time"] = ZoomError("down")
 
@@ -513,7 +520,9 @@ async def test_reschedule_patch_failure_leaves_row_for_repair(env: Env) -> None:
 
 
 async def test_resume_moved_row_patches_time_before_publishing(env: Env) -> None:
-    env.zoom_db.add(make_row(window_start=at(14, 56), window_end=at(15, 54), links_published_at=None))
+    env.zoom_db.add(
+        make_row(organizer=CURRENT_ORGANIZER, window_start=at(14, 56), window_end=at(15, 54), links_published_at=None),
+    )
 
     links = await env.controller.create_meeting(booking=booking_at(at(15, 0)))
 
@@ -523,7 +532,9 @@ async def test_resume_moved_row_patches_time_before_publishing(env: Env) -> None
 
 
 async def test_resume_moved_row_with_vanished_meeting_recreates_it(env: Env) -> None:
-    env.zoom_db.add(make_row(window_start=at(14, 56), window_end=at(15, 54), links_published_at=None))
+    env.zoom_db.add(
+        make_row(organizer=CURRENT_ORGANIZER, window_start=at(14, 56), window_end=at(15, 54), links_published_at=None),
+    )
     env.zoom_client.missing_meetings.add(555)
 
     await env.controller.create_meeting(booking=booking_at(at(15, 0)))
@@ -537,7 +548,7 @@ async def test_resume_moved_row_with_vanished_meeting_recreates_it(env: Env) -> 
 
 
 async def test_repeated_reschedule_after_move_makes_no_zoom_calls(env: Env) -> None:
-    env.zoom_db.add(make_row(booking_uid="old-uid"))
+    env.zoom_db.add(make_row(organizer=CURRENT_ORGANIZER, booking_uid="old-uid"))
     first = await env.controller.reschedule_meeting(booking=rescheduled_booking())
     env.zoom_client.calls.clear()
 
@@ -724,11 +735,84 @@ async def test_publish_shortener_error_does_not_create_new_link(env: Env) -> Non
     assert env.shortener.created == []
 
 
-async def test_get_meeting_url_shortener_error_returns_none(env: Env) -> None:
-    await add_links(env, "booking-uid")
+async def test_get_meeting_url_shortener_error_returns_none_for_unfinished_meeting(env: Env) -> None:
+    env.zoom_db.add(make_row(links_published_at=None))
     env.shortener.failing_gets.add("booking-uid")
 
     assert await env.controller.get_meeting_url(booking_at()) is None
+
+
+async def test_get_meeting_url_shortener_error_gives_direct_link_of_published_meeting(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.shortener.failing_gets.update({"booking-uid", "client_booking-uid"})
+
+    assert await env.controller.get_meeting_url(booking_at()) == ORGANIZER.join_url
+    assert await env.controller.get_meeting_url(booking_at(), CLIENT_EXTERNAL_ID_PREFIX) == CLIENT.join_url
+
+
+@pytest.mark.parametrize("has_manual_row", [False, True])
+async def test_get_meeting_url_shortener_error_gives_metadata_link_of_foreign_meeting(
+    env: Env,
+    *,
+    has_manual_row: bool,
+) -> None:
+    if has_manual_row:
+        env.zoom_db.add(make_row(status=ZoomMeetingStatus.MANUAL))
+    env.shortener.failing_gets.update({"booking-uid", "client_booking-uid"})
+    before_zoom = make_settings().zoom_enabled_since - timedelta(days=1)
+    booking = booking_at(
+        created_at=before_zoom,
+        metadata={"videoCallUrl": "https://short.test/o", "clientVideoCallUrl": "https://short.test/c"},
+    )
+
+    assert await env.controller.get_meeting_url(booking) == "https://short.test/o"
+    assert await env.controller.get_meeting_url(booking, CLIENT_EXTERNAL_ID_PREFIX) == "https://short.test/c"
+    assert await env.controller.get_meeting_url(booking_at(created_at=before_zoom, metadata=None)) is None
+
+
+async def test_get_meeting_url_shortener_error_gives_no_metadata_link_of_our_meeting_not_made_yet(env: Env) -> None:
+    env.shortener.failing_gets.add("booking-uid")
+    # Made under Zoom and still without a row: the metadata holds Cal.com's own video link, not a Zoom one.
+    booking = booking_at(metadata={"videoCallUrl": "https://cal.test/video/booking-uid"})
+
+    assert await env.controller.get_meeting_url(booking) is None
+
+
+async def test_reschedule_to_another_organizer_registers_the_new_one(env: Env) -> None:
+    env.zoom_db.add(make_row(booking_uid="old-uid"))
+    await add_links(env, "old-uid")
+
+    links = await env.controller.reschedule_meeting(booking=rescheduled_booking())
+
+    row = env.zoom_db.rows[7]
+    cancelled = ("cancel_registrant", {"zoom_meeting_id": 555, "registrant_id": "r1", "email": "old@x"})
+    assert cancelled in env.zoom_client.calls
+    assert env.zoom_client.created == []
+    assert row.organizer is not None
+    assert row.organizer.email == "psychologist@example.test"
+    assert row.links_published_at is not None
+    # The old organizer's short link is gone, not repointed: they must not get into the new organizer's meeting.
+    assert "old-uid" in env.shortener.deleted
+    assert env.shortener.links["booking-uid"].long_url == "https://zoom.test/w/555?who=psychologist@example.test"
+    assert env.shortener.links["client_booking-uid"].long_url == CLIENT.join_url
+    assert links.organizer_url == "https://short.test/booking-uid"
+
+
+async def test_reschedule_to_another_organizer_stops_while_old_link_survives(env: Env) -> None:
+    env.zoom_db.add(make_row(booking_uid="old-uid"))
+    await add_links(env, "old-uid")
+    env.shortener.failing_deletes.add("old-uid")
+
+    links = await env.controller.reschedule_meeting(booking=rescheduled_booking())
+
+    assert links == NO_LINKS
+    assert env.shortener.links["old-uid"].long_url == "https://zoom.test/o"
+    assert env.zoom_db.rows[7].links_published_at is None
+
+    # The repair job comes back to the unfinished row; the admins hear about the stuck link once.
+    await env.controller.create_meeting(booking=rescheduled_booking())
+
+    env.notifications.notify_admins.assert_awaited_once()
 
 
 async def test_reassign_losing_race_changes_nothing(env: Env) -> None:
@@ -942,7 +1026,9 @@ async def test_reassign_after_failed_reschedule_updates_zoom_time(env: Env) -> N
 
 
 async def test_resumed_pending_row_with_meeting_sets_time_before_publishing(env: Env) -> None:
-    env.zoom_db.add(make_row(status=ZoomMeetingStatus.PENDING, client=None, links_published_at=None))
+    env.zoom_db.add(
+        make_row(organizer=CURRENT_ORGANIZER, status=ZoomMeetingStatus.PENDING, client=None, links_published_at=None),
+    )
 
     await env.controller.create_meeting(booking=booking_at())
 
@@ -951,7 +1037,9 @@ async def test_resumed_pending_row_with_meeting_sets_time_before_publishing(env:
 
 
 async def test_resumed_pending_row_time_failure_leaves_it_unpublished(env: Env) -> None:
-    env.zoom_db.add(make_row(status=ZoomMeetingStatus.PENDING, client=None, links_published_at=None))
+    env.zoom_db.add(
+        make_row(organizer=CURRENT_ORGANIZER, status=ZoomMeetingStatus.PENDING, client=None, links_published_at=None),
+    )
     env.zoom_client.failures["update_meeting_time"] = ZoomError("down")
 
     await env.controller.create_meeting(booking=booking_at())
@@ -1035,7 +1123,7 @@ async def test_lost_row_keeps_meeting_a_newer_writer_still_uses(env: Env) -> Non
 async def test_stale_publish_does_not_restore_revoked_organizer_link(env: Env) -> None:
     clock = [0.0]
     env.cache.clock = lambda: clock[0]
-    env.zoom_db.add(make_row(links_published_at=None))
+    env.zoom_db.add(make_row(organizer=CURRENT_ORGANIZER, links_published_at=None))
     await add_links(env, "booking-uid")
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -1528,3 +1616,106 @@ async def test_log_failure_does_not_stop_meeting_creation(env: Env) -> None:
     assert row.status == ZoomMeetingStatus.SCHEDULED
     assert row.links_published_at is not None
     assert env.log_db.entries == []
+
+
+async def test_retry_takes_the_meeting_a_failed_attempt_left_in_zoom(env: Env) -> None:
+    env.zoom_db.add(
+        make_row(
+            status=ZoomMeetingStatus.PENDING,
+            zoom_meeting_id=None,
+            organizer=None,
+            client=None,
+            links_published_at=None,
+            attempts=1,
+            last_error="Request timeout",
+        ),
+    )
+    # Zoom made the meeting, only its answer never arrived.
+    env.zoom_client.host_meetings[777] = ("host-1", "booking:booking-uid")
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    row = env.zoom_db.rows[7]
+    assert env.zoom_client.created == []
+    assert row.zoom_meeting_id == 777
+    assert row.status == ZoomMeetingStatus.SCHEDULED
+    assert row.links_published_at is not None
+
+
+async def test_retry_does_not_take_back_a_meeting_queued_for_deletion(env: Env) -> None:
+    queued = CleanupActionDTO(kind=CleanupKind.DELETE_MEETING, zoom_meeting_id=777, queued_at=START)
+    env.zoom_db.add(
+        make_row(
+            status=ZoomMeetingStatus.PENDING,
+            zoom_meeting_id=None,
+            organizer=None,
+            client=None,
+            links_published_at=None,
+            attempts=1,
+            pending_cleanup=(queued,),
+        ),
+    )
+    env.zoom_client.host_meetings[777] = ("host-1", "booking:booking-uid")
+    env.zoom_client.failures["delete_meeting"] = ZoomError("zoom is down")
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    assert len(env.zoom_client.created) == 1
+    assert env.zoom_db.rows[7].zoom_meeting_id == env.zoom_client.created[0]
+
+
+async def test_retry_creates_the_meeting_when_the_host_list_cannot_be_read(env: Env) -> None:
+    env.zoom_db.add(
+        make_row(
+            status=ZoomMeetingStatus.PENDING,
+            zoom_meeting_id=None,
+            organizer=None,
+            client=None,
+            links_published_at=None,
+            attempts=1,
+        ),
+    )
+    env.zoom_client.failures["find_meetings"] = ZoomError("no scope to list meetings")
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    # A booking left without a meeting is worse than a possible stray meeting on the host.
+    assert len(env.zoom_client.created) == 1
+    assert env.zoom_db.rows[7].links_published_at is not None
+
+
+async def test_resumed_row_takes_the_lost_meeting_even_if_the_failure_was_never_saved(env: Env) -> None:
+    env.zoom_db.add(
+        make_row(
+            status=ZoomMeetingStatus.PENDING,
+            zoom_meeting_id=None,
+            organizer=None,
+            client=None,
+            links_published_at=None,
+        ),
+    )
+    # The process died right after Zoom made the meeting: no id and no failed attempt in the row.
+    env.zoom_client.host_meetings[777] = ("host-1", "booking:booking-uid")
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    assert env.zoom_client.created == []
+    assert env.zoom_db.rows[7].zoom_meeting_id == 777
+
+
+async def test_meeting_gone_in_zoom_is_replaced_without_searching_the_host_list(env: Env) -> None:
+    env.zoom_db.add(make_row(status=ZoomMeetingStatus.PENDING, organizer=None, client=None, links_published_at=None))
+    # The list may lag behind and still show the meeting that already answers "not found".
+    env.zoom_client.host_meetings[555] = ("host-1", "booking:booking-uid")
+    env.zoom_client.missing_meetings.add(555)
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    assert len(env.zoom_client.created) == 1
+    assert env.zoom_db.rows[7].zoom_meeting_id == env.zoom_client.created[0]
+
+
+async def test_first_attempt_does_not_search_for_a_lost_meeting(env: Env) -> None:
+    await env.controller.create_meeting(booking=booking_at())
+
+    assert "find_meetings" not in [name for name, _ in env.zoom_client.calls]

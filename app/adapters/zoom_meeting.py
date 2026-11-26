@@ -231,13 +231,23 @@ class ZoomMeetingDatabaseAdapter(IZoomMeetingDatabaseAdapter):
         *,
         now: datetime,
         settled_before: datetime,
+        urgent_starting_before: datetime,
+        urgent_settled_before: datetime,
         starting_from: datetime,
+        created_from: datetime,
     ) -> list[str]:
         """Find accepted bookings that have no usable Zoom meeting yet.
 
         Booking timestamps are `timestamp` without time zone (UTC), so the bounds are
         converted to match them. A booking changed less than the settle delay ago (e.g. a reschedule or a
         reassignment whose webhook is still running) is left to its webhook; Cal.com may leave updatedAt NULL.
+        A booking that starts soon waits the shorter, urgent delay: five minutes may be all the time there is.
+
+        A booking without a row is taken only when it was made under Zoom (created_from): an older one is the
+        migration script's (scripts/migrate_to_zoom.py), which keeps the short links people already have and leaves
+        some to be migrated by hand. A row with last_error is one of our own failed attempts, not a webhook at
+        work: writing the failure touched updated_at, and waiting for it to settle would retry every five minutes,
+        not every one.
         """
         query = """
                 SELECT b.uid
@@ -246,15 +256,32 @@ class ZoomMeetingDatabaseAdapter(IZoomMeetingDatabaseAdapter):
                 WHERE b.status = 'accepted'
                   AND b."startTime" >= (CAST(:starting_from AS timestamptz) AT TIME ZONE 'UTC')
                   AND b."startTime" + interval '54 minutes' > (CAST(:now AS timestamptz) AT TIME ZONE 'UTC')
-                  AND b."createdAt" < (CAST(:settled_before AS timestamptz) AT TIME ZONE 'UTC')
+                  AND (
+                    b."createdAt" < (CAST(:settled_before AS timestamptz) AT TIME ZONE 'UTC')
+                        OR (
+                        b."startTime" < (CAST(:urgent_starting_before AS timestamptz) AT TIME ZONE 'UTC')
+                            AND b."createdAt" < (CAST(:urgent_settled_before AS timestamptz) AT TIME ZONE 'UTC')
+                        )
+                    )
                   AND (
                     b."updatedAt" IS NULL
                         OR b."updatedAt" < (CAST(:settled_before AS timestamptz) AT TIME ZONE 'UTC')
+                        OR (
+                        b."startTime" < (CAST(:urgent_starting_before AS timestamptz) AT TIME ZONE 'UTC')
+                            AND b."updatedAt" < (CAST(:urgent_settled_before AS timestamptz) AT TIME ZONE 'UTC')
+                        )
                     )
                   AND (
-                    zm.id IS NULL
+                    (zm.id IS NULL AND b."createdAt" >= (CAST(:created_from AS timestamptz) AT TIME ZONE 'UTC'))
                         OR (
-                        zm.updated_at < :settled_before
+                        (
+                            zm.updated_at < :settled_before
+                                OR zm.last_error IS NOT NULL
+                                OR (
+                                b."startTime" < (CAST(:urgent_starting_before AS timestamptz) AT TIME ZONE 'UTC')
+                                    AND zm.updated_at < :urgent_settled_before
+                                )
+                            )
                             AND (
                             zm.status = 'pending'
                                 OR (zm.status = 'scheduled' AND zm.links_published_at IS NULL)
@@ -265,7 +292,14 @@ class ZoomMeetingDatabaseAdapter(IZoomMeetingDatabaseAdapter):
                 """
         rows = await self.sql.fetch_all(
             query,
-            {"now": now, "settled_before": settled_before, "starting_from": starting_from},
+            {
+                "now": now,
+                "settled_before": settled_before,
+                "urgent_starting_before": urgent_starting_before,
+                "urgent_settled_before": urgent_settled_before,
+                "starting_from": starting_from,
+                "created_from": created_from,
+            },
         )
         return [row["uid"] for row in rows]
 
@@ -305,7 +339,7 @@ class ZoomMeetingDatabaseAdapter(IZoomMeetingDatabaseAdapter):
         )
 
     @staticmethod
-    def _registrant(row: dict, prefix: str) -> ZoomRegistrantDTO | None:
+    def _registrant(row: dict, *, prefix: str) -> ZoomRegistrantDTO | None:
         registrant_id = row[f"{prefix}_registrant_id"]
         if registrant_id is None:
             return None
@@ -325,8 +359,8 @@ class ZoomMeetingDatabaseAdapter(IZoomMeetingDatabaseAdapter):
             window_end=_utc(row["window_end"]),
             status=ZoomMeetingStatus(row["status"]),
             zoom_meeting_id=row["zoom_meeting_id"],
-            organizer=cls._registrant(row, "organizer"),
-            client=cls._registrant(row, "client"),
+            organizer=cls._registrant(row, prefix="organizer"),
+            client=cls._registrant(row, prefix="client"),
             links_published_at=_utc_or_none(row["links_published_at"]),
             pending_cleanup=cls._load_cleanup(row["pending_cleanup"]),
             attempts=row["attempts"],

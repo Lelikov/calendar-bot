@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import time
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -13,7 +14,7 @@ from tests.factories import make_settings
 
 
 SECRET = "s3cret"
-TS = "1700000000"
+TS = str(int(time.time()))
 
 
 class FakeRequest:
@@ -110,3 +111,35 @@ async def test_controller_failure_propagates_so_zoom_retries() -> None:
 
     with pytest.raises(RuntimeError):
         await call(event_body(), controller)
+
+
+async def test_stale_timestamp_is_forbidden() -> None:
+    controller = AsyncMock()
+    stale = str(int(time.time()) - 91 * 60)
+    body = event_body()
+    signature = "v0=" + hmac.new(SECRET.encode(), b"v0:" + stale.encode() + b":" + body, hashlib.sha256).hexdigest()
+
+    with pytest.raises(HTTPException) as exc:
+        await call(body, controller, signature=signature, timestamp=stale)
+
+    assert exc.value.status_code == 403
+    controller.handle_event.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("signature", "timestamp"), [("v0=é", TS), ("auto", "١٢٣"), ("auto", "soon")])
+async def test_garbage_headers_are_forbidden_not_an_error(signature: str, timestamp: str) -> None:
+    with pytest.raises(HTTPException) as exc:
+        await call(event_body(), AsyncMock(), signature=signature, timestamp=timestamp)
+
+    assert exc.value.status_code == 403
+
+
+async def test_timestamp_of_zoom_last_retry_is_accepted() -> None:
+    controller = AsyncMock()
+    retried = str(int(time.time()) - 85 * 60)
+    body = event_body()
+    signature = "v0=" + hmac.new(SECRET.encode(), b"v0:" + retried.encode() + b":" + body, hashlib.sha256).hexdigest()
+
+    await call(body, controller, signature=signature, timestamp=retried)
+
+    controller.handle_event.assert_awaited_once()

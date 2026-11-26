@@ -32,7 +32,7 @@ def make_entry(**overrides: object) -> MeetingLogEntryDTO:
 def make_controller() -> tuple[MeetingLogController, FakeMeetingLogDb, FakeZoomMeetingDb]:
     log_db = FakeMeetingLogDb()
     zoom_db = FakeZoomMeetingDb()
-    return MeetingLogController(log_db, zoom_db), log_db, zoom_db
+    return MeetingLogController(log_db=log_db, zoom_db=zoom_db), log_db, zoom_db
 
 
 async def test_record_bot_fills_row_and_zoom_ids_from_meeting() -> None:

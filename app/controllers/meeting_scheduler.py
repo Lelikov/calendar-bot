@@ -49,6 +49,8 @@ CLEANUP_ALERT_DELAY = timedelta(minutes=5)
 # A booking whose row was touched less than this ago may still be in the hands of its webhook.
 REPAIR_SETTLE_DELAY = timedelta(minutes=5)
 URGENT_REPAIR_BEFORE_START = timedelta(hours=1)
+# Close to the start the usual delay may be all the time left; the booking lock still keeps the webhook's work safe.
+URGENT_REPAIR_SETTLE_DELAY = timedelta(minutes=1)
 
 CLOSE_ALERT_KEY = "zoom_close_alert"
 CLEANUP_ALERT_KEY = "zoom_cleanup_alert"
@@ -264,7 +266,10 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         booking_uids = await self.zoom_db.get_booking_uids_needing_repair(
             now=now,
             settled_before=now - REPAIR_SETTLE_DELAY,
+            urgent_starting_before=now + URGENT_REPAIR_BEFORE_START,
+            urgent_settled_before=now - URGENT_REPAIR_SETTLE_DELAY,
             starting_from=self.settings.zoom_enabled_since,
+            created_from=self.settings.zoom_repair_created_since,
         )
         repaired: list[str] = []
         for booking_uid in booking_uids:

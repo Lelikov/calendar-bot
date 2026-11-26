@@ -138,7 +138,7 @@ class AppProvider(Provider):
         log_db: IMeetingLogDatabaseAdapter,
         zoom_db: IZoomMeetingDatabaseAdapter,
     ) -> IMeetingLogController:
-        return MeetingLogController(log_db, zoom_db)
+        return MeetingLogController(log_db=log_db, zoom_db=zoom_db)
 
     @provide(scope=Scope.REQUEST)
     def provide_zoom_event_db(self, sql: ISqlExecutor) -> IZoomEventDatabaseAdapter:

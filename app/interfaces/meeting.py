@@ -31,6 +31,8 @@ class INotificationStateController(Protocol):
 
     async def mark_notified(self, room: str, ttl_seconds: int, key: str) -> None: ...
 
+    async def clear_notified(self, *, room: str, key: str) -> None: ...
+
 
 class IMeetingLogController(Protocol):
     async def record_bot(

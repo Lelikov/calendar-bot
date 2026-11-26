@@ -70,12 +70,19 @@ class IZoomMeetingDatabaseAdapter(Protocol):
         *,
         now: datetime,
         settled_before: datetime,
+        urgent_starting_before: datetime,
+        urgent_settled_before: datetime,
         starting_from: datetime,
+        created_from: datetime,
     ) -> list[str]: ...
 
 
 class IZoomClient(Protocol):
-    async def create_meeting(self, *, host_user_id: str, topic: str, start_time: datetime) -> int: ...
+    async def create_meeting(self, *, host_user_id: str, topic: str, start_time: datetime, agenda: str) -> int: ...
+
+    async def find_meetings(self, *, host_user_id: str, agenda: str) -> list[int]:
+        """Return the ids of the host's meetings created with this very agenda."""
+        ...
 
     async def update_meeting_time(self, *, zoom_meeting_id: int, start_time: datetime) -> None: ...
 

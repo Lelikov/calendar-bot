@@ -7,6 +7,7 @@ from structlog.contextvars import bind_contextvars, unbind_contextvars
 
 from app.controllers.meet_notification_state import (
     MEETING_LINK_PENDING_KEY,
+    MEETING_LINK_SENT_KEY,
     meeting_link_room,
     meeting_link_ttl_seconds,
 )
@@ -148,8 +149,12 @@ class BookingController:
         """Mark a participant told that the link comes later, so the repair job sends it once the meeting exists."""
         if meeting_url:
             return
+        room = meeting_link_room(booking_uid=booking.uid, role=role)
+        # The room is the role, not the person: a link sent earlier (e.g. to the organizer before a reassignment)
+        # must not count as this promise kept.
+        await self.notification_state_controller.clear_notified(room=room, key=MEETING_LINK_SENT_KEY)
         await self.notification_state_controller.mark_notified(
-            room=meeting_link_room(booking_uid=booking.uid, role=role),
+            room=room,
             ttl_seconds=meeting_link_ttl_seconds(booking),
             key=MEETING_LINK_PENDING_KEY,
         )

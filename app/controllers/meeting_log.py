@@ -17,7 +17,7 @@ class MeetingLogController(IMeetingLogController):
     Both methods return whether the entry was written, for the callers that must not count a lost entry as done.
     """
 
-    def __init__(self, log_db: IMeetingLogDatabaseAdapter, zoom_db: IZoomMeetingDatabaseAdapter) -> None:
+    def __init__(self, *, log_db: IMeetingLogDatabaseAdapter, zoom_db: IZoomMeetingDatabaseAdapter) -> None:
         self.log_db = log_db
         self.zoom_db = zoom_db
 
