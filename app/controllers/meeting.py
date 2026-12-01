@@ -4,6 +4,7 @@ from asyncio import sleep
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 import structlog
 
@@ -180,10 +181,20 @@ def _to_recreate(meeting: ZoomMeetingDTO, *, host_user_id: str) -> ZoomMeetingDT
     )
 
 
-def _join_urls(meeting: ZoomMeetingDTO) -> MeetingLinksDTO:
+def entry_url(join_url: str, *, page_url: str | None) -> str:
+    """Wrap a Zoom join link into our page that lets the participant pick the browser or the Zoom app.
+
+    The link goes after "#": browsers do not send that part, so the personal token reaches no server but Zoom's.
+    """
+    if not page_url:
+        return join_url
+    return f"{page_url}#{quote(join_url, safe='')}"
+
+
+def _join_urls(meeting: ZoomMeetingDTO, *, page_url: str | None) -> MeetingLinksDTO:
     return MeetingLinksDTO(
-        organizer_url=meeting.organizer.join_url if meeting.organizer else None,
-        client_url=meeting.client.join_url if meeting.client else None,
+        organizer_url=entry_url(meeting.organizer.join_url, page_url=page_url) if meeting.organizer else None,
+        client_url=entry_url(meeting.client.join_url, page_url=page_url) if meeting.client else None,
     )
 
 
@@ -622,7 +633,7 @@ class MeetingController(IMeetingController):
             failed = replace(meeting, attempts=meeting.attempts + 1, last_error=str(error))
             if await self.zoom_db.update(failed, expected_status=ZoomMeetingStatus.SCHEDULED) is None:
                 logger.warning(f"Meeting for booking {booking.uid} changed while its time was being set")
-            return _join_urls(meeting)
+            return _join_urls(meeting, page_url=self.settings.zoom_join_page_url)
         return await self._publish(booking=booking, meeting=meeting, old_booking_uid=old_booking_uid)
 
     async def _recreate(self, *, booking: BookingDTO, meeting: ZoomMeetingDTO, old_booking_uid: str) -> MeetingLinksDTO:
@@ -956,9 +967,10 @@ class MeetingController(IMeetingController):
         if organizer_url is None or client_url is None:
             # The repair job retries later; this notification still gets a working direct link.
             logger.warning(f"Short links for booking {booking.uid} are not published, sending Zoom links directly")
+            direct = _join_urls(meeting, page_url=self.settings.zoom_join_page_url)
             return MeetingLinksDTO(
-                organizer_url=organizer_url or meeting.organizer.join_url,
-                client_url=client_url or meeting.client.join_url,
+                organizer_url=organizer_url or direct.organizer_url,
+                client_url=client_url or direct.client_url,
             )
         await self._ensure_metadata_sync(booking.uid)
         await self.booking_db.update_booking_meeting_url(
@@ -1041,7 +1053,7 @@ class MeetingController(IMeetingController):
                 return None, False
             if existing_url is not None:
                 url = await self.shortener.update_url_data(
-                    long_url=registrant.join_url,
+                    long_url=entry_url(registrant.join_url, page_url=self.settings.zoom_join_page_url),
                     expires_at=expires_at,
                     not_before=not_before,
                     new_external_id=new_external_id,
@@ -1051,7 +1063,7 @@ class MeetingController(IMeetingController):
                     await self._log_shortener_failure(meeting=meeting, step="update", external_id=new_external_id)
                 return url, True
         url = await self.shortener.create_url(
-            long_url=registrant.join_url,
+            long_url=entry_url(registrant.join_url, page_url=self.settings.zoom_join_page_url),
             expires_at=expires_at,
             not_before=not_before,
             external_id=new_external_id,
@@ -1088,7 +1100,7 @@ class MeetingController(IMeetingController):
     async def _read_published_links(self, *, booking: BookingDTO, meeting: ZoomMeetingDTO) -> MeetingLinksDTO:
         organizer_url = await self.get_meeting_url(booking)
         client_url = await self.get_meeting_url(booking, external_id_prefix=CLIENT_EXTERNAL_ID_PREFIX)
-        direct = _join_urls(meeting)
+        direct = _join_urls(meeting, page_url=self.settings.zoom_join_page_url)
         return MeetingLinksDTO(
             organizer_url=organizer_url or direct.organizer_url,
             client_url=client_url or direct.client_url,
@@ -1126,7 +1138,9 @@ class MeetingController(IMeetingController):
         if row.status != ZoomMeetingStatus.SCHEDULED or row.links_published_at is None:
             return None
         registrant = row.client if is_client else row.organizer
-        return registrant.join_url if registrant else None
+        if registrant is None:
+            return None
+        return entry_url(registrant.join_url, page_url=self.settings.zoom_join_page_url)
 
     async def _ensure_metadata_sync(self, uid: str) -> None:
         """Wait until Cal.com has written its own metadata, so our merge is not overwritten.
