@@ -28,6 +28,12 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
   - Shipped in the Docker image: `python -m scripts.migrate_to_zoom [--apply]`.
 
 ## HTTP Routes
+- `GET /join`
+  - Static page (`app/static/zoom_join.html`) with the two ways into a Zoom meeting: the web client and the Zoom
+    app. The participant's Zoom join link is in the address after `#`, so it is never sent to this service; the
+    page accepts only `https://*.zoom.us/w|j/<id>` links. With `Settings.zoom_join_page_url` set, short links
+    (and the direct links given while Shortify is down) lead to this page instead of Zoom's own one, which offers
+    no browser option on a phone. Web client address: `https://app.zoom.us/wc/<id>/join?<same query>`.
 - `POST /jitsi/webhook` — temporary, see "Jitsi fallback" below.
 - `POST /booking`
   - Validates Cal.com signature (`x-cal-signature-256`) unless debug mode.

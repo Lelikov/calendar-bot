@@ -15,6 +15,7 @@ from app.controllers.meeting import (
     NO_LINKS,
     MeetingController,
     end_and_delete,
+    entry_url,
     meeting_window,
     pick_host,
 )
@@ -1242,6 +1243,45 @@ async def test_stale_schedule_does_not_delete_meeting_moved_to_new_uid(env: Env)
 
     assert env.zoom_db.rows[7] == current
     assert 555 not in env.zoom_client.deleted
+
+
+def test_entry_url_wraps_the_zoom_link_into_our_page_after_the_hash() -> None:
+    join_url = "https://us06web.zoom.us/w/123?tk=a.b&pwd=c"
+
+    wrapped = entry_url(join_url, page_url="https://bot.test/join")
+
+    assert wrapped == "https://bot.test/join#https%3A%2F%2Fus06web.zoom.us%2Fw%2F123%3Ftk%3Da.b%26pwd%3Dc"
+    assert entry_url(join_url, page_url=None) == join_url
+
+
+async def test_short_links_lead_to_the_join_page_when_it_is_configured(env: Env) -> None:
+    env.controller.settings = make_settings(zoom_join_page_url="https://bot.test/join")
+
+    await env.controller.create_meeting(booking=booking_at())
+
+    row = await env.zoom_db.get_by_booking_uid("booking-uid")
+    assert row is not None
+    assert row.organizer is not None
+    assert row.client is not None
+    assert env.shortener.links["booking-uid"].long_url == entry_url(
+        row.organizer.join_url,
+        page_url="https://bot.test/join",
+    )
+    assert env.shortener.links["client_booking-uid"].long_url == entry_url(
+        row.client.join_url,
+        page_url="https://bot.test/join",
+    )
+
+
+async def test_direct_link_given_while_shortify_is_down_leads_to_the_join_page_too(env: Env) -> None:
+    env.controller.settings = make_settings(zoom_join_page_url="https://bot.test/join")
+    env.zoom_db.add(make_row())
+    env.shortener.failing_gets.update({"booking-uid", "client_booking-uid"})
+
+    assert await env.controller.get_meeting_url(booking_at()) == entry_url(
+        ORGANIZER.join_url,
+        page_url="https://bot.test/join",
+    )
 
 
 async def test_create_for_booking_cancelled_in_cal_makes_nothing(env: Env) -> None:

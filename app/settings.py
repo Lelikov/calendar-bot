@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     chat_api_key: str
     chat_api_secret: str
     chat_user_id_encryption_key: str
+    # Our page with the two ways into a Zoom meeting (GET /join of this service, as participants reach it).
+    # Set, the short links lead to it instead of Zoom's own page, which offers no browser option on a phone.
+    zoom_join_page_url: str | None = None
     zoom_api_url: str = "https://api.zoom.us/v2"
     zoom_oauth_url: str = "https://zoom.us/oauth/token"
 

@@ -5,6 +5,7 @@ import re
 from asyncio import Task, create_task
 from collections.abc import Awaitable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
 
 import jwt
@@ -14,6 +15,7 @@ from dishka import Scope
 from dishka.integrations.fastapi import DishkaRoute, FromDishka
 from fastapi import APIRouter, FastAPI, Header, HTTPException, status
 from starlette.requests import Request
+from starlette.responses import HTMLResponse
 
 from app.dtos import ZoomWebhookEventType
 from app.interfaces.booking import IBookingController
@@ -31,6 +33,16 @@ background_tasks: set[Task[Awaitable[None] | None]] = set()
 # Zoom repeats an undelivered webhook 5, 25 and 85 minutes after the first try and does not document whether the
 # repeat is signed with a new timestamp. A 403 is never repeated, so the tolerance has to cover the last one.
 ZOOM_TIMESTAMP_TOLERANCE_SECONDS = 90 * 60
+
+ZOOM_JOIN_PAGE = (Path(__file__).parent / "static" / "zoom_join.html").read_text(encoding="utf-8")
+# The page works on the link in its own address and loads nothing; the policy keeps it that way.
+ZOOM_JOIN_PAGE_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex",
+    "Cache-Control": "no-store",
+}
 
 root_router = APIRouter(
     prefix="",
@@ -88,6 +100,12 @@ async def _process_booking_event_in_new_scope(app: FastAPI, booking_event: Booki
             await booking_controller.handle_booking(booking_event.to_dto())
     except Exception:
         logger.exception("Error while processing booking event in background", event=booking_event.model_dump())
+
+
+@root_router.get("/join", response_class=HTMLResponse)
+async def zoom_join_page() -> HTMLResponse:
+    """Serve the page with the two ways into a Zoom meeting; the meeting link is in the address after "#"."""
+    return HTMLResponse(ZOOM_JOIN_PAGE, headers=ZOOM_JOIN_PAGE_HEADERS)
 
 
 @root_router.post("/booking/reminder", status_code=status.HTTP_201_CREATED)

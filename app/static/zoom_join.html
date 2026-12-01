@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Вход на консультацию</title>
+    <style>
+      :root {
+        --bg: #f9fafb;
+        --card: #ffffff;
+        --border: #e5e7eb;
+        --text: #111827;
+        --muted: #6b7280;
+        --accent: #111827;
+        --on-accent: #ffffff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0a0a0a;
+          --card: #111111;
+          --border: #2a2a2a;
+          --text: #f5f5f5;
+          --muted: #9ca3af;
+          --accent: #f5f5f5;
+          --on-accent: #111111;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+      }
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 100vh;
+        padding: 24px 16px;
+        background: var(--bg);
+        color: var(--text);
+        font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      main {
+        width: 100%;
+        max-width: 440px;
+        padding: 28px 24px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 22px;
+        line-height: 1.25;
+      }
+      p {
+        margin: 0;
+        color: var(--muted);
+      }
+      .choices {
+        display: grid;
+        gap: 12px;
+        margin-top: 24px;
+      }
+      .choice {
+        display: block;
+        padding: 14px 16px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        color: var(--text);
+        text-decoration: none;
+      }
+      .choice strong {
+        display: block;
+        font-size: 17px;
+      }
+      .choice span {
+        display: block;
+        margin-top: 2px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+      .choice.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--on-accent);
+      }
+      .choice.primary span {
+        color: var(--on-accent);
+        opacity: 0.75;
+      }
+      .choice:focus-visible {
+        outline: 2px solid var(--text);
+        outline-offset: 2px;
+      }
+      .hint {
+        margin-top: 20px;
+        font-size: 14px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div id="ready" hidden>
+        <h1>Вход на консультацию</h1>
+        <p>Встреча проходит в Zoom. Выберите, как вам удобнее подключиться.</p>
+        <div class="choices">
+          <a class="choice primary" id="web" rel="noreferrer">
+            <strong>Войти через браузер</strong>
+            <span>Ничего устанавливать не нужно</span>
+          </a>
+          <a class="choice" id="app" rel="noreferrer">
+            <strong>Открыть в приложении Zoom</strong>
+            <span>Если приложение уже установлено — связь в нём стабильнее, особенно на телефоне</span>
+          </a>
+        </div>
+        <p class="hint">Браузер или приложение спросит доступ к микрофону и камере — разрешите его.</p>
+      </div>
+      <div id="broken" hidden>
+        <h1>Ссылка не открылась</h1>
+        <p>Откройте её ещё раз из письма или сообщения в Telegram: ссылка должна быть скопирована целиком.</p>
+      </div>
+      <noscript>
+        <h1>Нужен JavaScript</h1>
+        <p>Включите JavaScript в браузере и откройте ссылку из письма ещё раз.</p>
+      </noscript>
+    </main>
+    <script>
+      // The Zoom link comes after "#": that part of the address is never sent to a server, so the
+      // participant's personal token stays out of every access log on the way.
+      (function () {
+        function show(id) {
+          document.getElementById(id).hidden = false;
+        }
+        var zoom;
+        try {
+          zoom = new URL(decodeURIComponent(location.hash.slice(1)));
+        } catch (error) {
+          return show("broken");
+        }
+        // Only Zoom's own meeting links: this page must not become a way to dress up a foreign address.
+        var isZoom = zoom.protocol === "https:" && (zoom.hostname === "zoom.us" || zoom.hostname.endsWith(".zoom.us"));
+        var meeting = zoom.pathname.match(/^\/(?:w|j)\/(\d+)\/?$/);
+        if (!isZoom || !meeting) {
+          return show("broken");
+        }
+        document.getElementById("app").href = zoom.href;
+        // The web client takes the same token and passcode; "/wc/join/<id>" would ask for the passcode again.
+        document.getElementById("web").href = "https://app.zoom.us/wc/" + meeting[1] + "/join" + zoom.search;
+        show("ready");
+      })();
+    </script>
+  </body>
+</html>
