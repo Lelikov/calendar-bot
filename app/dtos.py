@@ -1,6 +1,6 @@
 from __future__ import annotations
-from dataclasses import dataclass
-from enum import Enum, StrEnum
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, TypedDict
 
 
@@ -30,6 +30,24 @@ class TriggerEvent(StrEnum):
     BOOKING_REJECTED = "BOOKING_REJECTED"
     PING = "PING"
     MEET_CLIENT_JOINED = "MEET_CLIENT_JOINED"
+    # Ours, not Cal.com's: the link of a meeting made after its participants were told it comes later.
+    MEETING_LINK_READY = "MEETING_LINK_READY"
+    # Ours as well: the bot ends the meeting soon; Zoom has no API to say so in the meeting's own chat.
+    MEETING_ENDING_SOON = "MEETING_ENDING_SOON"
+
+
+# JITSI-FALLBACK
+class MeetWebhookEventType(StrEnum):
+    HANDLE_API_READY = "handleApiReady"
+    VIDEO_CONFERENCE_JOINED = "videoConferenceJoined"
+    VIDEO_CONFERENCE_LEFT = "videoConferenceLeft"
+
+
+# JITSI-FALLBACK
+@dataclass(slots=True)
+class MeetWebhookEventDTO:
+    event: MeetWebhookEventType
+    jwt: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,18 +210,6 @@ class BookingDTO:
     client: BookingClientDTO | None = None
 
 
-class MeetWebhookEventType(str, Enum):
-    HANDLE_API_READY = "handleApiReady"
-    VIDEO_CONFERENCE_JOINED = "videoConferenceJoined"
-    VIDEO_CONFERENCE_LEFT = "videoConferenceLeft"
-
-
-@dataclass(slots=True)
-class MeetWebhookEventDTO:
-    event: MeetWebhookEventType
-    jwt: str
-
-
 @dataclass(slots=True, frozen=True)
 class AttendeeBookingDTO:
     booking_id: int
@@ -214,3 +220,178 @@ class AttendeeBookingDTO:
     end_time: datetime
     status: str
     bad_connection: bool = False
+
+
+class ZoomMeetingStatus(StrEnum):
+    PENDING = "pending"
+    SCHEDULED = "scheduled"
+    CLOSED = "closed"
+    CANCELLED = "cancelled"
+    # Left to manual migration from Jitsi (reassigned before Zoom, or its window already open): no Zoom meeting
+    # and no short link changes are made for it until an admin resolves it by hand.
+    MANUAL = "manual"
+
+
+class CleanupKind(StrEnum):
+    DELETE_MEETING = "delete_meeting"
+    CANCEL_REGISTRANT = "cancel_registrant"
+
+
+@dataclass(frozen=True, slots=True)
+class ZoomRegistrantDTO:
+    registrant_id: str
+    join_url: str
+    email: str
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupActionDTO:
+    kind: CleanupKind
+    zoom_meeting_id: int
+    queued_at: datetime
+    registrant_id: str | None = None
+    email: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ZoomLicenseLimitDTO:
+    """A Cal.com team whose bookings are counted against Zoom licenses; limit is None when it is not set."""
+
+    team_slug: str
+    limit: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class EventTypeLicenseDTO:
+    event_type_id: int
+    slug: str
+    uses_zoom_license: bool
+    team_slug: str | None
+    team_limit: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class HostWindowDTO:
+    booking_uid: str
+    host_user_id: str
+    window_start: datetime
+    window_end: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ZoomMeetingDTO:
+    id: int
+    booking_uid: str
+    # None only for a row that never had a meeting: a cancellation tombstone or a manual-migration marker.
+    host_user_id: str | None
+    window_start: datetime
+    window_end: datetime
+    status: ZoomMeetingStatus
+    zoom_meeting_id: int | None = None
+    organizer: ZoomRegistrantDTO | None = None
+    client: ZoomRegistrantDTO | None = None
+    links_published_at: datetime | None = None
+    pending_cleanup: tuple[CleanupActionDTO, ...] = ()
+    attempts: int = 0
+    last_error: str | None = None
+    updated_at: datetime | None = None
+    # Bumped by every update; a copy with an older version belongs to a writer that lost the row.
+    version: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingLinksDTO:
+    organizer_url: str | None
+    client_url: str | None
+
+
+class ZoomWebhookEventType(StrEnum):
+    MEETING_STARTED = "meeting.started"
+    MEETING_ENDED = "meeting.ended"
+    PARTICIPANT_JOINED = "meeting.participant_joined"
+    PARTICIPANT_LEFT = "meeting.participant_left"
+
+
+@dataclass(frozen=True, slots=True)
+class ZoomParticipantDTO:
+    participant_uuid: str | None
+    user_id: str | None
+    user_name: str | None
+    email: str | None
+    registrant_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ZoomWebhookEventDTO:
+    event: ZoomWebhookEventType
+    event_time: datetime
+    zoom_meeting_id: int
+    meeting_uuid: str
+    participant: ZoomParticipantDTO | None
+    raw: dict
+
+
+class MeetingLogSource(StrEnum):
+    BOT = "bot"
+    ZOOM_WEBHOOK = "zoom_webhook"
+    ZOOM_DASHBOARD = "zoom_dashboard"
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingLogEntryDTO:
+    occurred_at: datetime
+    source: MeetingLogSource
+    kind: str
+    booking_uid: str | None = None
+    meeting_row_id: int | None = None
+    zoom_meeting_id: int | None = None
+    meeting_uuid: str | None = None
+    role: str | None = None
+    participant_uuid: str | None = None
+    participant_user_id: str | None = None
+    dedup_key: str | None = None
+    data: dict = field(default_factory=dict)
+    # With a dedup_key: a repeat keeps the first occurred_at and only bumps data.count and data.last_at.
+    count_repeats: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingSessionDTO:
+    meeting_row_id: int | None
+    booking_uid: str | None
+    zoom_meeting_id: int
+    meeting_uuid: str | None
+    ended_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingSessionEventDTO:
+    kind: str
+    meeting_uuid: str | None
+    occurred_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class DashboardTickDTO:
+    polled: int
+    collected: int
+
+
+@dataclass(frozen=True, slots=True)
+class DashboardConnectionDTO:
+    participant_uuid: str
+    user_id: str
+    registrant_id: str | None
+    user_name: str | None
+    email: str | None
+    join_time: datetime | None
+    leave_time: datetime | None
+    leave_reason: str | None
+    raw: dict
+
+
+@dataclass(frozen=True, slots=True)
+class DashboardQosDTO:
+    participant_uuid: str
+    user_id: str
+    points: tuple[dict, ...]

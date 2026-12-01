@@ -5,7 +5,14 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     import datetime
 
-    from app.dtos import AttendeeBookingDTO, BookingDTO, BookingEventDTO, UserDTO
+    from app.dtos import (
+        AttendeeBookingDTO,
+        BookingDTO,
+        BookingEventDTO,
+        EventTypeLicenseDTO,
+        UserDTO,
+        ZoomLicenseLimitDTO,
+    )
 
 
 class IBookingDatabaseAdapter(Protocol):
@@ -28,6 +35,10 @@ class IBookingDatabaseAdapter(Protocol):
         start_time_from: datetime.datetime,
         start_time_to: datetime.datetime,
     ) -> list[BookingDTO]: ...
+
+    async def get_zoom_license_limits(self) -> list[ZoomLicenseLimitDTO]: ...
+
+    async def get_event_type_license(self, event_type_id: int) -> EventTypeLicenseDTO | None: ...
 
 
 class IBookingController(Protocol):

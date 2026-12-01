@@ -81,6 +81,8 @@ class BaseClient(ABC):
         method: str,
         endpoint: str,
         json_data: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        request_timeout: float | None = None,
     ) -> dict[str, Any]:
         if self._session is None:
             raise RuntimeError("Client must be used as context manager")
@@ -99,13 +101,14 @@ class BaseClient(ABC):
                 method=method,
                 url=url,
                 json=json_data,
+                params=params,
                 headers=self._get_headers(),
-                timeout=self.timeout,
+                timeout=request_timeout or self.timeout,
             )
 
             self._handle_response_errors(response)
 
-            response_data = response.json()
+            response_data = response.json() if response.content else {}
 
             self.logger.debug(
                 "request_successful",

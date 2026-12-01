@@ -1,3 +1,5 @@
+"""JITSI-FALLBACK: tells the organizer that the client joined a Jitsi meeting. Delete with the fallback."""
+
 import json
 
 import jwt
@@ -5,6 +7,7 @@ import structlog
 
 from app.dtos import MeetWebhookEventDTO, MeetWebhookEventType, TriggerEvent
 from app.interfaces.booking import IBookingDatabaseAdapter
+from app.interfaces.jitsi import IMeetWebhookController
 from app.interfaces.meeting import INotificationStateController
 from app.interfaces.notification import INotificationController
 
@@ -15,7 +18,7 @@ CLIENT_ENTER_NOTIFICATION_KEY = "client_enter_notified"
 BOOKING_REMINDER_TTL_SECONDS = 60 * 60 * 2
 
 
-class MeetWebhookController:
+class MeetWebhookController(IMeetWebhookController):
     def __init__(
         self,
         db: IBookingDatabaseAdapter,

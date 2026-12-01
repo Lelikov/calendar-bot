@@ -140,3 +140,4 @@ debug/**
 
 pyrightconfig.json
 /opensearch_data/
+/graphify-out/

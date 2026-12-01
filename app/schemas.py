@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -15,7 +16,11 @@ from app.dtos import (
     MailWebhookEventsByUserDTO,
     MailWebhookUserEventDTO,
     MeetWebhookEventDTO,
+    MeetWebhookEventType,
     TriggerEvent,
+    ZoomParticipantDTO,
+    ZoomWebhookEventDTO,
+    ZoomWebhookEventType,
 )
 
 
@@ -178,6 +183,53 @@ class MailWebhookEvent(BaseModel):
         )
 
 
+class ZoomWebhookParticipant(BaseModel):
+    # Participants outside the registrant list come without most of these fields.
+    participant_uuid: str | None = None
+    user_id: str | int | None = None
+    user_name: str | None = None
+    id: str | None = None
+    email: str | None = None
+    registrant_id: str | None = None
+
+    def to_dto(self) -> ZoomParticipantDTO:
+        return ZoomParticipantDTO(
+            participant_uuid=self.participant_uuid or self.id or None,
+            user_id=str(self.user_id) if self.user_id not in (None, "") else None,
+            user_name=self.user_name or None,
+            email=self.email or None,
+            registrant_id=self.registrant_id or None,
+        )
+
+
+class ZoomWebhookObject(BaseModel):
+    id: int
+    uuid: str
+    participant: ZoomWebhookParticipant | None = None
+
+
+class ZoomWebhookPayload(BaseModel):
+    object: ZoomWebhookObject
+
+
+class ZoomWebhookEvent(BaseModel):
+    event: ZoomWebhookEventType
+    event_ts: int
+    payload: ZoomWebhookPayload
+
+    def to_dto(self, raw: dict) -> ZoomWebhookEventDTO:
+        participant = self.payload.object.participant
+        return ZoomWebhookEventDTO(
+            event=self.event,
+            event_time=datetime.fromtimestamp(self.event_ts / 1000, tz=UTC),
+            zoom_meeting_id=self.payload.object.id,
+            meeting_uuid=self.payload.object.uuid,
+            participant=participant.to_dto() if participant else None,
+            raw=raw,
+        )
+
+
+# JITSI-FALLBACK
 class JitsiWebhookEvent(BaseModel):
     event: Literal["handleApiReady", "videoConferenceJoined", "videoConferenceLeft"]
     jwt: str
@@ -187,7 +239,4 @@ class JitsiWebhookEvent(BaseModel):
         alias_generator = to_camel
 
     def to_dto(self) -> MeetWebhookEventDTO:
-        return MeetWebhookEventDTO(
-            event=self.event,
-            jwt=self.jwt,
-        )
+        return MeetWebhookEventDTO(event=MeetWebhookEventType(self.event), jwt=self.jwt)

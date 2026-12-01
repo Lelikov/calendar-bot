@@ -2,8 +2,8 @@
 
 ## Overview
 Calendar-bot is a FastAPI + Aiogram service for consultation booking workflows. It processes booking events,
-creates video meeting links, manages chat channels, sends email/Telegram notifications, and consumes external
-webhooks (booking provider, email provider, Jitsi).
+creates Zoom meetings with personal join links, sends email/Telegram notifications, and consumes external
+webhooks (booking provider, email provider, Zoom).
 
 Architecture is interface-driven: domain protocols live in `app/interfaces`, while implementations are provided
 through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
@@ -17,8 +17,18 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
 - `app/routes.py`
   - HTTP endpoints for booking events/reminders and external webhooks.
   - Booking events are processed in background tasks with a fresh `Scope.REQUEST` container.
+- `scripts/migrate_to_zoom.py`
+  - One-off move of future bookings (start >= `zoom_enabled_since`) from Jitsi to Zoom, keeping their short links;
+    dry run by default, `--apply` to write. Logic in `controllers/zoom_migration.py`; bookings whose window has
+    opened or whose organizer was reassigned go to "manual"; `--apply` persists that as a `zoom_meeting` row with
+    status `manual` (no host), which the repair job and webhooks then leave alone. Exits with 1 when any booking failed.
+  - The repair job never takes a booking without a `zoom_meeting` row that was created before `zoom_released_at`
+    (the moment this service started making Zoom meetings; unset, it is `zoom_enabled_since`):
+    such bookings are migrated only by this script, so a `failed` one stays without Zoom until the script is re-run.
+  - Shipped in the Docker image: `python -m scripts.migrate_to_zoom [--apply]`.
 
 ## HTTP Routes
+- `POST /jitsi/webhook` — temporary, see "Jitsi fallback" below.
 - `POST /booking`
   - Validates Cal.com signature (`x-cal-signature-256`) unless debug mode.
   - Schedules async background booking processing.
@@ -31,15 +41,25 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
   - Validates Unisender webhook signature (MD5 auth check), then handles event.
 - `POST /telegram`
   - Validates Telegram secret token, forwards update to Aiogram dispatcher.
-- `POST /jitsi/webhook`
-  - Validates JWT and forwards Jitsi event to webhook controller.
+- `POST /meeting/tick`
+  - Protected by `admin-api-token` header; called by a minute cron.
+  - Runs `MeetingSchedulerController.tick`: closes meetings, cleans up, reads Zoom Dashboard quality, repairs, and
+    checks that Cal.com's Zoom license limits (`Team.zoomLicenseLimit`, `EventType.usesZoomLicense`) fit the
+    configured hosts. Answers `{"warned", "closed", "cleaned", "polled", "collected", "repaired"}` counts.
+- `POST /webhook/zoom`
+  - Validates Zoom signature (`x-zm-signature`, HMAC-SHA256 with the webhook secret token), rejects a
+    `x-zm-request-timestamp` more than 90 minutes away from now (replay protection; the window covers Zoom's own retries) and answers the
+    `endpoint.url_validation` challenge; malformed payloads are acknowledged.
+  - Stores participant events and forwards them to `ZoomWebhookController`.
 
 ## Interfaces (Protocols)
 Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/interfaces/__init__.py`:
 - Booking: `IBookingDatabaseAdapter`, `IBookingController`
 - Booking constraints: `IBookingConstraintsAnalyzer`
-- Chat: `IChatClient`, `IChatController`
-- Meeting: `IMeetingController`, `IMeetWebhookController`, `INotificationStateController`
+- Meeting: `IMeetingController`, `IMeetingSchedulerController`, `IMeetingLogController`,
+  `IMeetingDashboardController`, `INotificationStateController`
+- Zoom: `IZoomClient`, `IZoomMeetingDatabaseAdapter`, `IZoomEventDatabaseAdapter`, `IMeetingLogDatabaseAdapter`,
+  `IZoomWebhookController`
 - Mail: `IEmailClient`, `IEmailController`, `IMailWebhookController`, `IEmailEventDatabaseAdapter`
 - Notification: `INotificationController`
 - Cache: `ICacheController`
@@ -51,7 +71,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     - created, rescheduled, payment initiated (used as reassignment flow), cancelled.
   - Handles reminder sending with deduplication via notification state cache.
   - Performs booking constraints validation on create and can reject + delete invalid bookings.
-  - Coordinates chat creation/deletion, meeting URL lifecycle, organizer/client notifications.
+  - Coordinates meeting lifecycle (create, reschedule, reassign, cancel) and organizer/client notifications.
 - `BookingConstraintsAnalyzer`
   - Enforces constraints:
     - minimum interval between bookings,
@@ -60,17 +80,77 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     - no overlapping future active consultation.
   - Returns structured rejection data (`reasons`, `rejection_type`, `available_from`, etc.).
 - `MeetingController`
-  - Generates/updates/deletes meeting URLs (including participant-specific links).
-  - Uses shortener and booking metadata sync logic.
+  - Creates/reschedules/cancels one Zoom meeting per booking with registrant-based personal links.
+  - Allocates a host from `zoom_host_user_ids` (per-booking and host-allocation locks via the cache).
+  - Publishes short links (`{uid}`, `client_{uid}`) valid from start - 4 min to start + 54 min and syncs
+    booking metadata (`videoCallUrl`, `clientVideoCallUrl`).
+  - Under the booking lock re-reads the booking from Cal.com and stops unless it is `accepted`; a cancellation
+    without a row leaves a `cancelled` tombstone (no host). A meeting not created in the same call gets its time
+    set in Zoom before publishing. `manual` rows are never touched (one admin alert per booking).
+  - Booking locks are prolonged while held. Rows are versioned: every update requires the version it read, so a
+    handler that outlived its lock stops. The version is checked before every Shortify write; a stale write that
+    was sent anyway (answered or not) unpublishes the current row for the repair job. A lost row deletes its Zoom meeting only if no
+    active row (looked up by `zoom_meeting_id`) still uses it.
+  - Every meeting is created with the agenda `booking:{uid}`. Creation is not repeated after a network error;
+    a run that resumes a row left by an earlier one first looks the meeting up in the host's list by that agenda and takes it, so a
+    meeting whose create answer was lost is not left behind (needs the Zoom scope to list a user's meetings; when
+    the list cannot be read the meeting is created anyway). An unfinished row registered for an organizer the
+    booking no longer has (a reschedule that changed the organizer) drops that registration before publishing.
+  - Deleting a meeting (close and cleanup queue) ends it first: Zoom does not delete a meeting in progress.
+    Ending is asynchronous, so after a successful end the delete is retried a few times on code 3002.
+- `MeetingSchedulerController`
+  - Minute tick: closes meetings at start + 54 min, runs queued cleanups, repairs unpublished/failed meetings
+    and alerts admins when something stays stuck. Once-per-key alerts are marked sent only when delivered;
+    undelivered "meeting restored" alerts are queued in the cache and retried every tick.
+  - A participant notified without a link ("it comes later"; `BookingController` marks them in the cache) gets the
+    link once the repair publishes it: `TriggerEvent.MEETING_LINK_READY`.
+  - 5 minutes before a meeting is closed its organizer is told so in Telegram, once
+    (`TriggerEvent.MEETING_ENDING_SOON`); skipped when less than 3 minutes are left or the meeting is not
+    running (the last session event in the log is `meeting_started`, otherwise Zoom's meeting status is asked). Zoom has no API to write
+    into the meeting's chat.
+  - Tick steps in order: `warned`, `closed`, `cleaned`, Dashboard (`polled` + `collected`), `repaired`; a failing step does
+    not stop the others. A failed step is logged under the result keys it fills (`closed`, `cleaned`,
+    `polled/collected`, `repaired`).
+- `MeetingLogController`
+  - Writes the chronological meeting log (`zoom_meeting_log`); never raises, returns whether the entry was written. An entry without `meeting_row_id`
+    gets its owner from `zoom_meeting` by Zoom ID, or from the log itself for a recreated meeting.
+- `MeetingDashboardController`
+  - Reads Zoom Dashboard (Metrics API) quality into the meeting log, one `run` per tick under the non-blocking
+    Redis lock `zoom:dashboard_poll` and a shared 20 s budget, checked before every Dashboard call and, through the
+    absolute `deadline` passed to `IZoomClient`, by `ZoomClient` before every page of a paginated list
+    (`next_page_token`): a passed deadline raises `ZoomBudgetExceededError`, which stops the step like a spent
+    budget. Only the request already in flight may run past it, by at most its 10 s timeout.
+  - Live poll (`polled`): every `scheduled` row in its window; `connection` and `qos` entries are upserted by
+    dedup keys `connection:{uuid}:{participant}:{user}` / `qos:{uuid}:{participant}:{user}:{minute}`. Only QoS
+    points of the last 5 minutes are written live; the final collection writes them all.
+  - A `connection` entry keeps only listed participant fields (device, client, OS/browser, location, network and
+    connection types, data center, IP, health, join/leave time and reason, role, status); hardware identifiers
+    of the raw object (`mac_addr`, `harddisk_id`, `pc_name`, ...) are dropped.
+  - Final collection (`collected`): sessions of ended meetings (`meeting_ended` webhook or bot `meeting_closed`)
+    get two passes of past data 5 and 30 min after their own end, overwriting live points under the same keys
+    (`qos_collect_pass`, `collect_pass:{uuid}:{n}`), then `qos_collected` (`collected:{uuid}`, `missing` when both
+    passes were empty). A pass with any entry not written (or whose own marker failed) is not counted and is read
+    again on the next tick; `qos_collected` is not written after it. A session ends only by its own `meeting_ended` or by the bot's `meeting_closed` (after its
+    start, if known); another session's `meeting_ended` never ends it, so a session still running after a restart,
+    even one known only from Dashboard data, waits for its own end. Without any known session
+    the last one is asked by numeric ID; Zoom knowing none by the second pass gives `collected:meeting:{id}`.
+  - Nothing is collected forever: only ends of the last day are read, and a session (or a meeting without a known
+    session) still not collected 3 h after its end is given up — `qos_collected` with `data.gave_up = true` (and
+    `missing` unless an earlier pass found data). A session with both passes but no marker (its write failed)
+    gets the marker without new Zoom requests.
+  - Rate limit stops the whole Dashboard step for the tick; a 404 skips the meeting (live) or counts as an empty
+    pass (past); other errors are logged and the next meeting/session goes on.
 - `NotificationController`
   - Sends organizer/client email notifications and organizer Telegram notifications.
   - Renders message content with timezone and duration helpers.
   - Supports dedicated rejected-booking notification for client.
-- `MeetWebhookController`
-  - Processes Jitsi webhook events and uses notification state deduplication.
+  - `notify_admins` returns whether at least one admin chat received the message.
+- `ZoomWebhookController`
+  - Matches Zoom participant events to bookings and sends the "client joined" Telegram notification with
+    notification state deduplication.
 - `NotificationStateController`
   - Cache-backed idempotency helper (`was_notified`, `mark_notified`).
-- `MailWebhookController`, `EmailController`, `ChatController`, `TelegramController`, `CacheController`
+- `MailWebhookController`, `EmailController`, `TelegramController`, `CacheController`
   - Thin wrappers over respective clients/integrations.
 
 ## Adapters & Integrations
@@ -79,21 +159,34 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - `adapters/db.py`: `BookingDatabaseAdapter` with booking/user queries and mutation methods.
   - `adapters/email_event.py`: `EmailEventDatabaseAdapter` storing email delivery statuses in the
     service-owned `email_event` table (DDL in `migrations/`, applied manually).
-- Messaging / Chat
-  - `adapters/get_stream.py`: GetStream implementation of `IChatClient` (+ token/user-id encode/decode helpers).
+- Zoom
+  - `adapters/zoom.py`: `ZoomAdapter`, Zoom meetings API implementation of `IZoomClient` (Server-to-Server OAuth).
+  - `adapters/zoom_meeting.py`: `ZoomMeetingDatabaseAdapter` over the service-owned `zoom_meeting` table.
+  - `adapters/zoom_event.py`: `ZoomEventDatabaseAdapter` storing Zoom participant webhook events in the
+    service-owned `zoom_participant_event` table (deduplicated by meeting uuid, event, participant and time).
+  - DDL for both tables in `migrations/002_zoom_meeting.sql` (applied manually).
+  - `adapters/zoom_meeting_log.py`: `ZoomMeetingLogDatabaseAdapter` over the service-owned `zoom_meeting_log`
+    table (`migrations/003_zoom_meeting_log.sql`): one chronological log per meeting from the bot, Zoom webhooks
+    and the Dashboard; entries with a `dedup_key` are upserted. Also answers which sessions still need collection.
+  - `ZoomAdapter` Dashboard methods (`get_meeting_metrics`, `get_participants`, `get_participants_qos`, live or
+    past) go without retries on 429 and with a 10 s timeout.
+  - Network errors that outlive the client's retries reach callers as `ZoomError`.
 - Meetings / URLs
-  - `adapters/shortener.py`: URL shortener adapter for create/get/update/delete operations.
+  - `adapters/shortener.py`: URL shortener adapter for create/get/update/delete operations. `get_url` returns
+    None only when Shortify answers 404 and raises `UrlShortenerError` on any other failure, so a transient error
+    never leads to a second link being created.
 - Email
-  - `adapters/email.py`: Unisender Go email client implementation.
+  - `adapters/mail.py`: Unisender Go email client implementation.
 - Cache
   - Redis is provided in IoC and consumed via `CacheController`.
 
 ## DI / IoC (Dishka)
 `app/ioc.py` binds interfaces to concrete implementations and manages resource scopes:
 - APP-scoped: `Settings`, `Bot`, DB engine/sessionmaker, Redis/cache controller, email client/controller,
-  chat adapter/controller, shortener, telegram controller, mail webhook controller, notification state controller.
+  Zoom client, shortener, telegram controller, mail webhook controller, notification state controller.
 - REQUEST-scoped: DB session, SQL executor, booking DB adapter, meeting/notification controllers,
-  booking constraints analyzer, booking controller, meet webhook controller.
+  booking constraints analyzer, booking controller, meeting scheduler, meeting log and Dashboard controllers,
+  Zoom DB adapters (including the meeting log), Zoom webhook controller.
 
 All routes request dependencies via `FromDishka[...]`; some background processing explicitly creates a request
 scope to resolve `IBookingController`.
@@ -102,7 +195,53 @@ scope to resolve `IBookingController`.
 - Booking processing is async/background and wrapped with structured logging context (`uid`, organizer/client email).
 - Reminder notifications are deduplicated with TTL-based cache keys.
 - Booking constraints can be toggled by settings (`is_enable_booking_constraints`).
-- Signature/JWT checks are enforced for external webhook integrity.
+- Signature/token checks are enforced for external webhook integrity.
+- Zoom meeting log and Dashboard quality need the Zoom app scopes `dashboard:read:meeting:admin`,
+  `dashboard:read:list_meeting_participants:admin` and `dashboard:read:list_meeting_participants_qos:admin`
+  (Business plan or higher). Deploy order: migration `003_zoom_meeting_log.sql` → Dashboard scopes on the Zoom app
+  → bot → calendar; the calendar tolerates the missing table, so it may also go before the bot.
+
+## Jitsi fallback (temporary)
+The meeting path used before Zoom (Jitsi link with JWT + GetStream chat) is kept as a way back for the first
+stage of the Zoom rollout. Everything that belongs to it is tagged `JITSI-FALLBACK`.
+
+- `Settings.meeting_provider` (`MEETING_PROVIDER=zoom|jitsi`, default `zoom`, read at start) picks the path for a
+  **created or rescheduled** booking that has no meeting yet (`JitsiMeetingController.handles`): a repeated
+  event of a booking that already has a Jitsi mark or a `zoom_meeting` row stays on that path.
+- A booking made on the Jitsi path gets `metadata.jitsiMeetingFor = <its own uid>` in Cal.com
+  (`is_jitsi_booking`). Reassignment, cancellation, email templates and the repair job follow that mark, so
+  switching the setting never moves an existing booking: Zoom meetings stay in Zoom (closed, repaired, logged as
+  usual), Jitsi bookings stay in Jitsi.
+- Crossing over happens only on a reschedule: under `jitsi` the previous booking's Zoom meeting is cancelled and
+  new short links are made; under `zoom` the Zoom meeting takes the Jitsi short links over and the chat is deleted.
+- While `jitsi` is on, the repair job leaves bookings without a `zoom_meeting` row alone.
+- The Jitsi path takes the same booking lock as the Zoom path and re-reads the booking under it: an event of a
+  booking that is no longer `accepted` makes nothing. A reassignment deletes the organizer's short link and makes
+  a new one (the previous organizer keeps the old url). A Jitsi token cannot be revoked and the room is the
+  booking uid, so admins are alerted whenever the previous organizer may hold one: the old link could not be
+  deleted, the link sent to them was the long one, or the reassignment came when the short link could already be
+  opened (5 minutes before the start or later).
+- A cancellation leaves a note in the cache (`jitsi:cancelled:{uid}`, kept a day past the booking's end): Cal.com
+  sends the webhook before it writes the status, and a repeated event must not make the meeting again meanwhile.
+- `JitsiMeetingController` (`app/controllers/jitsi_meeting.py`) owns the whole path, including the notifications
+  of created/rescheduled/reassigned bookings. `POST /jitsi/webhook` (JWT-checked) tells the organizer in Telegram
+  that the client joined. Jitsi bookings get the original Unisender templates, not the "(Zoom)" copies.
+- Needs `JITSI_JWT_TOKEN`, `MEETING_HOST_URL`, `MEETING_JWT_AUD`, `MEETING_JWT_ISS`, `CHAT_API_KEY`,
+  `CHAT_API_SECRET`, `CHAT_USER_ID_ENCRYPTION_KEY` in `.env` whatever the provider is.
+
+### Removing the Jitsi fallback
+Do it once no accepted future booking carries the mark
+(`SELECT count(*) FROM "Booking" WHERE status = 'accepted' AND "startTime" > now() AND metadata ->> 'jitsiMeetingFor' = uid`).
+
+1. Delete the files: `app/controllers/jitsi_meeting.py`, `app/controllers/meet_webhook.py`,
+   `app/controllers/chat.py`, `app/adapters/get_stream.py`, `app/interfaces/jitsi.py`, `app/interfaces/chat.py`,
+   `tests/controllers/test_jitsi_meeting.py`.
+2. `git grep -n JITSI-FALLBACK` and delete every tagged block (settings, DTOs, schema, route, DI providers,
+   branches in `BookingController`, templates in `NotificationController`, the guard in the repair job and the
+   line in its SQL, tagged tests and test settings), then this section.
+3. `uv remove pyjwt stream-chat`, drop the Jitsi/chat variables from `.env`.
+4. `uv run ruff check app tests` points at the imports left unused; `uv run pytest` must pass.
+5. The original Unisender templates and the GetStream app can go.
 
 ## Notes for Future Changes
 - Keep adding protocols first in `app/interfaces`, then implementations/controllers.

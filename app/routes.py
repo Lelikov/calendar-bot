@@ -1,8 +1,10 @@
 import hashlib
 import hmac
+import json
 import re
 from asyncio import Task, create_task
 from collections.abc import Awaitable
+from datetime import UTC, datetime
 from typing import Annotated
 
 import jwt
@@ -13,16 +15,22 @@ from dishka.integrations.fastapi import DishkaRoute, FromDishka
 from fastapi import APIRouter, FastAPI, Header, HTTPException, status
 from starlette.requests import Request
 
+from app.dtos import ZoomWebhookEventType
 from app.interfaces.booking import IBookingController
+from app.interfaces.jitsi import IMeetWebhookController
 from app.interfaces.mail import IMailWebhookController
-from app.interfaces.meeting import IMeetWebhookController
+from app.interfaces.meeting import IMeetingSchedulerController
+from app.interfaces.zoom import IZoomWebhookController
 from app.ioc import dp
-from app.schemas import BookingEvent, BookingReminderBody, JitsiWebhookEvent, MailWebhookEvent
+from app.schemas import BookingEvent, BookingReminderBody, JitsiWebhookEvent, MailWebhookEvent, ZoomWebhookEvent
 from app.settings import Settings
 
 
 logger = structlog.get_logger(__name__)
 background_tasks: set[Task[Awaitable[None] | None]] = set()
+# Zoom repeats an undelivered webhook 5, 25 and 85 minutes after the first try and does not document whether the
+# repeat is signed with a new timestamp. A 403 is never repeated, so the tolerance has to cover the last one.
+ZOOM_TIMESTAMP_TOLERANCE_SECONDS = 90 * 60
 
 root_router = APIRouter(
     prefix="",
@@ -54,6 +62,25 @@ async def validate_mail_signature(request: Request, settings: Settings) -> bool:
     return hmac.compare_digest(auth, expected_signature)
 
 
+def validate_zoom_signature(*, body: bytes, timestamp: str, signature: str, secret: str) -> bool:
+    message = b"v0:" + timestamp.encode() + b":" + body
+    expected = "v0=" + hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+    # Compared as bytes: compare_digest raises on a non-ASCII str, and the header comes from anyone.
+    return hmac.compare_digest(signature.encode(), expected.encode())
+
+
+def is_fresh_zoom_timestamp(*, timestamp: str, now: datetime) -> bool:
+    """Tell whether the signed timestamp is close to now, so a recorded request cannot be sent again later."""
+    if not timestamp.isascii() or not timestamp.isdigit():
+        return False
+    return abs(now.timestamp() - int(timestamp)) <= ZOOM_TIMESTAMP_TOLERANCE_SECONDS
+
+
+def zoom_url_validation_response(*, plain_token: str, secret: str) -> dict[str, str]:
+    encrypted = hmac.new(secret.encode(), plain_token.encode(), hashlib.sha256).hexdigest()
+    return {"plainToken": plain_token, "encryptedToken": encrypted}
+
+
 async def _process_booking_event_in_new_scope(app: FastAPI, booking_event: BookingEvent) -> None:
     try:
         async with app.state.dishka_container({}, scope=Scope.REQUEST) as request_container:
@@ -81,6 +108,17 @@ async def booking_reminder(
     )
     logger.info(f"Sent {count_sent_reminders} reminders")
     return count_sent_reminders
+
+
+@root_router.post("/meeting/tick")
+async def meeting_tick(
+    scheduler: FromDishka[IMeetingSchedulerController],
+    settings: FromDishka[Settings],
+    admin_api_token: Annotated[str | None, Header(alias="admin-api-token")] = None,
+) -> dict[str, int]:
+    if admin_api_token != settings.admin_api_token:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+    return await scheduler.tick(now=datetime.now(UTC))
 
 
 @root_router.post("/booking")
@@ -121,6 +159,48 @@ async def mail_webhook(
     return None
 
 
+@root_router.post("/webhook/zoom")
+async def zoom_webhook(
+    request: Request,
+    settings: FromDishka[Settings],
+    zoom_controller: FromDishka[IZoomWebhookController],
+    signature: Annotated[str | None, Header(alias="x-zm-signature")] = None,
+    timestamp: Annotated[str | None, Header(alias="x-zm-request-timestamp")] = None,
+) -> dict[str, str] | None:
+    body = await request.body()
+    secret = settings.zoom_webhook_secret_token
+    if (
+        not signature
+        or not timestamp
+        or not is_fresh_zoom_timestamp(timestamp=timestamp, now=datetime.now(UTC))
+        or not validate_zoom_signature(
+            body=body,
+            timestamp=timestamp,
+            signature=signature,
+            secret=secret,
+        )
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Signature validation error")
+
+    # Past the signature check a 5xx would only make Zoom retry (and eventually disable the
+    # endpoint) a payload that will never parse, so unparseable bodies are acknowledged.
+    try:
+        raw = json.loads(body)
+        event_name = raw.get("event")
+        if event_name == "endpoint.url_validation":
+            return zoom_url_validation_response(plain_token=raw["payload"]["plainToken"], secret=secret)
+        if event_name not in set(ZoomWebhookEventType):
+            logger.info(f"Ignoring Zoom event {event_name}")
+            return None
+        event = ZoomWebhookEvent.model_validate(raw).to_dto(raw)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        logger.exception("Ignoring malformed Zoom webhook payload")
+        return None
+
+    await zoom_controller.handle_event(event)
+    return None
+
+
 @root_router.post("/telegram")
 async def bot_webhook(
     update: dict,
@@ -136,6 +216,7 @@ async def bot_webhook(
     return None
 
 
+# JITSI-FALLBACK
 @root_router.post("/jitsi/webhook")
 async def jitsi_webhook(
     event: JitsiWebhookEvent,
@@ -155,4 +236,3 @@ async def jitsi_webhook(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="JWT validation error") from e
 
     await meet_controller.handle_webhook(event.to_dto())
-    return None

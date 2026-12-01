@@ -1,3 +1,5 @@
+"""JITSI-FALLBACK: the chat of a Jitsi meeting. Delete together with the fallback."""
+
 import structlog
 
 from app.interfaces.chat import IChatClient, IChatController

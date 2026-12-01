@@ -3,7 +3,14 @@ from datetime import UTC
 
 from sqlalchemy.engine import RowMapping
 
-from app.dtos import AttendeeBookingDTO, BookingClientDTO, BookingDTO, UserDTO
+from app.dtos import (
+    AttendeeBookingDTO,
+    BookingClientDTO,
+    BookingDTO,
+    EventTypeLicenseDTO,
+    UserDTO,
+    ZoomLicenseLimitDTO,
+)
 from app.interfaces import IBookingDatabaseAdapter
 from app.interfaces.sql import ISqlExecutor
 
@@ -127,6 +134,37 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
             WHERE uid = :booking_uid
         """
         await self.sql.execute(query, {"booking_uid": booking_uid, "url": url, "metadata_key": metadata_key})
+
+    async def get_zoom_license_limits(self) -> list[ZoomLicenseLimitDTO]:
+        """Teams Cal.com counts Zoom licenses for: those with a limit or with an event type that uses a license."""
+        query = """
+            SELECT t.slug AS team_slug, t."zoomLicenseLimit" AS license_limit
+            FROM "Team" t
+            WHERE t."zoomLicenseLimit" IS NOT NULL
+               OR EXISTS (SELECT 1 FROM "EventType" et WHERE et."teamId" = t.id AND et."usesZoomLicense")
+            ORDER BY t.slug
+        """
+        rows = await self.sql.fetch_all(query, {})
+        return [ZoomLicenseLimitDTO(team_slug=row["team_slug"], limit=row["license_limit"]) for row in rows]
+
+    async def get_event_type_license(self, event_type_id: int) -> EventTypeLicenseDTO | None:
+        query = """
+            SELECT et.id, et.slug, et."usesZoomLicense" AS uses_zoom_license,
+                   t.slug AS team_slug, t."zoomLicenseLimit" AS team_limit
+            FROM "EventType" et
+            LEFT JOIN "Team" t ON t.id = et."teamId"
+            WHERE et.id = :event_type_id
+        """
+        row = await self.sql.fetch_one(query, {"event_type_id": event_type_id})
+        if not row:
+            return None
+        return EventTypeLicenseDTO(
+            event_type_id=row["id"],
+            slug=row["slug"],
+            uses_zoom_license=row["uses_zoom_license"],
+            team_slug=row["team_slug"],
+            team_limit=row["team_limit"],
+        )
 
     async def get_bookings(
         self,

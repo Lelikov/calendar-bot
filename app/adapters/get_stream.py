@@ -1,3 +1,5 @@
+"""JITSI-FALLBACK: GetStream holds the chat of a Jitsi meeting. Delete together with the fallback."""
+
 import base64
 import hashlib
 import logging
