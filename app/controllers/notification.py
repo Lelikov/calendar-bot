@@ -238,6 +238,11 @@ class NotificationController(INotificationController):
 {meeting_link}
 👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
 
+        if trigger_event == TriggerEvent.MEETING_ENDING_SOON:
+            messages[TriggerEvent.MEETING_ENDING_SOON] = """⏳ <b>Встреча автоматически завершится через 5 минут</b>
+
+Предупредите, пожалуйста, клиента: Zoom закроет встречу для всех участников."""
+
         if trigger_event == TriggerEvent.MEET_CLIENT_JOINED:
             messages[TriggerEvent.MEET_CLIENT_JOINED] = f"""🏃<b>Клиент зашел на встречу</b>
 

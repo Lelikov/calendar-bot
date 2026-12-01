@@ -140,6 +140,14 @@ async def test_find_meetings_pages_through_the_host_list_and_matches_the_agenda(
     assert session.calls[1]["params"] == {"type": "scheduled", "page_size": 300, "next_page_token": "next"}
 
 
+@pytest.mark.parametrize(("status", "running"), [("started", True), ("waiting", False)])
+async def test_is_meeting_running_reads_the_meeting_status(status: str, running: bool) -> None:
+    session = FakeSession([FakeResponse(200, {"id": 1, "status": status})])
+
+    assert await make_adapter(session).is_meeting_running(zoom_meeting_id=1) is running
+    assert session.calls[0]["url"].endswith("/meetings/1")
+
+
 def registrant_response(registrant_id: str = "reg-1", join_url: str = "https://zoom.test/j/1") -> dict[str, Any]:
     # The shape of POST /meetings/{id}/registrants: "id" is the meeting, "registrant_id" the registration.
     return {

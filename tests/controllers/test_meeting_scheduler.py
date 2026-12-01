@@ -28,6 +28,8 @@ from app.dtos import (
     CleanupActionDTO,
     CleanupKind,
     EventTypeLicenseDTO,
+    MeetingLogEntryDTO,
+    MeetingLogSource,
     TriggerEvent,
     ZoomLicenseLimitDTO,
     ZoomMeetingDTO,
@@ -128,6 +130,7 @@ class Env:
             notification_state_controller=NotificationStateController(cache_controller=self.cache),
             cache=self.cache,
             meeting_log=self.meeting_log,
+            log_db=self.log_db,
             dashboard=self.dashboard,
             settings=self.settings,
         )
@@ -149,7 +152,7 @@ async def test_tick_closes_due_meeting(env: Env) -> None:
 
     result = await env.scheduler.tick(now=at(12, 55))
 
-    assert result == {"closed": 1, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 0}
+    assert result == {"warned": 0, "closed": 1, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 0}
     assert env.zoom_calls("end_meeting") == [{"zoom_meeting_id": 555}]
     assert env.zoom_client.deleted == [555]
     assert env.zoom_db.rows[7].status == ZoomMeetingStatus.CLOSED
@@ -365,7 +368,7 @@ async def test_expired_pending_row_becomes_cancelled(env: Env) -> None:
     # The half-made Zoom meeting is not left behind.
     assert env.zoom_client.deleted == [555]
     assert row.pending_cleanup == ()
-    assert result == {"closed": 0, "cleaned": 1, "polled": 0, "collected": 0, "repaired": 0}
+    assert result == {"warned": 0, "closed": 0, "cleaned": 1, "polled": 0, "collected": 0, "repaired": 0}
 
 
 async def test_expired_pending_row_without_zoom_meeting_is_cancelled(env: Env) -> None:
@@ -402,7 +405,7 @@ async def test_repair_creates_missing_meeting_and_alerts_admins(env: Env) -> Non
     result = await env.scheduler.tick(now=at(10, 0))
 
     row = next(iter(env.zoom_db.rows.values()))
-    assert result == {"closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1}
+    assert result == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1}
     assert row.status == ZoomMeetingStatus.SCHEDULED
     assert row.links_published_at is not None
     assert env.admin_alerts() == [RESTORED]
@@ -579,7 +582,7 @@ async def test_close_error_does_not_block_repair(env: Env) -> None:
 
     result = await env.scheduler.tick(now=at(10, 0))
 
-    assert result == {"closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1}
+    assert result == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1}
 
 
 class RouteProvider(Provider):
@@ -599,7 +602,7 @@ class RouteProvider(Provider):
 @pytest.fixture
 def route_scheduler() -> AsyncMock:
     scheduler = AsyncMock()
-    scheduler.tick.return_value = {"closed": 1, "cleaned": 2, "polled": 4, "collected": 5, "repaired": 3}
+    scheduler.tick.return_value = {"warned": 0, "closed": 1, "cleaned": 2, "polled": 4, "collected": 5, "repaired": 3}
     return scheduler
 
 
@@ -622,7 +625,7 @@ def test_tick_route_runs_tick(client: TestClient, route_scheduler: AsyncMock) ->
     response = client.post("/meeting/tick", headers={"admin-api-token": "test-admin-token"})
 
     assert response.status_code == 200
-    assert response.json() == {"closed": 1, "cleaned": 2, "polled": 4, "collected": 5, "repaired": 3}
+    assert response.json() == {"warned": 0, "closed": 1, "cleaned": 2, "polled": 4, "collected": 5, "repaired": 3}
     now = route_scheduler.tick.await_args.kwargs["now"]
     assert now.tzinfo is not None
 
@@ -777,7 +780,7 @@ async def test_tick_alerts_about_license_config_once(env: Env) -> None:
     first = await env.scheduler.tick(now=at(10, 0))
     await env.scheduler.tick(now=at(10, 1))
 
-    assert first == {"closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 0}
+    assert first == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 0}
     alerts = env.admin_alerts()
     assert len(alerts) == 1
     assert "сумма лимитов команд (5) больше числа хостов Zoom (3)" in alerts[0]
@@ -803,6 +806,7 @@ async def test_failed_license_check_does_not_break_tick(env: Env) -> None:
     env.booking_db.get_zoom_license_limits.side_effect = RuntimeError("db down")
 
     assert await env.scheduler.tick(now=at(10, 0)) == {
+        "warned": 0,
         "closed": 0,
         "cleaned": 0,
         "polled": 0,
@@ -905,7 +909,7 @@ async def test_tick_reports_polled_and_collected(env: Env) -> None:
 
     result = await env.scheduler.tick(now=at(12, 10))
 
-    assert list(result) == ["closed", "cleaned", "polled", "collected", "repaired"]
+    assert list(result) == ["warned", "closed", "cleaned", "polled", "collected", "repaired"]
     assert result["polled"] == 1
     assert result["collected"] == 0
 
@@ -930,6 +934,101 @@ async def test_failing_dashboard_step_does_not_block_repair(env: Env) -> None:
     with capture_logs() as logs:
         result = await env.scheduler.tick(now=at(10, 0))
 
-    assert result == {"closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1}
+    assert result == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1}
     failures = [log["event"] for log in logs if log["log_level"] == "error"]
     assert "Meeting scheduler step polled/collected failed" in failures
+
+
+def session_event(kind: str, *, minute: int) -> MeetingLogEntryDTO:
+    return MeetingLogEntryDTO(
+        occurred_at=at(12, minute),
+        source=MeetingLogSource.ZOOM_WEBHOOK,
+        kind=kind,
+        booking_uid="booking-uid",
+        zoom_meeting_id=555,
+        meeting_uuid="session-uuid",
+    )
+
+
+async def test_tick_warns_the_organizer_five_minutes_before_the_end_once(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.bookings["booking-uid"] = booking_at()
+    env.log_db.entries.append(session_event("meeting_started", minute=0))
+
+    early = await env.scheduler.tick(now=at(12, 48))
+    first = await env.scheduler.tick(now=at(12, 49))
+    second = await env.scheduler.tick(now=at(12, 50))
+
+    assert (early["warned"], first["warned"], second["warned"]) == (0, 1, 0)
+    (call,) = env.notifications.notify_organizer_telegram.await_args_list
+    assert call.kwargs["trigger_event"] == TriggerEvent.MEETING_ENDING_SOON
+    assert call.kwargs["user"] == env.bookings["booking-uid"].user
+    # The log already says the meeting is running, Zoom is not asked.
+    assert env.zoom_calls("is_meeting_running") == []
+
+
+async def test_tick_asks_zoom_when_the_log_shows_no_running_session(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.bookings["booking-uid"] = booking_at()
+    env.zoom_client.running_meetings.add(555)
+
+    result = await env.scheduler.tick(now=at(12, 49))
+
+    assert result["warned"] == 1
+    assert env.zoom_calls("is_meeting_running") == [{"zoom_meeting_id": 555}]
+
+
+async def test_tick_does_not_warn_about_a_meeting_nobody_holds(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.bookings["booking-uid"] = booking_at()
+    env.log_db.entries.append(session_event("meeting_started", minute=0))
+    env.log_db.entries.append(session_event("meeting_ended", minute=30))
+
+    result = await env.scheduler.tick(now=at(12, 49))
+
+    assert result["warned"] == 0
+    env.notifications.notify_organizer_telegram.assert_not_awaited()
+
+
+async def test_tick_warns_on_the_next_tick_once_the_meeting_starts(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.bookings["booking-uid"] = booking_at()
+
+    idle = await env.scheduler.tick(now=at(12, 49))
+    env.zoom_client.running_meetings.add(555)
+    started = await env.scheduler.tick(now=at(12, 50))
+
+    assert (idle["warned"], started["warned"]) == (0, 1)
+
+
+async def test_tick_does_not_warn_when_zoom_cannot_tell(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.bookings["booking-uid"] = booking_at()
+    env.zoom_client.failures["is_meeting_running"] = ZoomError("zoom is down")
+
+    result = await env.scheduler.tick(now=at(12, 49))
+
+    assert result["warned"] == 0
+    env.notifications.notify_organizer_telegram.assert_not_awaited()
+
+
+async def test_tick_does_not_warn_when_too_little_time_is_left(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.bookings["booking-uid"] = booking_at()
+    env.zoom_client.running_meetings.add(555)
+
+    result = await env.scheduler.tick(now=at(12, 52))
+
+    assert result["warned"] == 0
+    env.notifications.notify_organizer_telegram.assert_not_awaited()
+
+
+async def test_tick_does_not_warn_about_a_cancelled_booking(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.bookings["booking-uid"] = booking_at(status="cancelled")
+    env.zoom_client.running_meetings.add(555)
+
+    result = await env.scheduler.tick(now=at(12, 49))
+
+    assert result["warned"] == 0
+    env.notifications.notify_organizer_telegram.assert_not_awaited()

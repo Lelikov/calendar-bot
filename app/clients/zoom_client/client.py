@@ -153,6 +153,9 @@ class ZoomClient(BaseClient):
                 return meetings
             params = {**params, "next_page_token": next_page_token}
 
+    async def get_meeting(self, *, zoom_meeting_id: int) -> dict[str, Any]:
+        return await self._make_request(method="GET", endpoint=f"/meetings/{zoom_meeting_id}")
+
     async def update_meeting_time(self, *, zoom_meeting_id: int, start_time: datetime) -> None:
         await self._make_request(
             method="PATCH",

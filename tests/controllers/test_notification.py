@@ -294,6 +294,19 @@ class TestEmailMeetingLink:
         assert email_controller.calls[0]["template_id"] == "a68bf672-e1f3-11f1-ab65-fa5b6b99df30"
 
 
+class TestMeetingEndingSoon:
+    def test_telegram_text_tells_about_the_automatic_end(self, notification_controller: NotificationController) -> None:
+        text = notification_controller._get_telegram_notification_text(  # noqa: SLF001
+            booking=make_booking(),
+            time_zone="Europe/Moscow",
+            meeting_url=None,
+            trigger_event=TriggerEvent.MEETING_ENDING_SOON,
+        )
+
+        assert text is not None
+        assert "завершится через 5 минут" in text
+
+
 class TestMeetingLinkReady:
     def test_telegram_text_carries_the_link(self, notification_controller: NotificationController) -> None:
         text = notification_controller._get_telegram_notification_text(  # noqa: SLF001

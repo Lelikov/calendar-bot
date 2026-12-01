@@ -32,6 +32,8 @@ class TriggerEvent(StrEnum):
     MEET_CLIENT_JOINED = "MEET_CLIENT_JOINED"
     # Ours, not Cal.com's: the link of a meeting made after its participants were told it comes later.
     MEETING_LINK_READY = "MEETING_LINK_READY"
+    # Ours as well: the bot ends the meeting soon; Zoom has no API to say so in the meeting's own chat.
+    MEETING_ENDING_SOON = "MEETING_ENDING_SOON"
 
 
 @dataclass(frozen=True, slots=True)

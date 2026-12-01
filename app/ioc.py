@@ -232,6 +232,7 @@ class AppProvider(Provider):
         notification_state_controller: INotificationStateController,
         cache: ICacheController,
         meeting_log: IMeetingLogController,
+        log_db: IMeetingLogDatabaseAdapter,
         dashboard: IMeetingDashboardController,
         settings: Settings,
     ) -> IMeetingSchedulerController:
@@ -244,6 +245,7 @@ class AppProvider(Provider):
             notification_state_controller=notification_state_controller,
             cache=cache,
             meeting_log=meeting_log,
+            log_db=log_db,
             dashboard=dashboard,
             settings=settings,
         )

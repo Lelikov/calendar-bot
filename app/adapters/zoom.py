@@ -19,6 +19,9 @@ from app.interfaces.zoom import IZoomClient
 from app.settings import Settings
 
 
+MEETING_STARTED_STATUS = "started"
+
+
 logger = structlog.get_logger(__name__)
 
 TOKEN_REFRESH_MARGIN_SECONDS = 5 * 60
@@ -58,6 +61,10 @@ class ZoomAdapter(IZoomClient):
     async def find_meetings(self, *, host_user_id: str, agenda: str) -> list[int]:
         meetings = await self._run(lambda client: client.list_meetings(host_user_id=host_user_id))
         return [int(meeting["id"]) for meeting in meetings if meeting.get("agenda") == agenda]
+
+    async def is_meeting_running(self, *, zoom_meeting_id: int) -> bool:
+        meeting = await self._run(lambda client: client.get_meeting(zoom_meeting_id=zoom_meeting_id))
+        return meeting.get("status") == MEETING_STARTED_STATUS
 
     async def update_meeting_time(self, *, zoom_meeting_id: int, start_time: datetime) -> None:
         await self._run(

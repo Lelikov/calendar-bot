@@ -406,6 +406,7 @@ class FakeZoomClient:
         self.missing_meetings: set[int] = set()
         # What Zoom holds, as id -> (host, agenda); put one here to play a meeting whose create answer was lost.
         self.host_meetings: dict[int, tuple[str, str]] = {}
+        self.running_meetings: set[int] = set()
         # Dashboard answers keyed by the `meeting` argument (numeric id or session uuid). No data: metrics -> None,
         # live participants/qos raise ZoomNotFoundError (meeting not running, like the real adapter), past -> [].
         self.metrics: dict[str, dict] = {}
@@ -460,6 +461,10 @@ class FakeZoomClient:
             registrant_id=registrant_id,
             email=email,
         )
+
+    async def is_meeting_running(self, *, zoom_meeting_id: int) -> bool:
+        await self._enter("is_meeting_running", zoom_meeting_id=zoom_meeting_id)
+        return zoom_meeting_id in self.running_meetings
 
     async def end_meeting(self, *, zoom_meeting_id: int) -> None:
         await self._enter("end_meeting", zoom_meeting_id=zoom_meeting_id)

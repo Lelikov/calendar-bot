@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import structlog
 
+from app.clients.zoom_client.exceptions import ZoomError
 from app.controllers.locks import LockTimeoutError, hold_booking_locks
 from app.controllers.meet_notification_state import (
     MEETING_LINK_PENDING_KEY,
@@ -34,7 +35,7 @@ from app.interfaces.meeting import (
     INotificationStateController,
 )
 from app.interfaces.notification import INotificationController
-from app.interfaces.zoom import IZoomClient, IZoomMeetingDatabaseAdapter
+from app.interfaces.zoom import IMeetingLogDatabaseAdapter, IZoomClient, IZoomMeetingDatabaseAdapter
 from app.settings import Settings
 
 
@@ -52,11 +53,17 @@ URGENT_REPAIR_BEFORE_START = timedelta(hours=1)
 # Close to the start the usual delay may be all the time left; the booking lock still keeps the webhook's work safe.
 URGENT_REPAIR_SETTLE_DELAY = timedelta(minutes=1)
 
+ENDING_SOON_WARNING = timedelta(minutes=5)
+# The text says "in 5 minutes": after missed ticks a warning this late would mislead more than help.
+ENDING_SOON_MIN_LEFT = timedelta(minutes=3)
+
+MEETING_STARTED_KIND = "meeting_started"
+ENDING_SOON_KEY = "zoom_ending_soon"
 CLOSE_ALERT_KEY = "zoom_close_alert"
 CLEANUP_ALERT_KEY = "zoom_cleanup_alert"
 REPAIR_ALERT_KEY = "zoom_repair_alert"
 LICENSE_CONFIG_ALERT_KEY = "zoom_license_config_alert"
-TICK_RESULT_KEYS = ("closed", "cleaned", "polled", "collected", "repaired")
+TICK_RESULT_KEYS = ("warned", "closed", "cleaned", "polled", "collected", "repaired")
 ALERT_TTL_SECONDS = 24 * 60 * 60
 # Restored meetings whose admin alert was not delivered yet, as a JSON list of booking uids.
 UNANNOUNCED_REPAIRS_CACHE_KEY = "zoom:unannounced_repairs"
@@ -101,6 +108,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         notification_state_controller: INotificationStateController,
         cache: ICacheController,
         meeting_log: IMeetingLogController,
+        log_db: IMeetingLogDatabaseAdapter,
         dashboard: IMeetingDashboardController,
         settings: Settings,
     ) -> None:
@@ -112,6 +120,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         self.notification_state_controller = notification_state_controller
         self.cache = cache
         self.meeting_log = meeting_log
+        self.log_db = log_db
         self.dashboard = dashboard
         self.settings = settings
 
@@ -120,6 +129,8 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         # Dashboard polling and collection are one step: they share one lock and one time budget.
         # A step is named by the result keys it fills, so a failure in the log points at the zero it caused.
         parts: dict[str, Callable[[datetime], Awaitable[dict[str, int]]]] = {
+            # First: the steps below wait for Zoom, and this message is only worth sending on time.
+            "warned": self._warn_ending_soon,
             "closed": self._close_due,
             "cleaned": self._clean_up,
             "polled/collected": self._read_dashboard,
@@ -157,6 +168,56 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             text=f"Лимит лицензий Zoom в Cal.com не защищает от лишних броней: {problem}. "
             f"Хостов Zoom у бота: {len(self.settings.zoom_host_user_ids)}",
         )
+
+    async def _warn_ending_soon(self, now: datetime) -> dict[str, int]:
+        warned = 0
+        for meeting in await self.zoom_db.get_in_window(now=now):
+            if not ENDING_SOON_MIN_LEFT <= meeting.window_end - now <= ENDING_SOON_WARNING:
+                continue
+            try:
+                warned += await self._warn_organizer(meeting=meeting)
+            except Exception:
+                logger.exception(f"Failed to warn that the meeting of booking {meeting.booking_uid} ends soon")
+        return {"warned": warned}
+
+    async def _warn_organizer(self, *, meeting: ZoomMeetingDTO) -> bool:
+        # Keyed by the end as well: a meeting moved to another time is warned about again.
+        room = f"{meeting.booking_uid}:{meeting.window_end.isoformat()}"
+        if await self.notification_state_controller.was_notified(room, key=ENDING_SOON_KEY):
+            return False
+        booking = await self.booking_db.get_booking(meeting.booking_uid)
+        if booking is None or booking.status != ACCEPTED_BOOKING_STATUS or booking.user is None:
+            logger.info(f"Booking {meeting.booking_uid} has nobody to warn that its meeting ends soon")
+            return False
+        # Not marked: a meeting that starts in the minutes left is still warned about on the next tick.
+        if not await self._is_running(meeting):
+            return False
+        # Marked before sending: the warning is not repeated, a second one a minute later would only confuse.
+        await self.notification_state_controller.mark_notified(room, ttl_seconds=ALERT_TTL_SECONDS, key=ENDING_SOON_KEY)
+        await self.notification_controller.notify_organizer_telegram(
+            user=booking.user,
+            booking=booking,
+            trigger_event=TriggerEvent.MEETING_ENDING_SOON,
+        )
+        logger.info(f"Organizer of booking {meeting.booking_uid} warned that the meeting ends soon")
+        return True
+
+    async def _is_running(self, meeting: ZoomMeetingDTO) -> bool:
+        """Tell whether anybody is in the meeting: nobody needs the warning about one that is not held.
+
+        The log of Zoom's webhooks answers for free; Zoom itself is asked only when the log does not show a
+        running session, because a lost "started" webhook must not cost the warning.
+        """
+        if meeting.zoom_meeting_id is None:
+            return False
+        events = await self.log_db.get_session_events(meeting.zoom_meeting_id)
+        if events and events[-1].kind == MEETING_STARTED_KIND:
+            return True
+        try:
+            return await self.zoom_client.is_meeting_running(zoom_meeting_id=meeting.zoom_meeting_id)
+        except ZoomError:
+            logger.exception(f"Zoom did not tell whether the meeting of booking {meeting.booking_uid} is running")
+            return False
 
     async def _close_due(self, now: datetime) -> dict[str, int]:
         closed = 0

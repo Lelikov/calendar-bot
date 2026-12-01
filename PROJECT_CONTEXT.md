@@ -44,7 +44,7 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
   - Protected by `admin-api-token` header; called by a minute cron.
   - Runs `MeetingSchedulerController.tick`: closes meetings, cleans up, reads Zoom Dashboard quality, repairs, and
     checks that Cal.com's Zoom license limits (`Team.zoomLicenseLimit`, `EventType.usesZoomLicense`) fit the
-    configured hosts. Answers `{"closed", "cleaned", "polled", "collected", "repaired"}` counts.
+    configured hosts. Answers `{"warned", "closed", "cleaned", "polled", "collected", "repaired"}` counts.
 - `POST /webhook/zoom`
   - Validates Zoom signature (`x-zm-signature`, HMAC-SHA256 with the webhook secret token), rejects a
     `x-zm-request-timestamp` more than 90 minutes away from now (replay protection; the window covers Zoom's own retries) and answers the
@@ -103,7 +103,11 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     undelivered "meeting restored" alerts are queued in the cache and retried every tick.
   - A participant notified without a link ("it comes later"; `BookingController` marks them in the cache) gets the
     link once the repair publishes it: `TriggerEvent.MEETING_LINK_READY`.
-  - Tick steps in order: `closed`, `cleaned`, Dashboard (`polled` + `collected`), `repaired`; a failing step does
+  - 5 minutes before a meeting is closed its organizer is told so in Telegram, once
+    (`TriggerEvent.MEETING_ENDING_SOON`); skipped when less than 3 minutes are left or the meeting is not
+    running (the last session event in the log is `meeting_started`, otherwise Zoom's meeting status is asked). Zoom has no API to write
+    into the meeting's chat.
+  - Tick steps in order: `warned`, `closed`, `cleaned`, Dashboard (`polled` + `collected`), `repaired`; a failing step does
     not stop the others. A failed step is logged under the result keys it fills (`closed`, `cleaned`,
     `polled/collected`, `repaired`).
 - `MeetingLogController`
