@@ -778,6 +778,33 @@ async def test_get_meeting_url_shortener_error_gives_no_metadata_link_of_our_mee
     assert await env.controller.get_meeting_url(booking) is None
 
 
+# JITSI-FALLBACK: goes together with the fallback.
+async def test_get_meeting_url_shortener_error_gives_metadata_link_of_a_jitsi_booking(env: Env) -> None:
+    env.shortener.failing_gets.update({"booking-uid", "client_booking-uid"})
+    booking = booking_at(
+        metadata={
+            "jitsiMeetingFor": "booking-uid",
+            "videoCallUrl": "https://short.test/o",
+            "clientVideoCallUrl": "https://short.test/c",
+        },
+    )
+
+    assert await env.controller.get_meeting_url(booking) == "https://short.test/o"
+    assert await env.controller.get_meeting_url(booking, CLIENT_EXTERNAL_ID_PREFIX) == "https://short.test/c"
+
+
+# JITSI-FALLBACK: goes together with the fallback.
+async def test_get_meeting_url_gives_metadata_link_of_a_jitsi_booking_without_a_short_link(env: Env) -> None:
+    booking = booking_at(
+        metadata={"jitsiMeetingFor": "booking-uid", "clientVideoCallUrl": "https://meet.test/booking-uid?jwt_video=c"},
+    )
+
+    assert await env.controller.get_meeting_url(booking, CLIENT_EXTERNAL_ID_PREFIX) == (
+        "https://meet.test/booking-uid?jwt_video=c"
+    )
+    assert await env.controller.get_meeting_url(booking_at(), CLIENT_EXTERNAL_ID_PREFIX) is None
+
+
 async def test_reschedule_to_another_organizer_registers_the_new_one(env: Env) -> None:
     env.zoom_db.add(make_row(booking_uid="old-uid"))
     await add_links(env, "old-uid")

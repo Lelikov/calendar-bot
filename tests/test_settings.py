@@ -16,3 +16,10 @@ def test_repair_takes_bookings_created_since_the_release_or_the_zoom_boundary() 
 
     assert make_settings().zoom_repair_created_since == make_settings().zoom_enabled_since
     assert make_settings(zoom_released_at=released_at).zoom_repair_created_since == released_at
+
+
+def test_meetings_are_made_in_zoom_unless_switched_to_jitsi() -> None:
+    assert make_settings().meeting_provider == "zoom"
+    assert make_settings(meeting_provider="jitsi").meeting_provider == "jitsi"
+    with pytest.raises(ValidationError, match="meeting_provider"):
+        make_settings(meeting_provider="meet")

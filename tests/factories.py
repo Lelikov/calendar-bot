@@ -24,6 +24,14 @@ def make_settings(**overrides: Any) -> Settings:
         "zoom_webhook_secret_token": "test-zoom-webhook-token",
         "zoom_host_user_ids": ["host-1", "host-2", "host-3"],
         "zoom_enabled_since": datetime(2025, 12, 1, tzinfo=UTC),
+        # JITSI-FALLBACK
+        "jitsi_jwt_token": "test-jitsi-secret-of-at-least-32-bytes",
+        "meeting_host_url": "https://meet.test",
+        "meeting_jwt_aud": "test-aud",
+        "meeting_jwt_iss": "test-iss",
+        "chat_api_key": "test-chat-key",
+        "chat_api_secret": "test-chat-secret",
+        "chat_user_id_encryption_key": "test-chat-encryption-key",
     }
     defaults.update(overrides)
     return Settings(**defaults)

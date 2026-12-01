@@ -294,6 +294,49 @@ class TestEmailMeetingLink:
         assert email_controller.calls[0]["template_id"] == "a68bf672-e1f3-11f1-ab65-fa5b6b99df30"
 
 
+class TestJitsiFallbackTemplates:
+    """JITSI-FALLBACK: delete together with the fallback."""
+
+    async def test_jitsi_booking_gets_the_original_templates(
+        self,
+        notification_controller: NotificationController,
+        email_controller: FakeEmailController,
+    ) -> None:
+        booking = make_booking(metadata={"jitsiMeetingFor": "booking-uid"})
+
+        await notification_controller.notify_client_email(
+            booking=booking,
+            trigger_event=TriggerEvent.BOOKING_REMINDER,
+            meeting_url="https://meet.example/abc",
+        )
+        await notification_controller.notify_organizer_email(
+            make_user(),
+            booking,
+            TriggerEvent.BOOKING_CREATED,
+            "https://meet.example/abc",
+        )
+        await notification_controller.notify_organizer_email(make_user(), booking, TriggerEvent.BOOKING_CANCELLED)
+
+        reminder, created, cancelled = email_controller.calls
+        assert reminder["template_id"] == "84fe871e-2dd4-11f1-a2fc-66028c6421c3"
+        assert created["template_id"] == "e05d2280-3286-11f1-b49a-aa5f97242f68"
+        # Not a template with a meeting link: one for both paths.
+        assert cancelled["template_id"] == "e825b1ee-3281-11f1-8ffc-aa5f97242f68"
+
+    async def test_zoom_booking_keeps_the_zoom_templates(
+        self,
+        notification_controller: NotificationController,
+        email_controller: FakeEmailController,
+    ) -> None:
+        await notification_controller.notify_client_email(
+            booking=make_booking(metadata={"jitsiMeetingFor": "another-uid"}),
+            trigger_event=TriggerEvent.BOOKING_REMINDER,
+            meeting_url="https://meet.example/abc",
+        )
+
+        assert email_controller.calls[0]["template_id"] == "a885ef1e-e1f3-11f1-b04d-927381fe45d8"
+
+
 class TestMeetingEndingSoon:
     def test_telegram_text_tells_about_the_automatic_end(self, notification_controller: NotificationController) -> None:
         text = notification_controller._get_telegram_notification_text(  # noqa: SLF001

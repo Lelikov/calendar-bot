@@ -36,6 +36,20 @@ class TriggerEvent(StrEnum):
     MEETING_ENDING_SOON = "MEETING_ENDING_SOON"
 
 
+# JITSI-FALLBACK
+class MeetWebhookEventType(StrEnum):
+    HANDLE_API_READY = "handleApiReady"
+    VIDEO_CONFERENCE_JOINED = "videoConferenceJoined"
+    VIDEO_CONFERENCE_LEFT = "videoConferenceLeft"
+
+
+# JITSI-FALLBACK
+@dataclass(slots=True)
+class MeetWebhookEventDTO:
+    event: MeetWebhookEventType
+    jwt: str
+
+
 @dataclass(frozen=True, slots=True)
 class BookingEventAttendeeDTO:
     name: str

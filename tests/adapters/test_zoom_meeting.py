@@ -306,7 +306,23 @@ async def test_needing_repair_leaves_rowless_bookings_made_before_zoom_to_the_mi
     )
 
     query = " ".join(sql.fetch_all_calls[0][0].split())
-    assert "(zm.id IS NULL AND b.\"createdAt\" >= (CAST(:created_from AS timestamptz) AT TIME ZONE 'UTC'))" in query
+    assert "zm.id IS NULL AND b.\"createdAt\" >= (CAST(:created_from AS timestamptz) AT TIME ZONE 'UTC')" in query
+
+
+async def test_needing_repair_leaves_rowless_bookings_made_in_jitsi_alone() -> None:
+    sql = FakeSqlExecutor()
+
+    await ZoomMeetingDatabaseAdapter(sql).get_booking_uids_needing_repair(
+        now=START,
+        settled_before=END,
+        urgent_starting_before=END,
+        urgent_settled_before=START,
+        starting_from=datetime(2025, 12, 1, tzinfo=UTC),
+        created_from=datetime(2025, 11, 1, tzinfo=UTC),
+    )
+
+    query = " ".join(sql.fetch_all_calls[0][0].split())
+    assert "AND b.metadata ->> 'jitsiMeetingFor' IS DISTINCT FROM b.uid" in query
 
 
 async def test_needing_repair_does_not_wait_after_its_own_failed_attempt() -> None:

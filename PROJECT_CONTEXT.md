@@ -28,6 +28,7 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
   - Shipped in the Docker image: `python -m scripts.migrate_to_zoom [--apply]`.
 
 ## HTTP Routes
+- `POST /jitsi/webhook` — temporary, see "Jitsi fallback" below.
 - `POST /booking`
   - Validates Cal.com signature (`x-cal-signature-256`) unless debug mode.
   - Schedules async background booking processing.
@@ -199,6 +200,48 @@ scope to resolve `IBookingController`.
   `dashboard:read:list_meeting_participants:admin` and `dashboard:read:list_meeting_participants_qos:admin`
   (Business plan or higher). Deploy order: migration `003_zoom_meeting_log.sql` → Dashboard scopes on the Zoom app
   → bot → calendar; the calendar tolerates the missing table, so it may also go before the bot.
+
+## Jitsi fallback (temporary)
+The meeting path used before Zoom (Jitsi link with JWT + GetStream chat) is kept as a way back for the first
+stage of the Zoom rollout. Everything that belongs to it is tagged `JITSI-FALLBACK`.
+
+- `Settings.meeting_provider` (`MEETING_PROVIDER=zoom|jitsi`, default `zoom`, read at start) picks the path for a
+  **created or rescheduled** booking that has no meeting yet (`JitsiMeetingController.handles`): a repeated
+  event of a booking that already has a Jitsi mark or a `zoom_meeting` row stays on that path.
+- A booking made on the Jitsi path gets `metadata.jitsiMeetingFor = <its own uid>` in Cal.com
+  (`is_jitsi_booking`). Reassignment, cancellation, email templates and the repair job follow that mark, so
+  switching the setting never moves an existing booking: Zoom meetings stay in Zoom (closed, repaired, logged as
+  usual), Jitsi bookings stay in Jitsi.
+- Crossing over happens only on a reschedule: under `jitsi` the previous booking's Zoom meeting is cancelled and
+  new short links are made; under `zoom` the Zoom meeting takes the Jitsi short links over and the chat is deleted.
+- While `jitsi` is on, the repair job leaves bookings without a `zoom_meeting` row alone.
+- The Jitsi path takes the same booking lock as the Zoom path and re-reads the booking under it: an event of a
+  booking that is no longer `accepted` makes nothing. A reassignment deletes the organizer's short link and makes
+  a new one (the previous organizer keeps the old url). A Jitsi token cannot be revoked and the room is the
+  booking uid, so admins are alerted whenever the previous organizer may hold one: the old link could not be
+  deleted, the link sent to them was the long one, or the reassignment came when the short link could already be
+  opened (5 minutes before the start or later).
+- A cancellation leaves a note in the cache (`jitsi:cancelled:{uid}`, kept a day past the booking's end): Cal.com
+  sends the webhook before it writes the status, and a repeated event must not make the meeting again meanwhile.
+- `JitsiMeetingController` (`app/controllers/jitsi_meeting.py`) owns the whole path, including the notifications
+  of created/rescheduled/reassigned bookings. `POST /jitsi/webhook` (JWT-checked) tells the organizer in Telegram
+  that the client joined. Jitsi bookings get the original Unisender templates, not the "(Zoom)" copies.
+- Needs `JITSI_JWT_TOKEN`, `MEETING_HOST_URL`, `MEETING_JWT_AUD`, `MEETING_JWT_ISS`, `CHAT_API_KEY`,
+  `CHAT_API_SECRET`, `CHAT_USER_ID_ENCRYPTION_KEY` in `.env` whatever the provider is.
+
+### Removing the Jitsi fallback
+Do it once no accepted future booking carries the mark
+(`SELECT count(*) FROM "Booking" WHERE status = 'accepted' AND "startTime" > now() AND metadata ->> 'jitsiMeetingFor' = uid`).
+
+1. Delete the files: `app/controllers/jitsi_meeting.py`, `app/controllers/meet_webhook.py`,
+   `app/controllers/chat.py`, `app/adapters/get_stream.py`, `app/interfaces/jitsi.py`, `app/interfaces/chat.py`,
+   `tests/controllers/test_jitsi_meeting.py`.
+2. `git grep -n JITSI-FALLBACK` and delete every tagged block (settings, DTOs, schema, route, DI providers,
+   branches in `BookingController`, templates in `NotificationController`, the guard in the repair job and the
+   line in its SQL, tagged tests and test settings), then this section.
+3. `uv remove pyjwt stream-chat`, drop the Jitsi/chat variables from `.env`.
+4. `uv run ruff check app tests` points at the imports left unused; `uv run pytest` must pass.
+5. The original Unisender templates and the GetStream app can go.
 
 ## Notes for Future Changes
 - Keep adding protocols first in `app/interfaces`, then implementations/controllers.

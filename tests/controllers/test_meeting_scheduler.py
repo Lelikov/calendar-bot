@@ -1032,3 +1032,25 @@ async def test_tick_does_not_warn_about_a_cancelled_booking(env: Env) -> None:
 
     assert result["warned"] == 0
     env.notifications.notify_organizer_telegram.assert_not_awaited()
+
+
+# JITSI-FALLBACK: the two tests below go together with the fallback.
+async def test_repair_leaves_rowless_bookings_alone_while_jitsi_makes_the_meetings(env: Env) -> None:
+    env.scheduler.settings = make_settings(meeting_provider="jitsi")
+    env.bookings["booking-uid"] = booking_at()
+    env.zoom_db.repair_uids = ["booking-uid"]
+
+    result = await env.scheduler.tick(now=at(10, 0))
+
+    assert result["repaired"] == 0
+    assert env.zoom_db.rows == {}
+
+
+async def test_repair_never_takes_a_booking_made_in_jitsi(env: Env) -> None:
+    env.bookings["booking-uid"] = booking_at(metadata={"jitsiMeetingFor": "booking-uid"})
+    env.zoom_db.repair_uids = ["booking-uid"]
+
+    result = await env.scheduler.tick(now=at(10, 0))
+
+    assert result["repaired"] == 0
+    assert env.zoom_db.rows == {}

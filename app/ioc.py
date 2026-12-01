@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.adapters.db import BookingDatabaseAdapter
 from app.adapters.email_event import EmailEventDatabaseAdapter
+from app.adapters.get_stream import GetStreamAdapter
 from app.adapters.mail import UnisenderGoEmailClient
 from app.adapters.shortener import UrlShortenerAdapter
 from app.adapters.sql import SqlExecutor
@@ -20,9 +21,12 @@ from app.adapters.zoom_meeting_log import ZoomMeetingLogDatabaseAdapter
 from app.controllers.booking import BookingController
 from app.controllers.booking_constraints import BookingConstraintsAnalyzer
 from app.controllers.cache import CacheController
+from app.controllers.chat import ChatController
+from app.controllers.jitsi_meeting import JitsiMeetingController
 from app.controllers.mail import EmailController
 from app.controllers.mail_webhook import MailWebhookController
 from app.controllers.meet_notification_state import NotificationStateController
+from app.controllers.meet_webhook import MeetWebhookController
 from app.controllers.meeting import MeetingController
 from app.controllers.meeting_dashboard import MeetingDashboardController
 from app.controllers.meeting_log import MeetingLogController
@@ -33,6 +37,8 @@ from app.controllers.zoom_webhook import ZoomWebhookController
 from app.interfaces.booking import IBookingController, IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
 from app.interfaces.cache import ICacheController
+from app.interfaces.chat import IChatClient, IChatController
+from app.interfaces.jitsi import IJitsiMeetingController, IMeetWebhookController
 from app.interfaces.mail import (
     IEmailClient,
     IEmailController,
@@ -302,13 +308,64 @@ class AppProvider(Provider):
         notification_controller: INotificationController,
         notification_state_controller: INotificationStateController,
         booking_constraints_analyzer: IBookingConstraintsAnalyzer,
+        jitsi_meeting_controller: IJitsiMeetingController,
         settings: Settings,
     ) -> IBookingController:
         return BookingController(
             db=db,
             meeting_controller=meeting_controller,
+            jitsi_meeting_controller=jitsi_meeting_controller,
             notification_controller=notification_controller,
             notification_state_controller=notification_state_controller,
             booking_constraints_analyzer=booking_constraints_analyzer,
             settings=settings,
+        )
+
+    # JITSI-FALLBACK: everything below belongs to the meeting path used before Zoom.
+    @provide(scope=Scope.APP)
+    def provide_chat_adapter(self, settings: Settings) -> IChatClient:
+        return GetStreamAdapter(
+            chat_api_key=settings.chat_api_key,
+            chat_api_secret=settings.chat_api_secret,
+            user_id_encryption_key=settings.chat_user_id_encryption_key,
+        )
+
+    @provide(scope=Scope.APP)
+    def provide_chat_controller(self, chat_adapter: IChatClient) -> IChatController:
+        return ChatController(client=chat_adapter)
+
+    @provide(scope=Scope.REQUEST)
+    def provide_jitsi_meeting_controller(
+        self,
+        db: IBookingDatabaseAdapter,
+        zoom_db: IZoomMeetingDatabaseAdapter,
+        shortener: IUrlShortener,
+        chat_controller: IChatController,
+        meeting_controller: IMeetingController,
+        notification_controller: INotificationController,
+        cache: ICacheController,
+        settings: Settings,
+    ) -> IJitsiMeetingController:
+        return JitsiMeetingController(
+            db=db,
+            zoom_db=zoom_db,
+            shortener=shortener,
+            chat_controller=chat_controller,
+            meeting_controller=meeting_controller,
+            notification_controller=notification_controller,
+            cache=cache,
+            settings=settings,
+        )
+
+    @provide(scope=Scope.REQUEST)
+    def provide_meet_webhook_controller(
+        self,
+        db: IBookingDatabaseAdapter,
+        notification_controller: INotificationController,
+        notification_state_controller: INotificationStateController,
+    ) -> IMeetWebhookController:
+        return MeetWebhookController(
+            db=db,
+            notification_controller=notification_controller,
+            notification_state_controller=notification_state_controller,
         )

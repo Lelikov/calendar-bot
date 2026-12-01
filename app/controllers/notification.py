@@ -8,6 +8,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import LinkPreviewOptions
 from babel.dates import get_timezone_location
 
+from app.controllers.jitsi_meeting import is_jitsi_booking
 from app.dtos import (
     BookingDTO,
     CancellationRefund,
@@ -327,6 +328,25 @@ class NotificationController(INotificationController):
             "role": role,
         }
 
+    # JITSI-FALLBACK: the originals of the "(Zoom)" copies above, for bookings made on the Jitsi path.
+    JITSI_EMAIL_TEMPLATES: ClassVar = {
+        "organizer": {
+            TriggerEvent.BOOKING_CREATED: "e05d2280-3286-11f1-b49a-aa5f97242f68",
+            TriggerEvent.BOOKING_RESCHEDULED: "88afe254-327f-11f1-bc88-66028c6421c3",
+        },
+        "client": {
+            TriggerEvent.BOOKING_CREATED: "be078446-2d1d-11f1-a53a-66028c6421c3",
+            TriggerEvent.BOOKING_RESCHEDULED: "33d00cce-3283-11f1-ba1f-66028c6421c3",
+            TriggerEvent.BOOKING_REMINDER: "84fe871e-2dd4-11f1-a2fc-66028c6421c3",
+        },
+    }
+
+    def _jitsi_template_id(self, *, booking: BookingDTO, role: str, trigger_event: TriggerEvent) -> str | None:
+        """JITSI-FALLBACK: None unless the booking is a Jitsi one and the event has a template of its own."""
+        if not is_jitsi_booking(booking):
+            return None
+        return self.JITSI_EMAIL_TEMPLATES[role].get(trigger_event)
+
     async def _send_email_notification(
         self,
         *,
@@ -384,6 +404,7 @@ class NotificationController(INotificationController):
             trigger_event=trigger_event,
             context=context,
             booking_uid=booking.uid,
+            template_id=self._jitsi_template_id(booking=booking, role="organizer", trigger_event=trigger_event),
         )
 
     async def notify_organizer(
@@ -439,7 +460,8 @@ class NotificationController(INotificationController):
             trigger_event=trigger_event,
             context=context,
             booking_uid=booking.uid,
-            template_id=self._client_template_id(trigger_event=trigger_event, refund=refund),
+            template_id=self._client_template_id(trigger_event=trigger_event, refund=refund)
+            or self._jitsi_template_id(booking=booking, role="client", trigger_event=trigger_event),
         )
 
     async def notify_client(

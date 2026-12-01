@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import structlog
 from structlog.contextvars import bind_contextvars, unbind_contextvars
 
+from app.controllers.jitsi_meeting import is_jitsi_booking
 from app.controllers.meet_notification_state import (
     MEETING_LINK_PENDING_KEY,
     MEETING_LINK_SENT_KEY,
@@ -14,6 +15,7 @@ from app.controllers.meet_notification_state import (
 from app.dtos import BookingDTO, BookingEventDTO, MeetingLinksDTO, TriggerEvent
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
+from app.interfaces.jitsi import IJitsiMeetingController
 from app.interfaces.meeting import IMeetingController, INotificationStateController
 from app.interfaces.notification import INotificationController
 from app.settings import Settings
@@ -40,10 +42,12 @@ class BookingController:
         notification_controller: INotificationController,
         notification_state_controller: INotificationStateController,
         booking_constraints_analyzer: IBookingConstraintsAnalyzer,
+        jitsi_meeting_controller: IJitsiMeetingController,
         settings: Settings,
     ) -> None:
         self.db = db
         self.meeting_controller = meeting_controller
+        self.jitsi_meeting_controller = jitsi_meeting_controller
         self.notification_controller = notification_controller
         self.notification_state_controller = notification_state_controller
         self.booking_constraints_analyzer = booking_constraints_analyzer
@@ -128,6 +132,18 @@ class BookingController:
 
         if booking.from_reschedule:
             booking.previous_booking = await self.db.get_booking(booking.from_reschedule)
+
+        # JITSI-FALLBACK: the setting decides for a created or rescheduled booking that has no meeting yet.
+        if await self.jitsi_meeting_controller.handles(booking=booking):
+            await self.jitsi_meeting_controller.process_booking(
+                booking=booking,
+                trigger_event=booking_event.trigger_event,
+                is_reschedule=is_update_url_data,
+            )
+            return None
+        # JITSI-FALLBACK: the Zoom meeting takes the short links over, the chat is all that is left behind.
+        if is_jitsi_booking(booking.previous_booking):
+            await self.jitsi_meeting_controller.delete_chat(booking=booking.previous_booking)
 
         links = await self._ensure_meeting(booking=booking, is_update_url_data=is_update_url_data)
         await self.notification_controller.notify_organizer(
@@ -226,6 +242,10 @@ class BookingController:
                 trigger_event=TriggerEvent.BOOKING_CANCELLED,
                 meeting_url=None,
             )
+        # JITSI-FALLBACK: a booking stays on the path it was made on.
+        if is_jitsi_booking(booking):
+            await self.jitsi_meeting_controller.reassign_organizer(booking=booking)
+            return
         try:
             meeting_url = await self.meeting_controller.reassign_organizer(booking=booking)
         except Exception:
@@ -280,6 +300,10 @@ class BookingController:
             meeting_url=None,
             refund=booking_event.payload.refund,
         )
+        # JITSI-FALLBACK: a booking stays on the path it was made on.
+        if is_jitsi_booking(booking):
+            await self.jitsi_meeting_controller.cancel_meeting(booking=booking)
+            return
         try:
             await self.meeting_controller.cancel_meeting(booking=booking)
         except Exception:

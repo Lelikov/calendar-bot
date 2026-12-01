@@ -272,7 +272,12 @@ class ZoomMeetingDatabaseAdapter(IZoomMeetingDatabaseAdapter):
                         )
                     )
                   AND (
-                    (zm.id IS NULL AND b."createdAt" >= (CAST(:created_from AS timestamptz) AT TIME ZONE 'UTC'))
+                    (
+                        zm.id IS NULL
+                            AND b."createdAt" >= (CAST(:created_from AS timestamptz) AT TIME ZONE 'UTC')
+                            -- JITSI-FALLBACK: a booking made on the Jitsi path carries its own uid under this key.
+                            AND b.metadata ->> 'jitsiMeetingFor' IS DISTINCT FROM b.uid
+                        )
                         OR (
                         (
                             zm.updated_at < :settled_before

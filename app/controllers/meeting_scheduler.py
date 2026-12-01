@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from app.clients.zoom_client.exceptions import ZoomError
+from app.controllers.jitsi_meeting import JITSI_PROVIDER, is_jitsi_booking
 from app.controllers.locks import LockTimeoutError, hold_booking_locks
 from app.controllers.meet_notification_state import (
     MEETING_LINK_PENDING_KEY,
@@ -381,6 +382,11 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             logger.info(f"Booking {booking_uid} to repair is {booking.status} now, skipped")
             return False
         row = await self.zoom_db.get_by_booking_uid(booking_uid)
+        # JITSI-FALLBACK: a booking without a row is not ours while Jitsi makes the meetings (its mark may not be
+        # written yet), and never when it was made there.
+        if row is None and (self.settings.meeting_provider == JITSI_PROVIDER or is_jitsi_booking(booking)):
+            logger.info(f"Booking {booking_uid} is held in Jitsi, not repaired")
+            return False
         if row is not None and row.status == ZoomMeetingStatus.MANUAL:
             logger.info(f"Booking {booking_uid} is left to manual migration, not repaired")
             return False

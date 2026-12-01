@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 from pydantic.alias_generators import to_camel
@@ -14,6 +15,8 @@ from app.dtos import (
     MailWebhookEventDTO,
     MailWebhookEventsByUserDTO,
     MailWebhookUserEventDTO,
+    MeetWebhookEventDTO,
+    MeetWebhookEventType,
     TriggerEvent,
     ZoomParticipantDTO,
     ZoomWebhookEventDTO,
@@ -224,3 +227,16 @@ class ZoomWebhookEvent(BaseModel):
             participant=participant.to_dto() if participant else None,
             raw=raw,
         )
+
+
+# JITSI-FALLBACK
+class JitsiWebhookEvent(BaseModel):
+    event: Literal["handleApiReady", "videoConferenceJoined", "videoConferenceLeft"]
+    jwt: str
+    payload: dict
+
+    class Config:
+        alias_generator = to_camel
+
+    def to_dto(self) -> MeetWebhookEventDTO:
+        return MeetWebhookEventDTO(event=MeetWebhookEventType(self.event), jwt=self.jwt)
