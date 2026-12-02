@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     social_booking_url: str = "https://booking.zhivaya.org/team/zhivaya/volunteer-psychologist"
     cal_public_url: str = "https://booking.zhivaya.org"
     full_price_event_slug: str = "consultation"
+    # Cal.com event type of the social tariff (team event "volunteer-psychologist"); a booking of any other
+    # event type is told to its organizer as the commercial tariff.
+    social_event_type_id: int = 30
     zoom_account_id: str
     zoom_client_id: str
     zoom_client_secret: str = Field(strict=True)
