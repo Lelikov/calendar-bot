@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     support_email: str = "info@localhost.local"
     telegram_my_token: str
     webhook_path: str = "/telegram"
+    # How Telegram updates reach the service. "polling": the web app leaves the webhook alone and the separate
+    # `python -m app.polling` process (exactly one per bot token) fetches them, so nothing has to reach us from outside.
+    telegram_updates_mode: Literal["webhook", "polling"] = "webhook"
+    telegram_polling_timeout: int = Field(default=30, ge=1, le=50)
     admin_chat_ids: list[int] = Field(default_factory=list)
     admin_api_token: str = Field(strict=True)
     offer_url: str
