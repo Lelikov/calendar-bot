@@ -257,6 +257,65 @@ class TestTelegramMeetingLink:
         assert '<a href="https://meet.example/abc">Ссылка на встречу</a>' in text
 
 
+TARIFF_EVENTS = [TriggerEvent.BOOKING_CREATED, TriggerEvent.BOOKING_RESCHEDULED, TriggerEvent.BOOKING_CANCELLED]
+
+
+class TestTelegramTariffMark:
+    def _text(self, controller: NotificationController, trigger_event: TriggerEvent, **booking: object) -> str:
+        text = controller._get_telegram_notification_text(  # noqa: SLF001
+            booking=make_booking(previous_booking=make_booking(), **booking),
+            time_zone="Europe/Moscow",
+            meeting_url="https://meet.example/abc",
+            trigger_event=trigger_event,
+        )
+        assert text is not None
+        return text
+
+    @pytest.mark.parametrize("trigger_event", TARIFF_EVENTS)
+    def test_social_event_type_is_marked_social(
+        self,
+        notification_controller: NotificationController,
+        trigger_event: TriggerEvent,
+    ) -> None:
+        text = self._text(notification_controller, trigger_event, event_type_id=30)
+
+        assert text.splitlines()[1] == "🏷 <b>Социальный тариф</b>"
+        assert "Коммерческий" not in text
+
+    @pytest.mark.parametrize("trigger_event", TARIFF_EVENTS)
+    def test_any_other_event_type_is_marked_commercial(
+        self,
+        notification_controller: NotificationController,
+        trigger_event: TriggerEvent,
+    ) -> None:
+        text = self._text(notification_controller, trigger_event, event_type_id=63)
+
+        assert text.splitlines()[1] == "🏷 <b>Коммерческий тариф</b>"
+        assert "Социальный" not in text
+
+    @pytest.mark.parametrize("trigger_event", TARIFF_EVENTS)
+    def test_unknown_event_type_gets_no_mark(
+        self,
+        notification_controller: NotificationController,
+        trigger_event: TriggerEvent,
+    ) -> None:
+        text = self._text(notification_controller, trigger_event, event_type_id=None)
+
+        assert "тариф" not in text
+        assert text.splitlines()[1] == ""
+
+    @pytest.mark.parametrize(
+        "trigger_event",
+        [TriggerEvent.MEETING_LINK_READY, TriggerEvent.MEETING_ENDING_SOON, TriggerEvent.MEET_CLIENT_JOINED],
+    )
+    def test_other_messages_have_no_mark(
+        self,
+        notification_controller: NotificationController,
+        trigger_event: TriggerEvent,
+    ) -> None:
+        assert "тариф" not in self._text(notification_controller, trigger_event, event_type_id=30)
+
+
 class TestEmailMeetingLink:
     async def test_with_meeting_link_shows_the_button(
         self,

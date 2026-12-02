@@ -182,6 +182,13 @@ class NotificationController(INotificationController):
         duration_minutes = int((duration_seconds - self.timeshift) / 60)
         return f"{duration_minutes} минут"
 
+    def _get_tariff_mark(self, *, booking: BookingDTO) -> str:
+        """Line telling the organizer the tariff of the booking; empty when its event type is unknown."""
+        if booking.event_type_id is None:
+            return ""
+        tariff = "Социальный" if booking.event_type_id == self.settings.social_event_type_id else "Коммерческий"
+        return f"\n🏷 <b>{tariff} тариф</b>"
+
     def _get_telegram_notification_text(
         self,
         *,
@@ -201,10 +208,11 @@ class NotificationController(INotificationController):
             if meeting_url
             else "🔗 Ссылка на встречу появится позже"
         )
+        tariff_mark = self._get_tariff_mark(booking=booking)
         messages = {}
 
         if trigger_event == TriggerEvent.BOOKING_CREATED:
-            messages[TriggerEvent.BOOKING_CREATED] = f"""✅ <b>Новая запись</b>
+            messages[TriggerEvent.BOOKING_CREATED] = f"""✅ <b>Новая запись</b>{tariff_mark}
 
 📅 <b>Время начала:</b> {organizer_time}
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
@@ -214,7 +222,7 @@ class NotificationController(INotificationController):
 
         if trigger_event == TriggerEvent.BOOKING_RESCHEDULED:
             previous_time = self._get_participant_time(participant_tz_str=time_zone, start_time=previous_start_time)
-            messages[TriggerEvent.BOOKING_RESCHEDULED] = f"""↻ <b>Встреча перенесена</b>
+            messages[TriggerEvent.BOOKING_RESCHEDULED] = f"""↻ <b>Встреча перенесена</b>{tariff_mark}
 
 📅 <b>Предыдущее время начала:</b> {previous_time}
 📅 <b>Новое время начала:</b> {organizer_time}
@@ -224,7 +232,7 @@ class NotificationController(INotificationController):
 👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
 
         if trigger_event == TriggerEvent.BOOKING_CANCELLED:
-            messages[TriggerEvent.BOOKING_CANCELLED] = f"""❌ <b>Встреча отменена</b>
+            messages[TriggerEvent.BOOKING_CANCELLED] = f"""❌ <b>Встреча отменена</b>{tariff_mark}
 
 📅 <b>Время начала:</b> {organizer_time}
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
