@@ -14,6 +14,13 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
   - Configures CORS and validation error handler.
   - Lifespan startup: logger setup, optional Sentry init, Telegram webhook/bootstrap startup.
   - Lifespan shutdown: disposes SQLAlchemy engine.
+- `app/polling.py`
+  - `python -m app.polling`: fetches Telegram updates by long polling instead of the `POST /telegram` webhook, so
+    nothing has to reach the service from Telegram. Used with `TELEGRAM_UPDATES_MODE=polling`, set for this process
+    and for the web app alike: the web app then leaves the webhook alone, and this process removes it (pending
+    updates are kept) and sets the commands menu. Run exactly one such process per bot token - Telegram answers a
+    second one with 409. Updates are handled one at a time; an update whose handler raised is logged and still
+    confirmed - unlike the webhook, where Telegram repeats an update answered with an error. With the default `webhook` mode the process refuses to start.
 - `app/routes.py`
   - HTTP endpoints for booking events/reminders and external webhooks.
   - Booking events are processed in background tasks with a fresh `Scope.REQUEST` container.
@@ -47,6 +54,7 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
   - Validates Unisender webhook signature (MD5 auth check), then handles event.
 - `POST /telegram`
   - Validates Telegram secret token, forwards update to Aiogram dispatcher.
+  - Not called by Telegram in `polling` mode (see `app/polling.py`).
 - `POST /meeting/tick`
   - Protected by `admin-api-token` header; called by a minute cron.
   - Runs `MeetingSchedulerController.tick`: closes meetings, cleans up, reads Zoom Dashboard quality, repairs, and

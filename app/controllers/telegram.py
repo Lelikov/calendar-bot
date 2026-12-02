@@ -1,5 +1,5 @@
 import structlog
-from aiogram import Bot
+from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand, WebhookInfo
 
 from app.settings import Settings
@@ -52,6 +52,10 @@ class TelegramController:
 
     async def start(self) -> None:
         logger.info("Starting bot")
+        if self.settings.telegram_updates_mode == "polling":
+            logger.info("Updates come by long polling, the webhook is left to the polling process")
+            return
+
         fr = True
         if self.settings.is_check_first_run:
             logger.info("Checking first run")
@@ -63,3 +67,23 @@ class TelegramController:
             logger.info("Setting webhook")
             await self._set_webhook(self.settings.base_webhook_url)
             await self._set_bot_commands_menu()
+
+    async def poll(self, *, dispatcher: Dispatcher) -> None:
+        """Fetch updates by long polling until the process is stopped."""
+        if self.settings.telegram_updates_mode != "polling":
+            # Polling takes the webhook away, and the web app would set it back on its next start.
+            msg = "TELEGRAM_UPDATES_MODE is not 'polling', refusing to remove the webhook"
+            raise RuntimeError(msg)
+
+        # Telegram refuses getUpdates while a webhook is set. Pending updates are kept: they are delivered by polling.
+        await self.bot.delete_webhook(drop_pending_updates=False, request_timeout=60)
+        logger.info("Webhook removed, starting long polling")
+        await self._set_bot_commands_menu()
+        await dispatcher.start_polling(
+            self.bot,
+            polling_timeout=self.settings.telegram_polling_timeout,
+            # One update at a time: the next batch is requested, and this one confirmed, only after the handlers ran.
+            handle_as_tasks=False,
+            allowed_updates=dispatcher.resolve_used_update_types(),
+            close_bot_session=False,
+        )
