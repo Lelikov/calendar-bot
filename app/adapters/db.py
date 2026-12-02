@@ -136,23 +136,37 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
         await self.sql.execute(query, {"booking_uid": booking_uid, "url": url, "metadata_key": metadata_key})
 
     async def get_zoom_license_limits(self) -> list[ZoomLicenseLimitDTO]:
-        """Teams Cal.com counts Zoom licenses for: those with a limit or with an event type that uses a license."""
+        """Teams Cal.com counts Zoom licenses for: those with a limit or with an event type that uses a license.
+
+        A copy of a managed event type has no team of its own: Cal.com takes its team from the parent.
+        """
         query = """
             SELECT t.slug AS team_slug, t."zoomLicenseLimit" AS license_limit
             FROM "Team" t
             WHERE t."zoomLicenseLimit" IS NOT NULL
-               OR EXISTS (SELECT 1 FROM "EventType" et WHERE et."teamId" = t.id AND et."usesZoomLicense")
+               OR EXISTS (SELECT 1
+                          FROM "EventType" et
+                                   LEFT JOIN "EventType" parent ON parent.id = et."parentId"
+                          WHERE COALESCE(et."teamId", parent."teamId") = t.id
+                            AND (et."usesZoomLicense" OR COALESCE(parent."usesZoomLicense", FALSE)))
             ORDER BY t.slug
         """
         rows = await self.sql.fetch_all(query, {})
         return [ZoomLicenseLimitDTO(team_slug=row["team_slug"], limit=row["license_limit"]) for row in rows]
 
     async def get_event_type_license(self, event_type_id: int) -> EventTypeLicenseDTO | None:
+        """Read how Cal.com limits the event type by Zoom licenses.
+
+        A copy of a managed event type belongs to a user, not to a team: Cal.com counts it by the team of its
+        parent and takes the parent's mark as its own, so both are read the same way here.
+        """
         query = """
-            SELECT et.id, et.slug, et."usesZoomLicense" AS uses_zoom_license,
+            SELECT et.id, et.slug,
+                   (et."usesZoomLicense" OR COALESCE(parent."usesZoomLicense", FALSE)) AS uses_zoom_license,
                    t.slug AS team_slug, t."zoomLicenseLimit" AS team_limit
             FROM "EventType" et
-            LEFT JOIN "Team" t ON t.id = et."teamId"
+            LEFT JOIN "EventType" parent ON parent.id = et."parentId"
+            LEFT JOIN "Team" t ON t.id = COALESCE(et."teamId", parent."teamId")
             WHERE et.id = :event_type_id
         """
         row = await self.sql.fetch_one(query, {"event_type_id": event_type_id})

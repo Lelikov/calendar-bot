@@ -172,3 +172,16 @@ class TestZoomLicense:
         sql = FakeSqlExecutor(fetch_one_result=None)
 
         assert await BookingDatabaseAdapter(sql).get_event_type_license(36) is None
+
+    async def test_managed_copy_is_read_by_the_team_and_the_mark_of_its_parent(self) -> None:
+        sql = FakeSqlExecutor(fetch_all_result=[])
+
+        await BookingDatabaseAdapter(sql).get_event_type_license(36)
+        await BookingDatabaseAdapter(sql).get_zoom_license_limits()
+
+        event_type_query = " ".join(sql.fetch_one_calls[0][0].split())
+        limits_query = " ".join(sql.fetch_all_calls[0][0].split())
+        assert 'LEFT JOIN "EventType" parent ON parent.id = et."parentId"' in event_type_query
+        assert 'LEFT JOIN "Team" t ON t.id = COALESCE(et."teamId", parent."teamId")' in event_type_query
+        assert '(et."usesZoomLicense" OR COALESCE(parent."usesZoomLicense", FALSE))' in event_type_query
+        assert 'COALESCE(et."teamId", parent."teamId") = t.id' in limits_query
