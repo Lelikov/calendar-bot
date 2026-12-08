@@ -33,6 +33,11 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
     (the moment this service started making Zoom meetings; unset, it is `zoom_enabled_since`):
     such bookings are migrated only by this script, so a `failed` one stays without Zoom until the script is re-run.
   - Shipped in the Docker image: `python -m scripts.migrate_to_zoom [--apply]`.
+- `scripts/rename_zoom_meetings.py`
+  - One-off rename of the Zoom meetings of future bookings to the topic by psychologist and tariff (see
+    `MeetingController`); dry run by default, `--apply` to write, safe to re-run. Logic in
+    `controllers/zoom_rename.py`: takes `pending` and `scheduled` rows that have a Zoom meeting, skips the rest.
+    Exits with 1 when any meeting failed. `python -m scripts.rename_zoom_meetings [--apply]`.
 
 ## HTTP Routes
 - `GET /join`
@@ -96,6 +101,10 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
 - `MeetingController`
   - Creates/reschedules/cancels one Zoom meeting per booking with registrant-based personal links.
   - Allocates a host from `zoom_host_user_ids` (per-booking and host-allocation locks via the cache).
+  - Names the meeting `Психолог {name} - Социальный тариф` / `... - Коммерческий тариф` (`controllers/tariff.py`:
+    commercial is a personal copy of the managed event type with slug `full_price_event_slug`, everything else is
+    social; without an organizer the topic is the booking title). After a reassignment the kept meeting is renamed
+    before the new organizer is registered, so a failed rename is retried with the registration.
   - Publishes short links (`{uid}`, `client_{uid}`) valid from start - 4 min to start + 54 min and syncs
     booking metadata (`videoCallUrl`, `clientVideoCallUrl`).
   - Under the booking lock re-reads the booking from Cal.com and stops unless it is `accepted`; a cancellation

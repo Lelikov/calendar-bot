@@ -9,6 +9,7 @@ from aiogram.types import LinkPreviewOptions
 from babel.dates import get_timezone_location
 
 from app.controllers.jitsi_meeting import is_jitsi_booking
+from app.controllers.tariff import is_commercial
 from app.dtos import (
     BookingDTO,
     CancellationRefund,
@@ -103,12 +104,7 @@ class NotificationController(INotificationController):
         is never left without a destination.
         """
         username = booking.user.username if booking.user else None
-        is_commercial = (
-            booking.event_type_parent_id is not None
-            and booking.event_type_slug == settings.full_price_event_slug
-            and username
-        )
-        if is_commercial:
+        if is_commercial(booking=booking, settings=settings) and username:
             return f"{settings.cal_public_url.rstrip('/')}/{username}/{booking.event_type_slug}"
         return settings.social_booking_url
 
