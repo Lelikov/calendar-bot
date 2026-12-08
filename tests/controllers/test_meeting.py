@@ -148,7 +148,7 @@ async def test_create_meeting_creates_zoom_meeting_and_publishes(env: Env) -> No
     assert row.client is not None
     assert env.zoom_client.calls[0] == (
         "create_meeting",
-        {"host_user_id": "host-1", "topic": "Consultation", "start_time": START},
+        {"host_user_id": "host-1", "topic": "Психолог Psychologist - Социальный тариф", "start_time": START},
     )
     for external_id in ("booking-uid", "client_booking-uid"):
         link = env.shortener.links[external_id]
@@ -651,6 +651,71 @@ async def test_reassign_replaces_organizer_registrant(env: Env) -> None:
     assert env.shortener.created == ["booking-uid"]
     assert env.shortener.renamed == [("client_booking-uid", "client_booking-uid")]
     assert url == "https://short.test/booking-uid"
+
+
+async def test_create_names_the_meeting_by_psychologist_and_tariff(env: Env) -> None:
+    await env.controller.create_meeting(booking=booking_at())
+
+    creates = [kwargs for method, kwargs in env.zoom_client.calls if method == "create_meeting"]
+    assert [call["topic"] for call in creates] == ["Психолог Psychologist - Социальный тариф"]
+    assert "update_meeting_topic" not in [method for method, _ in env.zoom_client.calls]
+
+
+async def test_create_names_a_commercial_meeting(env: Env) -> None:
+    booking = booking_at(event_type_parent_id=42, event_type_slug="consultation")
+
+    await env.controller.create_meeting(booking=booking)
+
+    creates = [kwargs for method, kwargs in env.zoom_client.calls if method == "create_meeting"]
+    assert [call["topic"] for call in creates] == ["Психолог Psychologist - Коммерческий тариф"]
+
+
+async def test_reassign_renames_the_meeting_before_registering_the_organizer(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    await add_links(env, "booking-uid")
+
+    await env.controller.reassign_organizer(booking=reassigned_booking())
+
+    methods = [method for method, _ in env.zoom_client.calls]
+    rename = ("update_meeting_topic", {"zoom_meeting_id": 555, "topic": "Психолог New - Социальный тариф"})
+    assert env.zoom_client.calls.count(rename) == 1
+    assert methods.index("update_meeting_topic") < methods.index("add_registrant")
+    assert env.zoom_client.created == []
+
+
+async def test_reassign_rename_failure_is_retried_with_the_registration(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.zoom_client.failures["update_meeting_topic"] = ZoomError("down")
+
+    url = await env.controller.reassign_organizer(booking=reassigned_booking())
+
+    row = env.zoom_db.rows[7]
+    assert url is None
+    assert row.status == ZoomMeetingStatus.PENDING
+    assert row.organizer is None
+    assert "add_registrant" not in [method for method, _ in env.zoom_client.calls]
+
+    del env.zoom_client.failures["update_meeting_topic"]
+    await env.controller.create_meeting(booking=reassigned_booking())
+
+    row = env.zoom_db.rows[7]
+    rename = ("update_meeting_topic", {"zoom_meeting_id": 555, "topic": "Психолог New - Социальный тариф"})
+    assert env.zoom_client.calls.count(rename) == 2
+    assert row.status == ZoomMeetingStatus.SCHEDULED
+    assert row.organizer is not None
+    assert row.organizer.email == "new@x"
+    assert row.zoom_meeting_id == 555
+
+
+async def test_reassign_of_a_meeting_gone_in_zoom_creates_one_with_the_new_name(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.zoom_client.missing_meetings.add(555)
+
+    await env.controller.reassign_organizer(booking=reassigned_booking())
+
+    creates = [kwargs for method, kwargs in env.zoom_client.calls if method == "create_meeting"]
+    assert [call["topic"] for call in creates] == ["Психолог New - Социальный тариф"]
+    assert env.zoom_db.rows[7].zoom_meeting_id == env.zoom_client.created[0]
 
 
 async def test_reassign_add_registrant_failure_leaves_row_resumable(env: Env) -> None:

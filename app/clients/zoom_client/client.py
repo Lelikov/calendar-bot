@@ -163,6 +163,13 @@ class ZoomClient(BaseClient):
             json_data={"start_time": start_time.strftime(TIME_FORMAT)},
         )
 
+    async def update_meeting_topic(self, *, zoom_meeting_id: int, topic: str) -> None:
+        await self._make_request(
+            method="PATCH",
+            endpoint=f"/meetings/{zoom_meeting_id}",
+            json_data={"topic": topic},
+        )
+
     async def add_registrant(self, *, zoom_meeting_id: int, email: str, name: str) -> dict[str, Any]:
         first_name, last_name = _split_name(name)
         return await self._make_request(

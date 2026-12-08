@@ -71,6 +71,9 @@ class ZoomAdapter(IZoomClient):
             lambda client: client.update_meeting_time(zoom_meeting_id=zoom_meeting_id, start_time=start_time),
         )
 
+    async def update_meeting_topic(self, *, zoom_meeting_id: int, topic: str) -> None:
+        await self._run(lambda client: client.update_meeting_topic(zoom_meeting_id=zoom_meeting_id, topic=topic))
+
     async def add_registrant(self, *, zoom_meeting_id: int, email: str, name: str) -> ZoomRegistrantDTO:
         response = await self._run(
             lambda client: client.add_registrant(zoom_meeting_id=zoom_meeting_id, email=email, name=name),

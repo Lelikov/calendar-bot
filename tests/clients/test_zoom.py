@@ -350,6 +350,17 @@ async def test_update_meeting_time_request() -> None:
     assert call["json"] == {"start_time": "2026-01-01T12:00:00Z"}
 
 
+async def test_update_meeting_topic_request() -> None:
+    session = FakeSession([FakeResponse(204)])
+
+    await make_adapter(session).update_meeting_topic(zoom_meeting_id=7, topic="Психолог Анна - Социальный тариф")
+
+    call = session.calls[0]
+    assert call["method"] == "PATCH"
+    assert call["url"].endswith("/meetings/7")
+    assert call["json"] == {"topic": "Психолог Анна - Социальный тариф"}
+
+
 async def test_fetch_access_token_sends_form_and_basic_auth() -> None:
     session = FakeSession()
 

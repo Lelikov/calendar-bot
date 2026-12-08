@@ -11,6 +11,7 @@ import structlog
 from app.clients.zoom_client.exceptions import ZoomError, ZoomMeetingInProgressError, ZoomNotFoundError
 from app.controllers.jitsi_meeting import is_jitsi_booking
 from app.controllers.locks import hold_booking_locks, hold_lock
+from app.controllers.tariff import zoom_topic
 from app.dtos import (
     BookingDTO,
     CleanupActionDTO,
@@ -801,15 +802,22 @@ class MeetingController(IMeetingController):
             zoom_meeting_id = progress.zoom_meeting_id
             if zoom_meeting_id is None and search_lost:
                 zoom_meeting_id = await self._find_lost_meeting(booking=booking, meeting=progress)
+            topic = zoom_topic(booking=booking, settings=self.settings)
+            is_kept = zoom_meeting_id is not None
             if zoom_meeting_id is None:
                 zoom_meeting_id = await self.zoom_client.create_meeting(
                     host_user_id=progress.host_user_id,
-                    topic=booking.title,
+                    topic=topic,
                     start_time=booking.start_time,
                     agenda=f"{AGENDA_PREFIX}{booking.uid}",
                 )
             progress = replace(progress, zoom_meeting_id=zoom_meeting_id)
             if progress.organizer is None and booking.user is not None:
+                # A kept meeting gets a new organizer after a reassignment, and its topic names the old one.
+                # Renamed before the registration: a failure leaves the row without an organizer, so a retry
+                # comes back here.
+                if is_kept:
+                    await self.zoom_client.update_meeting_topic(zoom_meeting_id=zoom_meeting_id, topic=topic)
                 organizer = await self.zoom_client.add_registrant(
                     zoom_meeting_id=zoom_meeting_id,
                     email=booking.user.email,
