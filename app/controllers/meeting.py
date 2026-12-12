@@ -9,7 +9,6 @@ from urllib.parse import quote
 import structlog
 
 from app.clients.zoom_client.exceptions import ZoomError, ZoomMeetingInProgressError, ZoomNotFoundError
-from app.controllers.jitsi_meeting import is_jitsi_booking
 from app.controllers.locks import hold_booking_locks, hold_lock
 from app.controllers.tariff import zoom_topic
 from app.dtos import (
@@ -1116,17 +1115,14 @@ class MeetingController(IMeetingController):
 
     async def get_meeting_url(self, booking: BookingDTO, external_id_prefix: str = "") -> str | None:
         external_id = f"{external_id_prefix}{booking.uid}"
-        is_client = external_id_prefix == CLIENT_EXTERNAL_ID_PREFIX
         try:
-            url = await self.shortener.get_url(external_id=external_id)
+            return await self.shortener.get_url(external_id=external_id)
         except UrlShortenerError:
             logger.exception(f"Could not read short link {external_id}")
-            return await self._url_without_shortener(booking, is_client=is_client)
-        # JITSI-FALLBACK: when Shortify failed at creation, the Jitsi path sent the long link and kept it in the
-        # metadata; no short link exists for it.
-        if url is None and is_jitsi_booking(booking):
-            return await self._url_without_shortener(booking, is_client=is_client)
-        return url
+        return await self._url_without_shortener(
+            booking,
+            is_client=external_id_prefix == CLIENT_EXTERNAL_ID_PREFIX,
+        )
 
     async def _url_without_shortener(self, booking: BookingDTO, *, is_client: bool) -> str | None:
         """Find a link that works while Shortify cannot be asked; None only when the meeting is not ready yet.
@@ -1135,8 +1131,7 @@ class MeetingController(IMeetingController):
         The repair job never returns to a published meeting or to one it does not own, so those must get a link now.
         """
         row = await self.zoom_db.get_by_booking_uid(booking.uid)
-        # JITSI-FALLBACK: a Jitsi booking has no row either, but its link is in the metadata like the old ones'.
-        if row is None and self._is_repaired_without_row(booking) and not is_jitsi_booking(booking):
+        if row is None and self._is_repaired_without_row(booking):
             # Ours, only not made yet: the metadata holds at most Cal.com's own video link, never a Zoom one.
             return None
         if row is None or row.status == ZoomMeetingStatus.MANUAL:

@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
-import jwt
 import structlog
 from aiogram import Bot, types
 from dishka import Scope
@@ -19,12 +18,11 @@ from starlette.responses import HTMLResponse
 
 from app.dtos import ZoomWebhookEventType
 from app.interfaces.booking import IBookingController
-from app.interfaces.jitsi import IMeetWebhookController
 from app.interfaces.mail import IMailWebhookController
 from app.interfaces.meeting import IMeetingSchedulerController
 from app.interfaces.zoom import IZoomWebhookController
 from app.ioc import dp
-from app.schemas import BookingEvent, BookingReminderBody, JitsiWebhookEvent, MailWebhookEvent, ZoomWebhookEvent
+from app.schemas import BookingEvent, BookingReminderBody, MailWebhookEvent, ZoomWebhookEvent
 from app.settings import Settings
 
 
@@ -232,25 +230,3 @@ async def bot_webhook(
     telegram_update = types.Update(**update)
     await dp.feed_webhook_update(bot=bot, update=telegram_update)
     return None
-
-
-# JITSI-FALLBACK
-@root_router.post("/jitsi/webhook")
-async def jitsi_webhook(
-    event: JitsiWebhookEvent,
-    meet_controller: FromDishka[IMeetWebhookController],
-    settings: FromDishka[Settings],
-) -> None:
-    try:
-        jwt.decode(
-            event.jwt,
-            settings.jitsi_jwt_token,
-            algorithms=["HS256"],
-            audience=settings.meeting_jwt_aud,
-            issuer=settings.meeting_jwt_iss,
-        )
-    except jwt.PyJWTError as e:
-        logger.exception("Jitsi webhook JWT validation error")
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="JWT validation error") from e
-
-    await meet_controller.handle_webhook(event.to_dto())

@@ -56,16 +56,6 @@ class Settings(BaseSettings):
     # When this service started making Zoom meetings. A booking created earlier and still without a meeting belongs
     # to scripts/migrate_to_zoom.py, the repair job leaves it alone. Unset, it is zoom_enabled_since.
     zoom_released_at: AwareDatetime | None = None
-    # JITSI-FALLBACK: which path makes the meeting of a created or rescheduled booking. Existing bookings keep
-    # the path they were made on. The settings below it are what the Jitsi path needs.
-    meeting_provider: Literal["zoom", "jitsi"] = "zoom"
-    jitsi_jwt_token: str = Field(strict=True)
-    meeting_host_url: str = "localhost:8080"
-    meeting_jwt_aud: str
-    meeting_jwt_iss: str
-    chat_api_key: str
-    chat_api_secret: str
-    chat_user_id_encryption_key: str
     # Our page with the two ways into a Zoom meeting (GET /join of this service, as participants reach it).
     # Set, the short links lead to it instead of Zoom's own page, which offers no browser option on a phone.
     zoom_join_page_url: str | None = None
