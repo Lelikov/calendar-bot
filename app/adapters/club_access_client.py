@@ -1,6 +1,8 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Any
+from urllib.parse import quote
+from uuid import UUID
 
 import httpx
 import structlog
@@ -12,6 +14,87 @@ from app.settings import Settings
 
 logger = structlog.get_logger(__name__)
 
+NOT_LINKED_DETAIL = "booking_link_not_found"
+
+
+def _malformed(*, field: str, reason: str) -> ClubAccessError:
+    # Field name and reason only: the values are personal data and the lock decisions depend on them.
+    logger.warning(f"Club access answer is malformed: field {field}, {reason}")
+    return ClubAccessError(f"Club access answer is malformed: field {field}, {reason}")
+
+
+def _require(data: dict[str, Any], *, field: str, label: str | None = None) -> Any:
+    if field not in data:
+        raise _malformed(field=label or field, reason="missing")
+    return data[field]
+
+
+def _parse_datetime(value: object, *, field: str) -> datetime:
+    if not isinstance(value, str):
+        raise _malformed(field=field, reason="not a string")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise _malformed(field=field, reason=type(error).__name__) from error
+    if parsed.tzinfo is None:
+        raise _malformed(field=field, reason="naive datetime")
+    return parsed.astimezone(UTC)
+
+
+def _parse_optional_datetime(value: object, *, field: str) -> datetime | None:
+    if value is None:
+        return None
+    return _parse_datetime(value, field=field)
+
+
+def _parse_uuid(value: object, *, field: str) -> str:
+    if not isinstance(value, str):
+        raise _malformed(field=field, reason="not a string")
+    try:
+        return str(UUID(value))
+    except ValueError as error:
+        raise _malformed(field=field, reason="not a UUID") from error
+
+
+def _parse_item(item: object) -> ClubAccessDTO:
+    if not isinstance(item, dict):
+        raise _malformed(field="item", reason="not an object")
+    state_version = _require(item, field="state_version")
+    if not isinstance(state_version, str) or not state_version:
+        raise _malformed(field="state_version", reason="not a non-empty string")
+    freeze = _require(item, field="freeze")
+    freeze_starts_at = None
+    freeze_ends_at = None
+    if freeze is not None:
+        if not isinstance(freeze, dict):
+            raise _malformed(field="freeze", reason="not an object")
+        freeze_starts_at = _parse_datetime(
+            _require(freeze, field="starts_at", label="freeze.starts_at"),
+            field="freeze.starts_at",
+        )
+        freeze_ends_at = _parse_datetime(
+            _require(freeze, field="ends_at", label="freeze.ends_at"),
+            field="freeze.ends_at",
+        )
+    return ClubAccessDTO(
+        booking_user_uuid=_parse_uuid(_require(item, field="booking_user_uuid"), field="booking_user_uuid"),
+        unpaid_from=_parse_optional_datetime(_require(item, field="unpaid_from"), field="unpaid_from"),
+        grace_until=_parse_optional_datetime(_require(item, field="grace_until"), field="grace_until"),
+        freeze_starts_at=freeze_starts_at,
+        freeze_ends_at=freeze_ends_at,
+        state_version=state_version,
+    )
+
+
+def _json_object(response: httpx.Response) -> dict[str, Any]:
+    try:
+        data = response.json()
+    except ValueError as error:
+        raise _malformed(field="body", reason="non-JSON") from error
+    if not isinstance(data, dict):
+        raise _malformed(field="body", reason="not an object")
+    return data
+
 
 class ClubAccessClient(IClubAccessClient):
     def __init__(self, *, settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> None:
@@ -19,31 +102,37 @@ class ClubAccessClient(IClubAccessClient):
         self.transport = transport
 
     async def snapshot(self) -> ClubSnapshotDTO:
-        data = self._json_body(await self._get(path="/v1/booking-access"))
-        try:
-            return ClubSnapshotDTO(
-                generated_at=self._parse_datetime(data["generated_at"]),
-                items=[self._parse_item(item) for item in data["items"]],
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            msg = f"Club access snapshot is malformed: {type(error).__name__}"
-            raise ClubAccessError(msg) from error
+        data = _json_object(await self._get(path="/v1/booking-access"))
+        generated_at = _parse_datetime(_require(data, field="generated_at"), field="generated_at")
+        raw_items = _require(data, field="items")
+        if not isinstance(raw_items, list):
+            raise _malformed(field="items", reason="not a list")
+        items = [_parse_item(raw_item) for raw_item in raw_items]
+        if len({item.booking_user_uuid for item in items}) != len(items):
+            raise _malformed(field="items", reason="duplicate booking_user_uuid")
+        return ClubSnapshotDTO(generated_at=generated_at, items=items)
 
     async def check(self, *, booking_user_uuid: str) -> ClubAccessDTO | None:
-        response = await self._get(path=f"/v1/booking-access/{booking_user_uuid}", not_found_ok=True)
+        requested = _parse_uuid(booking_user_uuid, field="requested booking_user_uuid")
+        response = await self._get(path=f"/v1/booking-access/{quote(requested, safe='')}", not_found_ok=True)
+        data = _json_object(response)
         if response.status_code == HTTPStatus.NOT_FOUND:
-            return None
-        data = self._json_body(response)
-        try:
-            return self._parse_item(data["item"])
-        except (KeyError, TypeError, ValueError) as error:
-            msg = f"Club access item is malformed: {type(error).__name__}"
-            raise ClubAccessError(msg) from error
+            if data.get("detail") == NOT_LINKED_DETAIL:
+                return None
+            logger.warning("Club access answered HTTP 404 that is not a missing link")
+            msg = "Club access answered HTTP 404 that is not a missing link"
+            raise ClubAccessError(msg)
+        _parse_datetime(_require(data, field="generated_at"), field="generated_at")
+        item = _parse_item(_require(data, field="item"))
+        if item.booking_user_uuid != requested:
+            raise _malformed(field="booking_user_uuid", reason="answer is about another user")
+        return item
 
     async def _get(self, *, path: str, not_found_ok: bool = False) -> httpx.Response:
-        token = self.settings.club_access_token
-        base_url = self.settings.club_access_url.rstrip("/")
-        if not base_url or token is None or not token.get_secret_value():
+        secret = self.settings.club_access_token
+        token = secret.get_secret_value().strip() if secret is not None else ""
+        base_url = self.settings.club_access_url.strip().rstrip("/")
+        if not base_url or not token:
             msg = "Club access URL or token is not set"
             raise ClubAccessError(msg)
         try:
@@ -51,11 +140,8 @@ class ClubAccessClient(IClubAccessClient):
                 timeout=self.settings.club_access_timeout_seconds,
                 transport=self.transport,
             ) as client:
-                response = await client.get(
-                    f"{base_url}{path}",
-                    headers={"Authorization": f"Bearer {token.get_secret_value()}"},
-                )
-        except httpx.HTTPError as error:
+                response = await client.get(f"{base_url}{path}", headers={"Authorization": f"Bearer {token}"})
+        except (httpx.HTTPError, httpx.InvalidURL) as error:
             logger.warning(f"Club access request failed: {type(error).__name__}")
             msg = f"Club access request failed: {type(error).__name__}"
             raise ClubAccessError(msg) from error
@@ -66,48 +152,3 @@ class ClubAccessClient(IClubAccessClient):
         logger.warning(f"Club access answered HTTP {response.status_code}")
         msg = f"Club access answered HTTP {response.status_code}"
         raise ClubAccessError(msg)
-
-    @staticmethod
-    def _json_body(response: httpx.Response) -> dict[str, Any]:
-        try:
-            data = response.json()
-        except ValueError as error:
-            msg = "Club access answered with non-JSON"
-            raise ClubAccessError(msg) from error
-        if not isinstance(data, dict):
-            msg = "Club access answered with a non-object body"
-            raise ClubAccessError(msg)
-        return data
-
-    @classmethod
-    def _parse_item(cls, item: dict[str, Any]) -> ClubAccessDTO:
-        freeze = item["freeze"]
-        state_version = item["state_version"]
-        if not isinstance(state_version, str) or not state_version:
-            msg = "state_version must be a non-empty string"
-            raise TypeError(msg)
-        return ClubAccessDTO(
-            booking_user_uuid=str(item["booking_user_uuid"]),
-            unpaid_from=cls._parse_optional_datetime(item["unpaid_from"]),
-            grace_until=cls._parse_optional_datetime(item["grace_until"]),
-            freeze_starts_at=cls._parse_optional_datetime(freeze["starts_at"]) if freeze else None,
-            freeze_ends_at=cls._parse_optional_datetime(freeze["ends_at"]) if freeze else None,
-            state_version=state_version,
-        )
-
-    @classmethod
-    def _parse_optional_datetime(cls, value: object) -> datetime | None:
-        if value is None:
-            return None
-        return cls._parse_datetime(value)
-
-    @staticmethod
-    def _parse_datetime(value: object) -> datetime:
-        if not isinstance(value, str):
-            msg = "datetime must be a string"
-            raise TypeError(msg)
-        parsed = datetime.fromisoformat(value)
-        if parsed.tzinfo is None:
-            msg = "datetime must be timezone-aware"
-            raise ValueError(msg)
-        return parsed
