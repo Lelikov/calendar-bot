@@ -381,3 +381,19 @@ class DashboardQosDTO:
     participant_uuid: str
     user_id: str
     points: tuple[dict, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ClubAccessDTO:
+    booking_user_uuid: str
+    unpaid_from: datetime | None
+    grace_until: datetime | None
+    freeze_starts_at: datetime | None
+    freeze_ends_at: datetime | None
+    state_version: str
+
+
+@dataclass(frozen=True, slots=True)
+class ClubSnapshotDTO:
+    generated_at: datetime
+    items: list[ClubAccessDTO]

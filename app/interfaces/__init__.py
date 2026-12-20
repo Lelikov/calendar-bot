@@ -1,5 +1,6 @@
 from app.interfaces.booking import IBookingController, IBookingDatabaseAdapter
 from app.interfaces.cache import ICacheController
+from app.interfaces.club_access import ClubAccessError, IClubAccessClient
 from app.interfaces.mail import (
     IEmailClient,
     IEmailController,
@@ -27,9 +28,11 @@ from app.interfaces.zoom import (
 
 
 __all__ = [
+    "ClubAccessError",
     "IBookingController",
     "IBookingDatabaseAdapter",
     "ICacheController",
+    "IClubAccessClient",
     "IEmailClient",
     "IEmailController",
     "IEmailEventDatabaseAdapter",

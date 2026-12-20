@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal, final
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, SecretStr
 from pydantic_settings import BaseSettings
 
 
@@ -61,6 +61,24 @@ class Settings(BaseSettings):
     zoom_join_page_url: str | None = None
     zoom_api_url: str = "https://api.zoom.us/v2"
     zoom_oauth_url: str = "https://zoom.us/oauth/token"
+
+    # Step that brings booking access in line with the club (subscription state). Off by default; dry run only logs.
+    club_access_enabled: bool = False
+    club_access_dry_run: bool = True
+    club_access_windows_enabled: bool = False
+    club_access_transfers_enabled: bool = False
+    club_access_locks_enabled: bool = False
+    club_access_url: str = ""
+    club_access_token: SecretStr | None = None
+    club_access_timeout_seconds: float = 5
+    club_access_snapshot_max_age_minutes: int = 30
+    club_access_max_changes_per_tick: int = 10
+    club_access_warn_hours: int = 54
+    club_access_transfer_open_hours: int = 30
+    club_access_transfer_deadline_hours: int = 24
+    club_access_min_wait_minutes: int = 60
+    booking_service_url: str = ""
+    booking_service_token: SecretStr | None = None
 
     @property
     def zoom_repair_created_since(self) -> datetime:
