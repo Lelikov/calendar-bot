@@ -6,8 +6,13 @@ import structlog
 from aiogram import Bot
 from aiogram.enums import ParseMode
 from aiogram.types import LinkPreviewOptions
-from babel.dates import get_timezone_location
 
+from app.controllers.notification_format import (
+    TIME_FORMAT,  # noqa: F401 - kept importable from here
+    client_info_link,
+    format_participant_time,
+    time_zone_city,
+)
 from app.controllers.tariff import is_commercial
 from app.dtos import (
     BookingDTO,
@@ -24,8 +29,6 @@ from app.settings import Settings
 
 
 logger = structlog.get_logger(__name__)
-
-TIME_FORMAT = "%d-%m-%Y, %H:%M"
 
 
 def _meeting_link_context(meeting_url: str | None) -> dict[str, str]:
@@ -111,13 +114,13 @@ class NotificationController(INotificationController):
 
     @staticmethod
     def get_time_zone_city(*, time_zone: str) -> str:
-        return get_timezone_location(time_zone, locale="ru", return_city=True)
+        return time_zone_city(time_zone=time_zone)
 
     @staticmethod
     def _get_participant_time(participant_tz_str: str, start_time: datetime | None) -> str:
         if not start_time:
             return ""
-        return start_time.astimezone(pytz.timezone(participant_tz_str)).strftime(TIME_FORMAT)
+        return format_participant_time(time_zone=participant_tz_str, moment=start_time)
 
     @staticmethod
     def _build_previous_meetings_html(meeting_dates: list[str]) -> str:
@@ -186,6 +189,9 @@ class NotificationController(INotificationController):
         tariff = "Социальный" if booking.event_type_id == self.settings.social_event_type_id else "Коммерческий"
         return f"\n🏷 <b>{tariff} тариф</b>"
 
+    def _client_info_link(self, *, booking_uid: str) -> str:
+        return client_info_link(booking_host_url=self.settings.booking_host_url, booking_uid=booking_uid)
+
     def _get_telegram_notification_text(
         self,
         *,
@@ -215,7 +221,7 @@ class NotificationController(INotificationController):
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
 
 {meeting_link}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
+{self._client_info_link(booking_uid=booking_uid)}"""
 
         if trigger_event == TriggerEvent.BOOKING_RESCHEDULED:
             previous_time = self._get_participant_time(participant_tz_str=time_zone, start_time=previous_start_time)
@@ -226,14 +232,14 @@ class NotificationController(INotificationController):
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
 
 {meeting_link}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
+{self._client_info_link(booking_uid=booking_uid)}"""
 
         if trigger_event == TriggerEvent.BOOKING_CANCELLED:
             messages[TriggerEvent.BOOKING_CANCELLED] = f"""❌ <b>Встреча отменена</b>{tariff_mark}
 
 📅 <b>Время начала:</b> {organizer_time}
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
+{self._client_info_link(booking_uid=booking_uid)}"""
 
         if trigger_event == TriggerEvent.MEETING_LINK_READY:
             messages[TriggerEvent.MEETING_LINK_READY] = f"""🔗 <b>Ссылка на встречу готова</b>
@@ -242,7 +248,7 @@ class NotificationController(INotificationController):
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
 
 {meeting_link}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
+{self._client_info_link(booking_uid=booking_uid)}"""
 
         if trigger_event == TriggerEvent.MEETING_ENDING_SOON:
             messages[TriggerEvent.MEETING_ENDING_SOON] = """⏳ <b>Встреча автоматически завершится через 5 минут</b>
@@ -254,7 +260,7 @@ class NotificationController(INotificationController):
 
 📅 <b>Время начала:</b> {organizer_time}
 {meeting_link}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>
+{self._client_info_link(booking_uid=booking_uid)}
 
 ⚠️ Если после этого сообщения вы не видите клиента, обновите страницу встречи в браузере и подключитесь снова ⚠️
 """
@@ -342,8 +348,12 @@ class NotificationController(INotificationController):
         context: dict,
         booking_uid: str,
         template_id: str | None = None,
+        log_identity: dict[str, str] | None = None,
     ) -> Literal["sent", "skipped"]:
-        """Send one email; "skipped" when no template is configured, transport errors propagate."""
+        """Send one email; "skipped" when no template is configured, transport errors propagate.
+
+        log_identity replaces the recipient's address in the log line (the club flow logs ids only).
+        """
         template_id = template_id or self.EMAIL_TEMPLATES.get(role, {}).get(trigger_event)
         if not template_id:
             logger.warning("No email template for trigger event", trigger_event=trigger_event, role=role)
@@ -353,7 +363,7 @@ class NotificationController(INotificationController):
         # without it the log cannot tell whether the email promised a refund.
         logger.info(
             f"Sending email to {role}",
-            email=recipient_email,
+            **(log_identity if log_identity is not None else {"email": recipient_email}),
             trigger_event=trigger_event,
             template_id=template_id,
         )
@@ -469,18 +479,41 @@ class NotificationController(INotificationController):
         """Send the "new booking" message of notify_organizer(BOOKING_CREATED), returning an outcome per channel."""
         telegram_outcome: Literal["delivered", "no_chat", "failed", "skipped"] = "skipped"
         if telegram:
+            telegram_outcome = await self._send_new_organizer_telegram(
+                user=user,
+                booking=booking,
+                meeting_url=meeting_url,
+            )
+
+        email_outcome: Literal["sent", "skipped", "failed"] = "skipped"
+        if email:
+            email_outcome = await self._send_new_organizer_email(user=user, booking=booking, meeting_url=meeting_url)
+        return NewOrganizerDeliveryDTO(telegram=telegram_outcome, email=email_outcome)
+
+    async def _send_new_organizer_telegram(
+        self,
+        *,
+        user: ClubUserDTO,
+        booking: BookingDTO,
+        meeting_url: str,
+    ) -> Literal["delivered", "no_chat", "failed"]:
+        try:
             text = self._get_telegram_notification_text(
                 booking=booking,
                 time_zone=user.time_zone,
                 meeting_url=meeting_url,
                 trigger_event=TriggerEvent.BOOKING_CREATED,
             )
-            telegram_outcome = await self.send_to_chat(chat_id=user.telegram_chat_id, text=text or "")
-
-        email_outcome: Literal["sent", "skipped", "failed"] = "skipped"
-        if email:
-            email_outcome = await self._send_new_organizer_email(user=user, booking=booking, meeting_url=meeting_url)
-        return NewOrganizerDeliveryDTO(telegram=telegram_outcome, email=email_outcome)
+        except Exception as error:  # noqa: BLE001 - any building error is just an outcome
+            logger.warning(
+                f"New organizer telegram text failed: {type(error).__name__}",
+                booking_uid=booking.uid,
+                booking_user_uuid=user.uuid,
+            )
+            return "failed"
+        if not text:
+            return "failed"
+        return await self.send_to_chat(chat_id=user.telegram_chat_id, text=text)
 
     async def _send_new_organizer_email(
         self,
@@ -502,9 +535,14 @@ class NotificationController(INotificationController):
                     meeting_url=meeting_url,
                 ),
                 booking_uid=booking.uid,
+                log_identity={"booking_uid": booking.uid, "booking_user_uuid": user.uuid},
             )
         except Exception as error:  # noqa: BLE001 - any transport error is just an outcome
-            logger.warning(f"Email to new organizer failed: {type(error).__name__}", booking_uid=booking.uid)
+            logger.warning(
+                f"Email to new organizer failed: {type(error).__name__}",
+                booking_uid=booking.uid,
+                booking_user_uuid=user.uuid,
+            )
             return "failed"
 
     def _client_template_id(self, *, trigger_event: TriggerEvent, refund: CancellationRefund | None) -> str | None:

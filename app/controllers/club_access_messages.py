@@ -10,7 +10,7 @@ from typing import Literal
 
 import pytz
 
-from app.controllers.notification import TIME_FORMAT
+from app.controllers.notification_format import client_info_link, format_participant_time, time_zone_city
 from app.dtos import BookingDTO
 
 
@@ -26,27 +26,31 @@ AlertKind = Literal[
     "limit_exceeded",
 ]
 
+_ALLOWED_REASONS = frozenset(
+    {"no_candidate", "booking_changed", "too_late", "not_permitted", "commercial", "freeze", "unpaid"},
+)
+
 _ALERT_TEXTS: dict[str, str] = {
     "no_candidate": "Консультацию некому взять: нет подходящего психолога",
     "deadline_missed": "Консультация не передана до срока",
     "commercial": "Платная консультация не подлежит передаче, остаётся у психолога",
-    "late": "Нарушение обнаружено слишком поздно, передать консультацию уже нельзя",
+    "late": "Просрочка обнаружена слишком поздно, передать консультацию уже нельзя",
     "undelivered": "Предупреждение не доставлено психологу",
     "switch_off": "Клубный шаг выключен, при этом есть незавершённые передачи",
     "stale_snapshot": "Клубные данные устарели, шаг приостановлен",
     "limit_exceeded": "Слишком много блокировок или передач за один тик, шаг приостановлен",
 }
 
-_DETAIL_LABELS: dict[str, str] = {
-    "booking_uid": "booking_uid",
-    "booking_user_uuid": "booking_user_uuid",
-    "start": "start",
-    "reason": "reason",
-    "count": "count",
-    "limit": "limit",
-    "attempt_key": "attempt_key",
-    "age_seconds": "age_seconds",
-}
+_ALLOWED_DETAILS = (
+    "booking_uid",
+    "booking_user_uuid",
+    "start",
+    "reason",
+    "count",
+    "limit",
+    "attempt_key",
+    "age_seconds",
+)
 
 
 def _require_aware(*, moment: datetime) -> None:
@@ -55,59 +59,68 @@ def _require_aware(*, moment: datetime) -> None:
         raise ValueError(msg)
 
 
-def _zone(*, time_zone: str) -> pytz.BaseTzInfo:
+def _resolve_zone(*, time_zone: str) -> tuple[str, str]:
+    """Return the zone to render in and its label; an unknown zone becomes UTC and says so."""
     try:
-        return pytz.timezone(time_zone)
-    except pytz.UnknownTimeZoneError:
-        return pytz.UTC
+        pytz.timezone(time_zone)
+        return time_zone, time_zone_city(time_zone=time_zone)
+    except (pytz.UnknownTimeZoneError, LookupError):
+        return "UTC", "UTC"
 
 
-def _format_moment(*, moment: datetime, time_zone: str) -> str:
+def _format_moment(*, moment: datetime, zone: str) -> str:
     _require_aware(moment=moment)
-    return moment.astimezone(_zone(time_zone=time_zone)).strftime(TIME_FORMAT)
+    return format_participant_time(time_zone=zone, moment=moment)
 
 
-def _consultation(*, booking: BookingDTO, time_zone: str) -> str:
-    start = _format_moment(moment=booking.start_time, time_zone=time_zone)
-    client = escape(booking.client.name)
-    return f"📅 <b>Время консультации:</b> {start}\n👤 <b>Клиент:</b> {client}"
+def _consultation(*, booking: BookingDTO, zone: str, city: str, booking_host_url: str) -> str:
+    start = _format_moment(moment=booking.start_time, zone=zone)
+    link = client_info_link(booking_host_url=booking_host_url, booking_uid=booking.uid)
+    return f"📅 <b>Время консультации:</b> {start}\n🌍 <b>Часовой пояс:</b> {city}\n{link}"
 
 
-def warn_transfer_unpaid(*, booking: BookingDTO, pay_before: datetime, time_zone: str) -> str:
-    deadline = _format_moment(moment=pay_before, time_zone=time_zone)
+def warn_transfer_unpaid(*, booking: BookingDTO, pay_before: datetime, time_zone: str, booking_host_url: str) -> str:
+    zone, city = _resolve_zone(time_zone=time_zone)
+    deadline = _format_moment(moment=pay_before, zone=zone)
+    consultation = _consultation(booking=booking, zone=zone, city=city, booking_host_url=booking_host_url)
     return f"""⚠️ <b>Клубная подписка не оплачена на время консультации</b>
 
-{_consultation(booking=booking, time_zone=time_zone)}
+{consultation}
 
-Если подписка не будет оплачена до <b>{deadline}</b>, консультацию передадут другому психологу.
+Если подписка не будет оплачена до <b>{deadline}</b> ({city}), консультацию передадут другому психологу.
 Оплатите подписку, чтобы сохранить консультацию за собой."""
 
 
-def warn_transfer_freeze(*, booking: BookingDTO, leave_before: datetime, time_zone: str) -> str:
-    deadline = _format_moment(moment=leave_before, time_zone=time_zone)
+def warn_transfer_freeze(*, booking: BookingDTO, leave_before: datetime, time_zone: str, booking_host_url: str) -> str:
+    zone, city = _resolve_zone(time_zone=time_zone)
+    deadline = _format_moment(moment=leave_before, zone=zone)
+    consultation = _consultation(booking=booking, zone=zone, city=city, booking_host_url=booking_host_url)
     return f"""⚠️ <b>Консультация попадает на заморозку подписки</b>
 
-{_consultation(booking=booking, time_zone=time_zone)}
+{consultation}
 
-Если заморозка не будет снята до <b>{deadline}</b>, консультацию передадут другому психологу."""
+Если заморозка не будет снята до <b>{deadline}</b> ({city}), консультацию передадут другому психологу."""
 
 
-def keep_notice(*, booking: BookingDTO, reason: Reason, time_zone: str) -> str:
-    cause = "не оплачено" if reason == "unpaid" else "приходится на заморозку подписки"
+def keep_notice(*, booking: BookingDTO, reason: Reason, time_zone: str, booking_host_url: str) -> str:
+    zone, city = _resolve_zone(time_zone=time_zone)
+    consultation = _consultation(booking=booking, zone=zone, city=city, booking_host_url=booking_host_url)
+    cause = "Подписка на это время не оплачена" if reason == "unpaid" else "Это время приходится на заморозку подписки"
     return f"""ℹ️ <b>Консультация остаётся за вами</b>
 
-{_consultation(booking=booking, time_zone=time_zone)}
+{consultation}
 
-Это время {cause}, но консультация остаётся у вас: другому психологу её отдать не получилось.
-Пожалуйста, проведите её."""
+{cause}. Консультация остаётся за вами, пожалуйста, проведите её."""
 
 
-def transferred_notice(*, booking: BookingDTO, time_zone: str) -> str:
-    return f"""🔁 <b>Консультация передана другому психологу</b>
+def transferred_notice(*, booking: BookingDTO, time_zone: str, booking_host_url: str) -> str:
+    zone, city = _resolve_zone(time_zone=time_zone)
+    consultation = _consultation(booking=booking, zone=zone, city=city, booking_host_url=booking_host_url)
+    return f"""🔁 <b>Консультация передана</b>
 
-{_consultation(booking=booking, time_zone=time_zone)}
+{consultation}
 
-Эта консультация больше не ваша, проводить её не нужно."""
+Эту консультацию проведёт другой психолог, вам проводить её не нужно."""
 
 
 def locked_notice(*, reason: Reason) -> str:
@@ -128,11 +141,18 @@ def unlocked_notice() -> str:
     return "🔓 <b>Запись к вам снова открыта</b>\n\nДоступ восстановлен: новые записи снова возможны."
 
 
+def _detail_value(*, key: str, value: str) -> str:
+    one_line = " ".join(str(value).split())
+    if key == "reason" and one_line not in _ALLOWED_REASONS:
+        return "unknown"
+    return escape(one_line)
+
+
 def admin_alert(*, kind: AlertKind, **details: str) -> str:
     headline = _ALERT_TEXTS.get(kind)
     if headline is None:
         msg = f"Unknown admin alert kind: {kind!r}"
         raise ValueError(msg)
-    parts = [f"{label}={escape(str(details[key]))}" for key, label in _DETAIL_LABELS.items() if key in details]
+    parts = [f"{key}={_detail_value(key=key, value=details[key])}" for key in _ALLOWED_DETAILS if key in details]
     suffix = f" ({', '.join(parts)})" if parts else ""
     return f"🚨 {headline}{suffix}"

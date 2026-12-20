@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -572,3 +573,76 @@ class TestNotifyNewOrganizer:
         controller = _controller(bot=AsyncMock(), email_controller=FailingEmailController(), db=AsyncMock())
 
         await controller.notify_organizer_email(make_user(), make_booking(), TriggerEvent.BOOKING_CREATED)
+
+
+class TestNewOrganizerIsolation:
+    async def test_bad_zone_fails_telegram_but_email_is_still_attempted(self) -> None:
+        bot = AsyncMock()
+        email = FakeEmailController()
+
+        result = await _controller(bot=bot, email_controller=email).notify_new_organizer(
+            user=_club_user(time_zone="Nope/Zone"),
+            booking=make_booking(),
+            meeting_url="https://meet.example/abc",
+        )
+
+        assert result.telegram == "failed"
+        assert result.email in {"sent", "failed"}
+        bot.send_message.assert_not_called()
+
+    async def test_bad_zone_email_context_failure_is_an_outcome(self) -> None:
+        result = await _controller(bot=AsyncMock(), email_controller=FakeEmailController()).notify_new_organizer(
+            user=_club_user(time_zone="Nope/Zone"),
+            booking=make_booking(),
+            meeting_url="https://meet.example/abc",
+        )
+
+        assert result == NewOrganizerDeliveryDTO(telegram="failed", email="failed")
+
+    async def test_cancelled_error_from_the_bot_propagates(self) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = asyncio.CancelledError
+
+        with pytest.raises(asyncio.CancelledError):
+            await _controller(bot=bot, email_controller=FakeEmailController()).notify_new_organizer(
+                user=_club_user(),
+                booking=make_booking(),
+                meeting_url="https://meet.example/abc",
+            )
+
+    async def test_empty_text_is_failed_and_sends_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        bot = AsyncMock()
+        controller = _controller(bot=bot, email_controller=FakeEmailController())
+        monkeypatch.setattr(controller, "_get_telegram_notification_text", lambda **_: None)
+
+        result = await controller.notify_new_organizer(
+            user=_club_user(),
+            booking=make_booking(),
+            meeting_url="https://meet.example/abc",
+        )
+
+        assert result.telegram == "failed"
+        bot.send_message.assert_not_called()
+
+    async def test_new_path_does_not_log_the_address(self) -> None:
+        with capture_logs() as logs:
+            await _controller(bot=AsyncMock(), email_controller=FakeEmailController()).notify_new_organizer(
+                user=_club_user(),
+                booking=make_booking(uid="uid-9"),
+                meeting_url="https://meet.example/abc",
+            )
+
+        assert logs
+        assert "psychologist@example.test" not in str(logs)
+        sending = next(entry for entry in logs if "Sending email" in entry["event"])
+        assert sending["booking_uid"] == "uid-9"
+        assert sending["booking_user_uuid"] == "user-uuid-7"
+
+    async def test_existing_path_still_logs_the_address(self) -> None:
+        controller = _controller(bot=AsyncMock(), email_controller=FakeEmailController())
+
+        with capture_logs() as logs:
+            await controller.notify_organizer_email(make_user(), make_booking(), TriggerEvent.BOOKING_CREATED)
+
+        sending = next(entry for entry in logs if "Sending email" in entry["event"])
+        assert sending["email"] == "psychologist@example.test"
