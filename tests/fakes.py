@@ -8,8 +8,10 @@ from typing import Any, TypeVar
 
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
+    BookingDTO,
     ClubBookingStateDTO,
     ClubTransferDTO,
+    ClubUserDTO,
     ClubUserStateDTO,
     DashboardConnectionDTO,
     DashboardQosDTO,
@@ -606,6 +608,73 @@ def _utc_fields(dto: _Dto) -> _Dto:
         if isinstance(value := getattr(dto, field.name), datetime)
     }
     return replace(dto, **changes)  # type: ignore[type-var]
+
+
+class FakeBookingDb:
+    """In-memory users and bookings behind the club methods of BookingDatabaseAdapter, with the semantics of its SQL.
+
+    `locked` is derived as `locked_by_admin or locked_by_club` like the fork's triggers do; writes take
+    the same parameters as the adapter and never touch bookings. tests/test_fake_booking_db.py pins the rules.
+    """
+
+    def __init__(self) -> None:
+        self.users: dict[int, ClubUserDTO] = {}
+        self.bookings: list[BookingDTO] = []
+        self.get_club_users_calls: list[list[str]] = []
+
+    def add_user(self, user: ClubUserDTO) -> ClubUserDTO:
+        stored = replace(_utc_fields(user), locked=user.locked_by_admin or user.locked_by_club)
+        self.users[stored.id] = stored
+        return stored
+
+    async def get_club_users(self, *, uuids: list[str]) -> list[ClubUserDTO]:
+        await asyncio.sleep(0)
+        self.get_club_users_calls.append(list(uuids))
+        wanted = {uuid.lower() for uuid in uuids}
+        return [user for user in sorted(self.users.values(), key=lambda row: row.id) if user.uuid.lower() in wanted]
+
+    async def get_unlocked_booking_users(self) -> list[ClubUserDTO]:
+        await asyncio.sleep(0)
+        return [user for user in sorted(self.users.values(), key=lambda row: row.id) if not user.locked]
+
+    async def set_club_windows(
+        self,
+        *,
+        user_id: int,
+        unpaid_from: datetime | None,
+        freeze_start: datetime | None,
+        freeze_end: datetime | None,
+    ) -> None:
+        await asyncio.sleep(0)
+        windows = [
+            None if value is None else _require_aware(value) for value in (unpaid_from, freeze_start, freeze_end)
+        ]
+        user = self.users.get(user_id)
+        if user is None:
+            return
+        self.users[user_id] = replace(
+            user,
+            club_unpaid_from=windows[0],
+            club_freeze_start=windows[1],
+            club_freeze_end=windows[2],
+        )
+
+    async def set_locked_by_club(self, *, user_id: int, value: bool) -> None:
+        await asyncio.sleep(0)
+        user = self.users.get(user_id)
+        if user is None:
+            return
+        self.users[user_id] = replace(user, locked_by_club=value, locked=user.locked_by_admin or value)
+
+    async def get_organizer_bookings(self, *, user_id: int, ends_after: datetime) -> list[BookingDTO]:
+        await asyncio.sleep(0)
+        limit = _require_aware(ends_after)
+        rows = [
+            booking
+            for booking in self.bookings
+            if booking.status == "accepted" and booking.user_id == user_id and booking.end_time > limit
+        ]
+        return sorted(rows, key=lambda booking: booking.start_time)
 
 
 class FakeClubAccessStateDb(IClubAccessStateDb):

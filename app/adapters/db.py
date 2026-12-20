@@ -7,12 +7,54 @@ from app.dtos import (
     AttendeeBookingDTO,
     BookingClientDTO,
     BookingDTO,
+    ClubUserDTO,
     EventTypeLicenseDTO,
     UserDTO,
     ZoomLicenseLimitDTO,
 )
 from app.interfaces import IBookingDatabaseAdapter
 from app.interfaces.sql import ISqlExecutor
+
+
+_CLUB_USER_SELECT = """
+    SELECT id, uuid, name, email, "timeZone", telegram_chat_id, locked, "lockedByAdmin", "lockedByClub",
+           "clubUnpaidFrom", "clubFreezeStart", "clubFreezeEnd"
+    FROM users
+"""
+
+
+def _to_db(value: datetime.datetime) -> datetime.datetime:
+    """Naive UTC for a `timestamp` column; a naive value would be silently read as local time, so reject it."""
+    if value.tzinfo is None:
+        msg = f"Expected a timezone-aware datetime, got naive {value!r}"
+        raise ValueError(msg)
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def _to_db_or_none(value: datetime.datetime | None) -> datetime.datetime | None:
+    return None if value is None else _to_db(value)
+
+
+def _from_db_or_none(value: datetime.datetime | None) -> datetime.datetime | None:
+    # The driver hands `timestamp` back naive; it always holds UTC.
+    return None if value is None else value.replace(tzinfo=UTC)
+
+
+def _fill_club_user_dto(row: RowMapping) -> ClubUserDTO:
+    return ClubUserDTO(
+        id=row["id"],
+        uuid=str(row["uuid"]),
+        name=row["name"],
+        email=row["email"],
+        time_zone=row["timeZone"],
+        telegram_chat_id=row["telegram_chat_id"],
+        locked=row["locked"],
+        locked_by_admin=row["lockedByAdmin"],
+        locked_by_club=row["lockedByClub"],
+        club_unpaid_from=_from_db_or_none(row["clubUnpaidFrom"]),
+        club_freeze_start=_from_db_or_none(row["clubFreezeStart"]),
+        club_freeze_end=_from_db_or_none(row["clubFreezeEnd"]),
+    )
 
 
 class BookingDatabaseAdapter(IBookingDatabaseAdapter):
@@ -180,6 +222,80 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
             team_limit=row["team_limit"],
         )
 
+    async def get_club_users(self, *, uuids: list[str]) -> list[ClubUserDTO]:
+        if not uuids:
+            return []
+        query = f"""
+            {_CLUB_USER_SELECT}
+            WHERE lower(CAST(uuid AS text)) = ANY(CAST(:uuids AS text[]))
+            ORDER BY id
+        """
+        rows = await self.sql.fetch_all(query, {"uuids": [uuid.lower() for uuid in uuids]})
+        return [_fill_club_user_dto(row) for row in rows]
+
+    async def get_unlocked_booking_users(self) -> list[ClubUserDTO]:
+        """Every unlocked Cal.com user: the table has no flag for who can host, so none is applied."""
+        query = f"""
+            {_CLUB_USER_SELECT}
+            WHERE locked = FALSE
+            ORDER BY id
+        """
+        rows = await self.sql.fetch_all(query, {})
+        return [_fill_club_user_dto(row) for row in rows]
+
+    async def set_club_windows(
+        self,
+        *,
+        user_id: int,
+        unpaid_from: datetime.datetime | None,
+        freeze_start: datetime.datetime | None,
+        freeze_end: datetime.datetime | None,
+    ) -> None:
+        values = {
+            "user_id": user_id,
+            "unpaid_from": _to_db_or_none(unpaid_from),
+            "freeze_start": _to_db_or_none(freeze_start),
+            "freeze_end": _to_db_or_none(freeze_end),
+        }
+        query = """
+            UPDATE users
+            SET "clubUnpaidFrom" = :unpaid_from,
+                "clubFreezeStart" = :freeze_start,
+                "clubFreezeEnd" = :freeze_end
+            WHERE id = :user_id
+        """
+        await self.sql.execute(query, values)
+
+    async def set_locked_by_club(self, *, user_id: int, value: bool) -> None:
+        # `locked` is derived by database triggers from "lockedByAdmin" OR "lockedByClub": never written here.
+        query = """
+            UPDATE users
+            SET "lockedByClub" = :value
+            WHERE id = :user_id
+        """
+        await self.sql.execute(query, {"user_id": user_id, "value": value})
+
+    async def get_organizer_bookings(self, *, user_id: int, ends_after: datetime.datetime) -> list[BookingDTO]:
+        query = """
+            SELECT
+                b.*,
+                u.id as user_id_val, u.name as user_name, u.email as user_email, u.locked as user_locked,
+                u."timeZone" as user_time_zone, u.telegram_chat_id as user_telegram_chat_id,
+                u.telegram_token as user_telegram_token, u.username as user_username,
+                et.slug as event_type_slug, et."parentId" as event_type_parent_id,
+                a.name as client_name, a.email as client_email, a."timeZone" as client_time_zone
+            FROM public."Booking" b
+            LEFT JOIN users u ON b."userId" = u.id
+            LEFT JOIN "EventType" et ON et.id = b."eventTypeId"
+            LEFT JOIN "Attendee" a ON a."bookingId" = b.id
+            WHERE b.status = 'accepted'
+                AND b."userId" = :user_id
+                AND b."endTime" > :ends_after
+            ORDER BY b."startTime" ASC
+        """
+        rows = await self.sql.fetch_all(query, {"user_id": user_id, "ends_after": _to_db(ends_after)})
+        return [self._fill_booking_dto(row) for row in rows]
+
     async def get_bookings(
         self,
         start_time_from: datetime.datetime,
@@ -234,6 +350,7 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
         return BookingDTO(
             id=row["id"],
             uid=row["uid"],
+            assignment_version=row["assignmentVersion"],
             user_id=row["userId"],
             event_type_id=row["eventTypeId"],
             title=row["title"],

@@ -93,6 +93,24 @@ class UserDTO:
 
 
 @dataclass(frozen=True, slots=True)
+class ClubUserDTO:
+    """A booking user with the club columns of the Cal.com fork; the windows are aware UTC."""
+
+    id: int
+    uuid: str
+    name: str
+    email: str
+    time_zone: str
+    telegram_chat_id: int | None
+    locked: bool
+    locked_by_admin: bool
+    locked_by_club: bool
+    club_unpaid_from: datetime | None
+    club_freeze_start: datetime | None
+    club_freeze_end: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
 class MailWebhookDeliveryInfoDTO:
     delivery_status: str | None
     destination_response: str | None
@@ -152,6 +170,7 @@ class ResponseDTO(TypedDict):
 class BookingDTO:
     created_at: datetime
     end_time: datetime
+    assignment_version: int
     ical_sequence: int
     id: int
     is_recorded: bool

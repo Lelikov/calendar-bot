@@ -9,6 +9,7 @@ if TYPE_CHECKING:
         AttendeeBookingDTO,
         BookingDTO,
         BookingEventDTO,
+        ClubUserDTO,
         EventTypeLicenseDTO,
         UserDTO,
         ZoomLicenseLimitDTO,
@@ -39,6 +40,25 @@ class IBookingDatabaseAdapter(Protocol):
     async def get_zoom_license_limits(self) -> list[ZoomLicenseLimitDTO]: ...
 
     async def get_event_type_license(self, event_type_id: int) -> EventTypeLicenseDTO | None: ...
+
+    async def get_club_users(self, *, uuids: list[str]) -> list[ClubUserDTO]:
+        """Users by uuid, locked or not: a locked psychologist still gets club messages."""
+        ...
+
+    async def set_club_windows(
+        self,
+        *,
+        user_id: int,
+        unpaid_from: datetime.datetime | None,
+        freeze_start: datetime.datetime | None,
+        freeze_end: datetime.datetime | None,
+    ) -> None: ...
+
+    async def set_locked_by_club(self, *, user_id: int, value: bool) -> None: ...
+
+    async def get_organizer_bookings(self, *, user_id: int, ends_after: datetime.datetime) -> list[BookingDTO]: ...
+
+    async def get_unlocked_booking_users(self) -> list[ClubUserDTO]: ...
 
 
 class IBookingController(Protocol):
