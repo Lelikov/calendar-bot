@@ -1,10 +1,12 @@
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiogram.exceptions import TelegramForbiddenError
+from structlog.testing import capture_logs
 
 from app.controllers.notification import NotificationController
-from app.dtos import CancellationRefund, TriggerEvent
+from app.dtos import CancellationRefund, ClubUserDTO, NewOrganizerDeliveryDTO, TriggerEvent
 from tests.factories import make_booking, make_settings, make_user
 
 
@@ -400,3 +402,173 @@ class TestMeetingLinkReady:
         assert client["template_id"] == "a77add96-e1f3-11f1-8d0a-3e404e030a3f"
         assert organizer["template_id"] == "a68bf672-e1f3-11f1-ab65-fa5b6b99df30"
         assert client["context"]["MeetingLinkDisplay"] == "block"
+
+
+def _club_user(**overrides: Any) -> ClubUserDTO:
+    values: dict[str, Any] = {
+        "id": 7,
+        "uuid": "user-uuid-7",
+        "name": "Psychologist",
+        "email": "psychologist@example.test",
+        "time_zone": "Europe/Moscow",
+        "telegram_chat_id": 555,
+        "locked": False,
+        "locked_by_admin": False,
+        "locked_by_club": False,
+        "club_unpaid_from": None,
+        "club_freeze_start": None,
+        "club_freeze_end": None,
+    }
+    values.update(overrides)
+    return ClubUserDTO(**values)
+
+
+def _controller(*, bot: Any, email_controller: Any, db: Any = None) -> NotificationController:
+    return NotificationController(db=db, bot=bot, settings=make_settings(), email_controller=email_controller)
+
+
+class FailingEmailController:
+    async def send_email(self, **_: Any) -> None:
+        msg = "transport down"
+        raise RuntimeError(msg)
+
+
+class TestSendToChat:
+    async def test_no_chat_does_not_touch_the_bot(self) -> None:
+        bot = AsyncMock()
+
+        result = await _controller(bot=bot, email_controller=FakeEmailController()).send_to_chat(
+            chat_id=None,
+            text="hi",
+        )
+
+        assert result == "no_chat"
+        bot.send_message.assert_not_called()
+
+    @pytest.mark.parametrize("error", [RuntimeError("boom"), TelegramForbiddenError(MagicMock(), "blocked by user")])
+    async def test_any_bot_error_is_failed(self, error: Exception) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = error
+
+        result = await _controller(bot=bot, email_controller=FakeEmailController()).send_to_chat(
+            chat_id=5,
+            text="hi",
+        )
+
+        assert result == "failed"
+
+    async def test_success_sends_html_without_organizer_lookup(self) -> None:
+        bot = AsyncMock()
+        db = AsyncMock()
+
+        result = await _controller(bot=bot, email_controller=FakeEmailController(), db=db).send_to_chat(
+            chat_id=5,
+            text="hi",
+        )
+
+        assert result == "delivered"
+        kwargs = bot.send_message.await_args.kwargs
+        assert kwargs["chat_id"] == 5
+        assert kwargs["text"] == "hi"
+        assert kwargs["parse_mode"] == "HTML"
+        db.get_organizer_chat_id.assert_not_called()
+
+    async def test_failure_log_has_no_text_or_chat_id(self) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = RuntimeError("secret-text 555")
+
+        with capture_logs() as logs:
+            await _controller(bot=bot, email_controller=FakeEmailController()).send_to_chat(chat_id=555, text="hello")
+
+        assert logs
+        assert "secret-text" not in str(logs)
+        assert "555" not in str(logs)
+        assert "RuntimeError" in str(logs)
+
+
+class TestNotifyNewOrganizer:
+    async def notify(self, controller: NotificationController, **overrides: Any) -> NewOrganizerDeliveryDTO:
+        params: dict[str, Any] = {
+            "user": _club_user(),
+            "booking": make_booking(),
+            "meeting_url": "https://meet.example/abc",
+        }
+        params.update(overrides)
+        return await controller.notify_new_organizer(**params)
+
+    async def test_both_channels_succeed_with_the_created_texts(self) -> None:
+        bot = AsyncMock()
+        email = FakeEmailController()
+
+        result = await self.notify(_controller(bot=bot, email_controller=email))
+
+        assert result == NewOrganizerDeliveryDTO(telegram="delivered", email="sent")
+        text = bot.send_message.await_args.kwargs["text"]
+        assert "Новая запись" in text
+        assert '<a href="https://meet.example/abc">Ссылка на встречу</a>' in text
+        assert bot.send_message.await_args.kwargs["chat_id"] == 555
+        assert email.calls[0]["to_email"] == "psychologist@example.test"
+        assert (
+            email.calls[0]["template_id"]
+            == NotificationController.EMAIL_TEMPLATES["organizer"][TriggerEvent.BOOKING_CREATED]
+        )
+        assert email.calls[0]["context"]["OrganizerName"] == "Psychologist"
+
+    async def test_telegram_failure_does_not_stop_the_email(self) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = RuntimeError("boom")
+        email = FakeEmailController()
+
+        result = await self.notify(_controller(bot=bot, email_controller=email))
+
+        assert result == NewOrganizerDeliveryDTO(telegram="failed", email="sent")
+        assert len(email.calls) == 1
+
+    async def test_email_failure_does_not_stop_telegram(self) -> None:
+        bot = AsyncMock()
+
+        result = await self.notify(_controller(bot=bot, email_controller=FailingEmailController()))
+
+        assert result == NewOrganizerDeliveryDTO(telegram="delivered", email="failed")
+        bot.send_message.assert_awaited_once()
+
+    async def test_no_chat_with_sent_email(self) -> None:
+        bot = AsyncMock()
+
+        result = await self.notify(
+            _controller(bot=bot, email_controller=FakeEmailController()),
+            user=_club_user(telegram_chat_id=None),
+        )
+
+        assert result == NewOrganizerDeliveryDTO(telegram="no_chat", email="sent")
+        bot.send_message.assert_not_called()
+
+    async def test_telegram_false_skips_the_bot(self) -> None:
+        bot = AsyncMock()
+
+        result = await self.notify(_controller(bot=bot, email_controller=FakeEmailController()), telegram=False)
+
+        assert result == NewOrganizerDeliveryDTO(telegram="skipped", email="sent")
+        bot.send_message.assert_not_called()
+
+    async def test_email_false_skips_the_mail(self) -> None:
+        email = FakeEmailController()
+
+        result = await self.notify(_controller(bot=AsyncMock(), email_controller=email), email=False)
+
+        assert result == NewOrganizerDeliveryDTO(telegram="delivered", email="skipped")
+        assert email.calls == []
+
+    async def test_missing_template_for_the_event_skips_the_mail(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        email = FakeEmailController()
+        monkeypatch.setattr(NotificationController, "EMAIL_TEMPLATES", {"organizer": {}, "client": {}})
+
+        result = await self.notify(_controller(bot=AsyncMock(), email_controller=email))
+
+        assert result.email == "skipped"
+        assert email.calls == []
+
+    async def test_notify_organizer_still_swallows_email_errors(self) -> None:
+        controller = _controller(bot=AsyncMock(), email_controller=FailingEmailController(), db=AsyncMock())
+
+        await controller.notify_organizer_email(make_user(), make_booking(), TriggerEvent.BOOKING_CREATED)

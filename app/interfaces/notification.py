@@ -1,11 +1,18 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 
 if TYPE_CHECKING:
     import datetime
 
-    from app.dtos import BookingDTO, CancellationRefund, TriggerEvent, UserDTO
+    from app.dtos import (
+        BookingDTO,
+        CancellationRefund,
+        ClubUserDTO,
+        NewOrganizerDeliveryDTO,
+        TriggerEvent,
+        UserDTO,
+    )
 
 
 class INotificationController(Protocol):
@@ -45,3 +52,15 @@ class INotificationController(Protocol):
     ) -> None: ...
 
     async def notify_admins(self, text: str) -> bool: ...
+
+    async def send_to_chat(self, *, chat_id: int | None, text: str) -> Literal["delivered", "no_chat", "failed"]: ...
+
+    async def notify_new_organizer(
+        self,
+        *,
+        user: ClubUserDTO,
+        booking: BookingDTO,
+        meeting_url: str,
+        telegram: bool = True,
+        email: bool = True,
+    ) -> NewOrganizerDeliveryDTO: ...

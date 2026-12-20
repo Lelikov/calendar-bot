@@ -111,6 +111,14 @@ class ClubUserDTO:
 
 
 @dataclass(frozen=True, slots=True)
+class NewOrganizerDeliveryDTO:
+    """Outcome per channel of the "new booking" message to the organizer; "skipped" is a channel not asked for."""
+
+    telegram: Literal["delivered", "no_chat", "failed", "skipped"]
+    email: Literal["sent", "skipped", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
 class MailWebhookDeliveryInfoDTO:
     delivery_status: str | None
     destination_response: str | None
