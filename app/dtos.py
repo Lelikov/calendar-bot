@@ -469,3 +469,20 @@ class PendingReassignDTO:
     booking_uid: str
     assignment_version: int
     created_at: datetime
+
+
+ReassignOutcomeName = Literal["reassigned", "refused", "cancelled", "in_progress", "unknown"]
+REASSIGN_FINAL_OUTCOMES = frozenset({"reassigned", "refused", "cancelled"})
+
+
+@dataclass(frozen=True, slots=True)
+class ReassignOutcomeDTO:
+    outcome: ReassignOutcomeName
+    reason: str | None = None
+    from_user_uuid: str | None = None
+    to_user_uuid: str | None = None
+    assignment_version: int | None = None
+
+    @property
+    def final(self) -> bool:
+        return self.outcome in REASSIGN_FINAL_OUTCOMES

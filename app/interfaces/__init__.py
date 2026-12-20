@@ -1,8 +1,10 @@
 from app.interfaces.booking import IBookingController, IBookingDatabaseAdapter
 from app.interfaces.cache import ICacheController
 from app.interfaces.club_access import (
+    BookingReassignError,
     ClubAccessError,
     ClubTransferConflictError,
+    IBookingReassignClient,
     IClubAccessClient,
     IClubAccessStateDb,
 )
@@ -33,10 +35,12 @@ from app.interfaces.zoom import (
 
 
 __all__ = [
+    "BookingReassignError",
     "ClubAccessError",
     "ClubTransferConflictError",
     "IBookingController",
     "IBookingDatabaseAdapter",
+    "IBookingReassignClient",
     "ICacheController",
     "IClubAccessClient",
     "IClubAccessStateDb",

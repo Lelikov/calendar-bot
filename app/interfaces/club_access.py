@@ -12,6 +12,7 @@ if TYPE_CHECKING:
         ClubTransferDTO,
         ClubUserStateDTO,
         PendingReassignDTO,
+        ReassignOutcomeDTO,
     )
 
 
@@ -23,6 +24,10 @@ TRANSFER_MARKS = frozenset(get_args(TransferMark))
 
 class ClubAccessError(Exception):
     """The club could not answer: not configured, network error, non-200 status or a malformed body."""
+
+
+class BookingReassignError(Exception):
+    """No outcome was received: not configured, bad key, network error, timeout, non-200 status or a malformed body."""
 
 
 class ClubTransferConflictError(Exception):
@@ -39,6 +44,34 @@ class IClubAccessClient(Protocol):
 
     async def check(self, *, booking_user_uuid: str) -> ClubAccessDTO | None:
         """Return access data of one user, None only when the club answers 404; raise ClubAccessError otherwise."""
+        ...
+
+
+class IBookingReassignClient(Protocol):
+    """The booking system's hand-over endpoints. No retries inside: the caller decides what to do after an error.
+
+    BookingReassignError means no outcome was received, so the transfer may still have happened; read `result`.
+    The attempt key must be URL-safe: non-empty, at most 200 characters and without "/".
+    """
+
+    async def reassign(
+        self,
+        *,
+        booking_uid: str,
+        expected_host_uuid: str,
+        expected_start: datetime,
+        expected_version: int,
+        attempt_key: str,
+    ) -> ReassignOutcomeDTO:
+        """Hand the booking over to a colleague; `expected_start` must be timezone-aware, else ValueError."""
+        ...
+
+    async def result(self, *, attempt_key: str) -> ReassignOutcomeDTO:
+        """Read the outcome of an attempt; `unknown` means the booking system has never seen the key."""
+        ...
+
+    async def cancel(self, *, attempt_key: str) -> ReassignOutcomeDTO:
+        """Cancel an attempt; the answer is a final outcome, `unknown` or `in_progress` raises BookingReassignError."""
         ...
 
 

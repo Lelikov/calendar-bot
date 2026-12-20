@@ -23,6 +23,7 @@ from app.dtos import (
     MeetingSessionDTO,
     MeetingSessionEventDTO,
     PendingReassignDTO,
+    ReassignOutcomeDTO,
     UserDTO,
     ZoomLicenseLimitDTO,
     ZoomMeetingDTO,
@@ -35,6 +36,7 @@ from app.interfaces.club_access import (
     TRANSFER_MARKS,
     ClubTransferConflictError,
     FinalTransferStatus,
+    IBookingReassignClient,
     IClubAccessStateDb,
     TransferMark,
 )
@@ -943,3 +945,94 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
         if row is None or row.completed_at is not None:
             return
         self.transfers[attempt_key] = replace(row, completed_at=moment)
+
+
+@dataclass(frozen=True, slots=True)
+class ReassignCall:
+    method: str
+    arguments: dict[str, Any]
+
+
+ReassignAnswer = ReassignOutcomeDTO | Exception
+
+
+class FakeBookingReassignClient(IBookingReassignClient):
+    """Scriptable booking hand-over client that records every call.
+
+    `reassign` answers come from a queue per attempt key (`script_reassign(..., key=...)`) or, without a key,
+    from one queue in call order; each answer is used once. `result` and `cancel` answers are set per key with
+    `set_result` / `set_cancel`, independently of what `reassign` raised, so a test can model a lost HTTP answer
+    of a transfer the booking system did perform. The last answer of a key sticks. An unscripted call raises
+    AssertionError, so a test never relies on an answer it did not choose.
+    tests/test_fake_booking_reassign.py keeps the signatures in step with the Protocol.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[ReassignCall] = []
+        self._reassign_queue: list[ReassignAnswer] = []
+        self._reassign_by_key: dict[str, list[ReassignAnswer]] = {}
+        self._results: dict[str, list[ReassignAnswer]] = {}
+        self._cancels: dict[str, list[ReassignAnswer]] = {}
+
+    def script_reassign(self, *answers: ReassignAnswer, key: str | None = None) -> None:
+        if key is None:
+            self._reassign_queue.extend(answers)
+            return
+        self._reassign_by_key.setdefault(key, []).extend(answers)
+
+    def set_result(self, key: str, *answers: ReassignAnswer) -> None:
+        self._results[key] = list(answers)
+
+    def set_cancel(self, key: str, *answers: ReassignAnswer) -> None:
+        self._cancels[key] = list(answers)
+
+    async def reassign(
+        self,
+        *,
+        booking_uid: str,
+        expected_host_uuid: str,
+        expected_start: datetime,
+        expected_version: int,
+        attempt_key: str,
+    ) -> ReassignOutcomeDTO:
+        await asyncio.sleep(0)
+        self.calls.append(
+            ReassignCall(
+                method="reassign",
+                arguments={
+                    "booking_uid": booking_uid,
+                    "expected_host_uuid": expected_host_uuid,
+                    "expected_start": expected_start,
+                    "expected_version": expected_version,
+                    "attempt_key": attempt_key,
+                },
+            ),
+        )
+        keyed = self._reassign_by_key.get(attempt_key)
+        queue = keyed if keyed else self._reassign_queue
+        assert queue, f"reassign for {attempt_key} is not scripted"
+        return self._answer(queue.pop(0))
+
+    async def result(self, *, attempt_key: str) -> ReassignOutcomeDTO:
+        await asyncio.sleep(0)
+        self.calls.append(ReassignCall(method="result", arguments={"attempt_key": attempt_key}))
+        return self._answer(self._sticky(self._results, attempt_key, "result"))
+
+    async def cancel(self, *, attempt_key: str) -> ReassignOutcomeDTO:
+        await asyncio.sleep(0)
+        self.calls.append(ReassignCall(method="cancel", arguments={"attempt_key": attempt_key}))
+        return self._answer(self._sticky(self._cancels, attempt_key, "cancel"))
+
+    @staticmethod
+    def _sticky(answers: dict[str, list[ReassignAnswer]], key: str, method: str) -> ReassignAnswer:
+        queue = answers.get(key)
+        assert queue, f"{method} for {key} is not scripted"
+        if len(queue) > 1:
+            return queue.pop(0)
+        return queue[0]
+
+    @staticmethod
+    def _answer(answer: ReassignAnswer) -> ReassignOutcomeDTO:
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
