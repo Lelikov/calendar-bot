@@ -1,13 +1,30 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 
 if TYPE_CHECKING:
-    from app.dtos import ClubAccessDTO, ClubSnapshotDTO
+    from datetime import datetime
+
+    from app.dtos import (
+        ClubAccessDTO,
+        ClubBookingStateDTO,
+        ClubSnapshotDTO,
+        ClubTransferDTO,
+        ClubUserStateDTO,
+        PendingReassignDTO,
+    )
+
+
+TransferMark = Literal["previous_notified_at", "zoom_done_at", "new_notified_at", "new_emailed_at"]
+TRANSFER_FINAL_STATUSES = frozenset({"reassigned", "refused", "cancelled"})
 
 
 class ClubAccessError(Exception):
     """The club could not answer: not configured, network error, non-200 status or a malformed body."""
+
+
+class ClubTransferConflictError(Exception):
+    """A transfer was not stored: its attempt key exists or the booking already has an open transfer."""
 
 
 class IClubAccessClient(Protocol):
@@ -17,4 +34,90 @@ class IClubAccessClient(Protocol):
 
     async def check(self, *, booking_user_uuid: str) -> ClubAccessDTO | None:
         """Return access data of one user, None only when the club answers 404; raise ClubAccessError otherwise."""
+        ...
+
+
+class IClubAccessStateDb(Protocol):
+    """The bot's own durable state of the club access step.
+
+    Every conditional write is decided by the database in one statement, so a repeated call after a crash
+    or a parallel tick changes nothing. Datetimes are timezone-aware UTC; a naive one raises ValueError.
+    """
+
+    async def users(self) -> list[ClubUserStateDTO]: ...
+
+    async def upsert_user(self, *, state: ClubUserStateDTO) -> None: ...
+
+    async def delete_user(self, *, booking_user_uuid: str) -> None: ...
+
+    async def booking_states(self, *, booking_uids: list[str]) -> list[ClubBookingStateDTO]: ...
+
+    async def open_booking_states(self, *, booking_user_uuid: str) -> list[ClubBookingStateDTO]:
+        """Rows of the user that are not closed."""
+        ...
+
+    async def insert_booking_state(self, *, state: ClubBookingStateDTO) -> bool:
+        """Store the row; False when it exists already, closed or not."""
+        ...
+
+    async def add_admin_alert(self, *, booking_uid: str, booking_user_uuid: str, alert: str) -> bool:
+        """Append the alert unless it is there; False when it was there or the row does not exist."""
+        ...
+
+    async def close_booking_state(
+        self,
+        *,
+        booking_uid: str,
+        booking_user_uuid: str,
+        reason: str,
+        now: datetime,
+    ) -> None:
+        """Close the row; a closed row keeps its first reason and time."""
+        ...
+
+    async def unfinished_transfers(self) -> list[ClubTransferDTO]:
+        """Open transfers and reassigned ones without completed_at, oldest first."""
+        ...
+
+    async def open_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None: ...
+
+    async def insert_transfer(self, *, transfer: ClubTransferDTO) -> None:
+        """Store the transfer; raise ClubTransferConflictError when the key exists or the booking has an open one."""
+        ...
+
+    async def finish_transfer(
+        self,
+        *,
+        attempt_key: str,
+        status: str,
+        reason: str | None,
+        to_user_uuid: str | None,
+        result_version: int | None,
+        now: datetime,
+    ) -> None:
+        """Move an open transfer to a final status; a finished one is never overwritten."""
+        ...
+
+    async def transfer_by_result(self, *, booking_uid: str, result_version: int) -> ClubTransferDTO | None:
+        """Find the reassigned transfer of the booking that produced this assignment version."""
+        ...
+
+    async def mark_transfer(self, *, attempt_key: str, field: TransferMark, now: datetime) -> None:
+        """Call after the action succeeded; the first time stays, a repeat changes nothing."""
+        ...
+
+    async def skip_stale_transfer(self, *, attempt_key: str) -> None: ...
+
+    async def defer_reassign(self, *, booking_uid: str, assignment_version: int, now: datetime) -> None:
+        """Upsert keeping the greater version; a lower or equal one changes nothing."""
+        ...
+
+    async def pending_reassigns(self) -> list[PendingReassignDTO]: ...
+
+    async def clear_pending_reassign(self, *, booking_uid: str, processed_version: int) -> None:
+        """Delete the row only if processed_version is not lower than the stored one."""
+        ...
+
+    async def complete_transfer(self, *, attempt_key: str, now: datetime) -> None:
+        """Set completed_at; the first time stays."""
         ...

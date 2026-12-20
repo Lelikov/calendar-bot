@@ -397,3 +397,52 @@ class ClubAccessDTO:
 class ClubSnapshotDTO:
     generated_at: datetime
     items: list[ClubAccessDTO]
+
+
+@dataclass(frozen=True, slots=True)
+class ClubUserStateDTO:
+    booking_user_uuid: str
+    user_id: int
+    state_version: str
+    locked_by_us: bool
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ClubBookingStateDTO:
+    booking_uid: str
+    booking_user_uuid: str
+    decision: str
+    first_message_at: datetime
+    message_delivered: bool
+    transfer_not_before: datetime | None = None
+    admin_alerts: tuple[str, ...] = ()
+    closed_at: datetime | None = None
+    closed_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClubTransferDTO:
+    attempt_key: str
+    booking_uid: str
+    from_user_uuid: str
+    expected_version: int
+    status: str
+    created_at: datetime
+    reason: str | None = None
+    to_user_uuid: str | None = None
+    result_version: int | None = None
+    previous_notified_at: datetime | None = None
+    zoom_done_at: datetime | None = None
+    new_notified_at: datetime | None = None
+    new_emailed_at: datetime | None = None
+    skipped_stale: bool = False
+    completed_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingReassignDTO:
+    booking_uid: str
+    assignment_version: int
+    created_at: datetime

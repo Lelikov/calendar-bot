@@ -190,6 +190,10 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - `adapters/zoom_meeting_log.py`: `ZoomMeetingLogDatabaseAdapter` over the service-owned `zoom_meeting_log`
     table (`migrations/003_zoom_meeting_log.sql`): one chronological log per meeting from the bot, Zoom webhooks
     and the Dashboard; entries with a `dedup_key` are upserted. Also answers which sessions still need collection.
+  - `adapters/club_access_state.py`: `ClubAccessStateDatabaseAdapter` (`IClubAccessStateDb`) over the service-owned
+    `club_access_user`, `club_access_booking`, `club_access_transfer` and `club_access_pending_reassign` tables
+    (`migrations/004_club_access.sql`, applied manually; timestamps are naive UTC). Each "only if" rule is one
+    conditional statement, so repeats are no-ops; a booking has at most one `open` transfer (partial unique index).
   - `ZoomAdapter` Dashboard methods (`get_meeting_metrics`, `get_participants`, `get_participants_qos`, live or
     past) go without retries on 429 and with a 10 s timeout.
   - Network errors that outlive the client's retries reach callers as `ZoomError`.

@@ -9,6 +9,7 @@ from redis.asyncio import ConnectionPool, Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.adapters.club_access_client import ClubAccessClient
+from app.adapters.club_access_state import ClubAccessStateDatabaseAdapter
 from app.adapters.db import BookingDatabaseAdapter
 from app.adapters.email_event import EmailEventDatabaseAdapter
 from app.adapters.mail import UnisenderGoEmailClient
@@ -34,7 +35,7 @@ from app.controllers.zoom_webhook import ZoomWebhookController
 from app.interfaces.booking import IBookingController, IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
 from app.interfaces.cache import ICacheController
-from app.interfaces.club_access import IClubAccessClient
+from app.interfaces.club_access import IClubAccessClient, IClubAccessStateDb
 from app.interfaces.mail import (
     IEmailClient,
     IEmailController,
@@ -184,6 +185,10 @@ class AppProvider(Provider):
     @provide(scope=Scope.APP)
     def provide_club_access_client(self, settings: Settings) -> IClubAccessClient:
         return ClubAccessClient(settings=settings)
+
+    @provide(scope=Scope.REQUEST)
+    def provide_club_access_state_db(self, sql: ISqlExecutor) -> IClubAccessStateDb:
+        return ClubAccessStateDatabaseAdapter(sql)
 
     @provide(scope=Scope.REQUEST)
     def provide_meeting_controller(

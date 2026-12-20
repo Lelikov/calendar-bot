@@ -8,15 +8,25 @@ from typing import Any
 
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
+    ClubBookingStateDTO,
+    ClubTransferDTO,
+    ClubUserStateDTO,
     DashboardConnectionDTO,
     DashboardQosDTO,
     HostWindowDTO,
     MeetingLogEntryDTO,
     MeetingSessionDTO,
     MeetingSessionEventDTO,
+    PendingReassignDTO,
     ZoomMeetingDTO,
     ZoomMeetingStatus,
     ZoomRegistrantDTO,
+)
+from app.interfaces.club_access import (
+    TRANSFER_FINAL_STATUSES,
+    ClubTransferConflictError,
+    IClubAccessStateDb,
+    TransferMark,
 )
 from app.interfaces.url_shortener import UrlShortenerError
 
@@ -573,3 +583,192 @@ class FakeShortener:
         link = self.links.pop(external_id, None)
         self.deleted.append(external_id)
         return link.short_url if link else None
+
+
+_TRANSFER_MARKS = frozenset({"previous_notified_at", "zoom_done_at", "new_notified_at", "new_emailed_at"})
+
+
+def _require_aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        msg = f"Expected a timezone-aware datetime, got naive {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+class FakeClubAccessStateDb(IClubAccessStateDb):
+    """In-memory club access tables with the conditional semantics of ClubAccessStateDatabaseAdapter's SQL.
+
+    tests/test_fake_club_access_state.py pins each rule, so a test built on this fake cannot rely on
+    behaviour the database would not give.
+    """
+
+    def __init__(self) -> None:
+        self.user_rows: dict[str, ClubUserStateDTO] = {}
+        self.booking_rows: dict[tuple[str, str], ClubBookingStateDTO] = {}
+        self.transfers: dict[str, ClubTransferDTO] = {}
+        self.pending: dict[str, PendingReassignDTO] = {}
+
+    async def users(self) -> list[ClubUserStateDTO]:
+        await asyncio.sleep(0)
+        return [self.user_rows[key] for key in sorted(self.user_rows)]
+
+    async def upsert_user(self, *, state: ClubUserStateDTO) -> None:
+        await asyncio.sleep(0)
+        _require_aware(state.updated_at)
+        self.user_rows[state.booking_user_uuid] = state
+
+    async def delete_user(self, *, booking_user_uuid: str) -> None:
+        await asyncio.sleep(0)
+        self.user_rows.pop(booking_user_uuid, None)
+
+    async def booking_states(self, *, booking_uids: list[str]) -> list[ClubBookingStateDTO]:
+        await asyncio.sleep(0)
+        return [row for key, row in sorted(self.booking_rows.items()) if key[0] in booking_uids]
+
+    async def open_booking_states(self, *, booking_user_uuid: str) -> list[ClubBookingStateDTO]:
+        await asyncio.sleep(0)
+        return [
+            row
+            for _, row in sorted(self.booking_rows.items(), key=lambda item: item[0][0])
+            if row.booking_user_uuid == booking_user_uuid and row.closed_at is None
+        ]
+
+    async def insert_booking_state(self, *, state: ClubBookingStateDTO) -> bool:
+        await asyncio.sleep(0)
+        _require_aware(state.first_message_at)
+        key = (state.booking_uid, state.booking_user_uuid)
+        if key in self.booking_rows:
+            return False
+        self.booking_rows[key] = state
+        return True
+
+    async def add_admin_alert(self, *, booking_uid: str, booking_user_uuid: str, alert: str) -> bool:
+        await asyncio.sleep(0)
+        key = (booking_uid, booking_user_uuid)
+        row = self.booking_rows.get(key)
+        if row is None or alert in row.admin_alerts:
+            return False
+        self.booking_rows[key] = replace(row, admin_alerts=(*row.admin_alerts, alert))
+        return True
+
+    async def close_booking_state(
+        self,
+        *,
+        booking_uid: str,
+        booking_user_uuid: str,
+        reason: str,
+        now: datetime,
+    ) -> None:
+        await asyncio.sleep(0)
+        _require_aware(now)
+        key = (booking_uid, booking_user_uuid)
+        row = self.booking_rows.get(key)
+        if row is None or row.closed_at is not None:
+            return
+        self.booking_rows[key] = replace(row, closed_at=now, closed_reason=reason)
+
+    async def unfinished_transfers(self) -> list[ClubTransferDTO]:
+        await asyncio.sleep(0)
+        rows = [
+            row
+            for row in self.transfers.values()
+            if row.status == "open" or (row.status == "reassigned" and row.completed_at is None)
+        ]
+        return sorted(rows, key=lambda row: (row.created_at, row.attempt_key))
+
+    async def open_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None:
+        await asyncio.sleep(0)
+        return next(
+            (row for row in self.transfers.values() if row.booking_uid == booking_uid and row.status == "open"),
+            None,
+        )
+
+    async def insert_transfer(self, *, transfer: ClubTransferDTO) -> None:
+        await asyncio.sleep(0)
+        _require_aware(transfer.created_at)
+        if transfer.attempt_key in self.transfers:
+            msg = f"Transfer {transfer.attempt_key} exists already"
+            raise ClubTransferConflictError(msg)
+        if transfer.status == "open" and await self.open_transfer_for_booking(booking_uid=transfer.booking_uid):
+            msg = f"Booking {transfer.booking_uid} has an open transfer already"
+            raise ClubTransferConflictError(msg)
+        self.transfers[transfer.attempt_key] = transfer
+
+    async def finish_transfer(
+        self,
+        *,
+        attempt_key: str,
+        status: str,
+        reason: str | None,
+        to_user_uuid: str | None,
+        result_version: int | None,
+        now: datetime,
+    ) -> None:
+        await asyncio.sleep(0)
+        if status not in TRANSFER_FINAL_STATUSES:
+            msg = f"Transfer cannot be finished with status {status!r}: not a final status"
+            raise ValueError(msg)
+        _require_aware(now)
+        row = self.transfers.get(attempt_key)
+        if row is None or row.status != "open":
+            return
+        self.transfers[attempt_key] = replace(
+            row,
+            status=status,
+            reason=reason,
+            to_user_uuid=to_user_uuid,
+            result_version=result_version,
+            finished_at=now,
+        )
+
+    async def transfer_by_result(self, *, booking_uid: str, result_version: int) -> ClubTransferDTO | None:
+        await asyncio.sleep(0)
+        rows = [
+            row
+            for row in self.transfers.values()
+            if row.booking_uid == booking_uid and row.status == "reassigned" and row.result_version == result_version
+        ]
+        return min(rows, key=lambda row: (row.created_at, row.attempt_key), default=None)
+
+    async def mark_transfer(self, *, attempt_key: str, field: TransferMark, now: datetime) -> None:
+        await asyncio.sleep(0)
+        if field not in _TRANSFER_MARKS:
+            msg = f"Unknown transfer mark {field!r}"
+            raise ValueError(msg)
+        _require_aware(now)
+        row = self.transfers.get(attempt_key)
+        if row is None or getattr(row, field) is not None:
+            return
+        self.transfers[attempt_key] = replace(row, **{field: now})
+
+    async def skip_stale_transfer(self, *, attempt_key: str) -> None:
+        await asyncio.sleep(0)
+        row = self.transfers.get(attempt_key)
+        if row is not None:
+            self.transfers[attempt_key] = replace(row, skipped_stale=True)
+
+    async def defer_reassign(self, *, booking_uid: str, assignment_version: int, now: datetime) -> None:
+        await asyncio.sleep(0)
+        _require_aware(now)
+        row = self.pending.get(booking_uid)
+        if row is not None and row.assignment_version >= assignment_version:
+            return
+        self.pending[booking_uid] = PendingReassignDTO(booking_uid, assignment_version, now)
+
+    async def pending_reassigns(self) -> list[PendingReassignDTO]:
+        await asyncio.sleep(0)
+        return sorted(self.pending.values(), key=lambda row: (row.created_at, row.booking_uid))
+
+    async def clear_pending_reassign(self, *, booking_uid: str, processed_version: int) -> None:
+        await asyncio.sleep(0)
+        row = self.pending.get(booking_uid)
+        if row is not None and row.assignment_version <= processed_version:
+            del self.pending[booking_uid]
+
+    async def complete_transfer(self, *, attempt_key: str, now: datetime) -> None:
+        await asyncio.sleep(0)
+        _require_aware(now)
+        row = self.transfers.get(attempt_key)
+        if row is None or row.completed_at is not None:
+            return
+        self.transfers[attempt_key] = replace(row, completed_at=now)
