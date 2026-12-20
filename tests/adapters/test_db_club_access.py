@@ -171,7 +171,8 @@ async def test_get_organizer_bookings_query_and_parameters() -> None:
     assert "b.status = 'accepted'" in query
     assert 'b."userId" = :user_id' in query
     assert 'b."endTime" > :ends_after' in query
-    assert query.rstrip().endswith('ORDER BY b."startTime" ASC')
+    assert query.rstrip().endswith('ORDER BY b."startTime" ASC, b.id ASC, a.id ASC')
+    assert "locked" not in query.lower().replace("u.locked as user_locked", "")
     assert booking.assignment_version == 4
     assert booking.uid == "booking-uid"
     assert booking.user is not None
@@ -198,3 +199,30 @@ async def test_get_booking_and_get_bookings_read_assignment_version() -> None:
     assert booking is not None
     assert booking.assignment_version == 9
     assert listed.assignment_version == 9
+
+
+async def test_get_organizer_bookings_returns_one_dto_per_booking_for_several_attendees() -> None:
+    first = {**BASE_BOOKING_ROW, "client_email": "first@example.test"}
+    second = {**BASE_BOOKING_ROW, "client_email": "second@example.test"}
+    other = {**BASE_BOOKING_ROW, "id": 2, "uid": "other-uid"}
+    sql = FakeSqlExecutor(fetch_all_result=[first, second, other])
+
+    result = await BookingDatabaseAdapter(sql).get_organizer_bookings(user_id=10, ends_after=NOW)
+
+    assert [(b.uid, b.client.email) for b in result] == [
+        ("booking-uid", "first@example.test"),
+        ("other-uid", "client@example.test"),
+    ]
+
+
+async def test_booking_without_the_fork_column_reads_assignment_version_zero() -> None:
+    row = {key: value for key, value in BASE_BOOKING_ROW.items() if key != "assignmentVersion"}
+    sql = FakeSqlExecutor(fetch_one_result=row, fetch_all_result=[row])
+    adapter = BookingDatabaseAdapter(sql)
+
+    booking = await adapter.get_booking("booking-uid")
+    [listed] = await adapter.get_bookings(NOW, NOW)
+    [organizer] = await adapter.get_organizer_bookings(user_id=10, ends_after=NOW)
+
+    assert booking is not None
+    assert (booking.assignment_version, listed.assignment_version, organizer.assignment_version) == (0, 0, 0)

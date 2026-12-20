@@ -291,10 +291,14 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
             WHERE b.status = 'accepted'
                 AND b."userId" = :user_id
                 AND b."endTime" > :ends_after
-            ORDER BY b."startTime" ASC
+            ORDER BY b."startTime" ASC, b.id ASC, a.id ASC
         """
         rows = await self.sql.fetch_all(query, {"user_id": user_id, "ends_after": _to_db(ends_after)})
-        return [self._fill_booking_dto(row) for row in rows]
+        # The Attendee join gives one row per attendee; the club step decides per booking, so keep the first row.
+        first_rows: dict[str, RowMapping] = {}
+        for row in rows:
+            first_rows.setdefault(row["uid"], row)
+        return [self._fill_booking_dto(row) for row in first_rows.values()]
 
     async def get_bookings(
         self,
@@ -350,7 +354,8 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
         return BookingDTO(
             id=row["id"],
             uid=row["uid"],
-            assignment_version=row["assignmentVersion"],
+            # Absent until the fork's club migration is applied: the bot's ordinary work must not depend on it.
+            assignment_version=row.get("assignmentVersion", 0),
             user_id=row["userId"],
             event_type_id=row["eventTypeId"],
             title=row["title"],

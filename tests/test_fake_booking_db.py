@@ -1,10 +1,12 @@
 """FakeBookingDb must behave like the SQL of BookingDatabaseAdapter's club methods, or later tests lie."""
 
+import inspect
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from app.dtos import ClubUserDTO
+from app.interfaces.booking import IBookingDatabaseAdapter
 from tests.factories import make_booking
 from tests.fakes import FakeBookingDb
 
@@ -113,3 +115,61 @@ async def test_get_organizer_bookings_filters_and_orders_like_the_sql() -> None:
     result = await db.get_organizer_bookings(user_id=1, ends_after=T0)
 
     assert [b.uid for b in result] == ["running", "late"]
+
+
+def test_fake_has_every_protocol_method_with_the_same_parameters() -> None:
+    names = [
+        name
+        for name, member in inspect.getmembers(IBookingDatabaseAdapter, inspect.isfunction)
+        if not name.startswith("_")
+    ]
+    assert names
+    for name in names:
+        expected = inspect.signature(getattr(IBookingDatabaseAdapter, name)).parameters
+        actual = inspect.signature(getattr(FakeBookingDb, name)).parameters
+        assert [(p.name, p.kind) for p in actual.values()] == [(p.name, p.kind) for p in expected.values()], name
+
+
+async def test_user_reads_follow_the_adapter() -> None:
+    db = FakeBookingDb()
+    db.add_user(_user(1, telegram_chat_id=11))
+    db.add_user(_user(2, telegram_chat_id=22, locked_by_club=True))
+    db.add_user(_user(3, telegram_chat_id=None))
+
+    assert (await db.get_user_by_email("u1@example.test")).telegram_chat_id == 11
+    assert (await db.get_user_by_id(2)).locked is True
+    assert await db.get_user_by_id(99) is None
+    assert await db.get_user_by_email("nobody@example.test") is None
+    assert await db.get_organizer_chat_id("u1@example.test") == 11
+    assert await db.get_organizer_chat_id("u2@example.test") is None  # locked
+    assert await db.get_organizer_chat_id("u3@example.test") is None  # no chat
+
+
+async def test_booking_reads_follow_the_adapter_and_return_copies() -> None:
+    db = FakeBookingDb()
+    db.bookings = [
+        make_booking(uid="in", start_time=T0, end_time=T0 + timedelta(hours=1), metadata={"a": "1"}),
+        make_booking(uid="edge", id=2, start_time=T0 + timedelta(hours=1), end_time=T0 + timedelta(hours=2)),
+        make_booking(uid="out", id=3, start_time=T0 + timedelta(hours=2), end_time=T0 + timedelta(hours=3)),
+        make_booking(uid="cancelled", id=4, status="cancelled", start_time=T0),
+    ]
+
+    listed = await db.get_bookings(T0, T0 + timedelta(hours=1))
+    assert [b.uid for b in listed] == ["in", "edge"]
+    assert (await db.get_booking("cancelled")).status == "cancelled"
+    assert await db.get_booking("missing") is None
+
+    listed[0].metadata["a"] = "mutated"
+    (await db.get_booking("in")).metadata["b"] = "mutated"
+    assert db.bookings[0].metadata == {"a": "1"}
+
+    await db.update_booking_meeting_url("in", "https://z", "zoom")
+    assert (await db.get_booking("in")).metadata == {"a": "1", "zoom": "https://z"}
+
+
+async def test_unused_methods_raise_not_implemented() -> None:
+    db = FakeBookingDb()
+    with pytest.raises(NotImplementedError):
+        await db.get_zoom_license_limits()
+    with pytest.raises(NotImplementedError):
+        await db.get_attendee_bookings_by_email(email="a@b.c")

@@ -178,7 +178,11 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
 ## Adapters & Integrations
 - DB/SQL
   - `adapters/sql.py`: `SqlExecutor` over SQLAlchemy `AsyncSession`.
-  - `adapters/db.py`: `BookingDatabaseAdapter` with booking/user queries and mutation methods.
+  - `adapters/db.py`: `BookingDatabaseAdapter` with booking/user queries and mutation methods. The club step
+    (`get_club_users`, `set_club_windows`, `set_locked_by_club`, `get_organizer_bookings`) needs the Cal.com fork's
+    migration `20261221120000_add_club_access` (`users."lockedByClub"`, `"clubUnpaidFrom"`, `"clubFreezeStart"`,
+    `"clubFreezeEnd"`, `"Booking"."assignmentVersion"`). Without it the bot works as before (`assignment_version`
+    reads as 0) and the club step must stay disabled: its reads and writes fail loudly.
   - `adapters/email_event.py`: `EmailEventDatabaseAdapter` storing email delivery statuses in the
     service-owned `email_event` table (DDL in `migrations/`, applied manually).
 - Zoom

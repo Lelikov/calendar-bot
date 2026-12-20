@@ -2,12 +2,14 @@ import asyncio
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
+    AttendeeBookingDTO,
     BookingDTO,
     ClubBookingStateDTO,
     ClubTransferDTO,
@@ -15,15 +17,19 @@ from app.dtos import (
     ClubUserStateDTO,
     DashboardConnectionDTO,
     DashboardQosDTO,
+    EventTypeLicenseDTO,
     HostWindowDTO,
     MeetingLogEntryDTO,
     MeetingSessionDTO,
     MeetingSessionEventDTO,
     PendingReassignDTO,
+    UserDTO,
+    ZoomLicenseLimitDTO,
     ZoomMeetingDTO,
     ZoomMeetingStatus,
     ZoomRegistrantDTO,
 )
+from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.club_access import (
     TRANSFER_FINAL_STATUSES,
     TRANSFER_MARKS,
@@ -610,11 +616,13 @@ def _utc_fields(dto: _Dto) -> _Dto:
     return replace(dto, **changes)  # type: ignore[type-var]
 
 
-class FakeBookingDb:
-    """In-memory users and bookings behind the club methods of BookingDatabaseAdapter, with the semantics of its SQL.
+class FakeBookingDb(IBookingDatabaseAdapter):
+    """In-memory users and bookings behind BookingDatabaseAdapter, with the semantics of its SQL.
 
     `locked` is derived as `locked_by_admin or locked_by_club` like the fork's triggers do; writes take
-    the same parameters as the adapter and never touch bookings. tests/test_fake_booking_db.py pins the rules.
+    the same parameters as the adapter and never touch other rows. Reads return copies, so a test that mutates
+    a returned DTO cannot change the stored state. Methods no test needs yet raise NotImplementedError.
+    tests/test_fake_booking_db.py pins the rules and the signatures against the Protocol.
     """
 
     def __init__(self) -> None:
@@ -622,20 +630,34 @@ class FakeBookingDb:
         self.bookings: list[BookingDTO] = []
         self.get_club_users_calls: list[list[str]] = []
 
+    def _sorted_users(self) -> list[ClubUserDTO]:
+        return sorted(self.users.values(), key=lambda row: row.id)
+
+    @staticmethod
+    def _to_user_dto(user: ClubUserDTO) -> UserDTO:
+        return UserDTO(
+            id=user.id,
+            name=user.name,
+            email=user.email,
+            locked=user.locked,
+            time_zone=user.time_zone,
+            telegram_chat_id=user.telegram_chat_id,
+        )
+
     def add_user(self, user: ClubUserDTO) -> ClubUserDTO:
         stored = replace(_utc_fields(user), locked=user.locked_by_admin or user.locked_by_club)
         self.users[stored.id] = stored
-        return stored
+        return replace(stored)
 
     async def get_club_users(self, *, uuids: list[str]) -> list[ClubUserDTO]:
         await asyncio.sleep(0)
         self.get_club_users_calls.append(list(uuids))
         wanted = {uuid.lower() for uuid in uuids}
-        return [user for user in sorted(self.users.values(), key=lambda row: row.id) if user.uuid.lower() in wanted]
+        return [replace(user) for user in self._sorted_users() if user.uuid.lower() in wanted]
 
     async def get_unlocked_booking_users(self) -> list[ClubUserDTO]:
         await asyncio.sleep(0)
-        return [user for user in sorted(self.users.values(), key=lambda row: row.id) if not user.locked]
+        return [replace(user) for user in self._sorted_users() if not user.locked]
 
     async def set_club_windows(
         self,
@@ -674,7 +696,55 @@ class FakeBookingDb:
             for booking in self.bookings
             if booking.status == "accepted" and booking.user_id == user_id and booking.end_time > limit
         ]
-        return sorted(rows, key=lambda booking: booking.start_time)
+        return [deepcopy(booking) for booking in sorted(rows, key=lambda booking: (booking.start_time, booking.id))]
+
+    async def get_user_by_email(self, email: str) -> UserDTO | None:
+        await asyncio.sleep(0)
+        return next((self._to_user_dto(user) for user in self._sorted_users() if user.email == email), None)
+
+    async def get_user_by_id(self, user_id: int) -> UserDTO | None:
+        await asyncio.sleep(0)
+        user = self.users.get(user_id)
+        return None if user is None else self._to_user_dto(user)
+
+    async def get_organizer_chat_id(self, email: str) -> int | None:
+        await asyncio.sleep(0)
+        for user in self._sorted_users():
+            if not user.locked and user.email == email and user.telegram_chat_id is not None:
+                return user.telegram_chat_id
+        return None
+
+    async def get_booking(self, booking_uid: str) -> BookingDTO | None:
+        await asyncio.sleep(0)
+        return next((deepcopy(booking) for booking in self.bookings if booking.uid == booking_uid), None)
+
+    async def get_bookings(self, start_time_from: datetime, start_time_to: datetime) -> list[BookingDTO]:
+        await asyncio.sleep(0)
+        low = _require_aware(start_time_from)
+        high = _require_aware(start_time_to)
+        return [
+            deepcopy(booking)
+            for booking in self.bookings
+            if booking.status == "accepted" and low <= booking.start_time <= high
+        ]
+
+    async def update_booking_meeting_url(self, booking_uid: str, url: str, metadata_key: str) -> None:
+        await asyncio.sleep(0)
+        for index, booking in enumerate(self.bookings):
+            if booking.uid == booking_uid:
+                self.bookings[index] = replace(booking, metadata={**(booking.metadata or {}), metadata_key: url})
+
+    async def get_attendee_bookings_by_email(self, *, email: str) -> list[AttendeeBookingDTO]:
+        raise NotImplementedError
+
+    async def delete_booking_and_attendee_by_booking_id(self, *, booking_id: int) -> None:
+        raise NotImplementedError
+
+    async def get_zoom_license_limits(self) -> list[ZoomLicenseLimitDTO]:
+        raise NotImplementedError
+
+    async def get_event_type_license(self, event_type_id: int) -> EventTypeLicenseDTO | None:
+        raise NotImplementedError
 
 
 class FakeClubAccessStateDb(IClubAccessStateDb):
