@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.dtos import ClubUserDTO
+from app.dtos import ClubUserDTO, UserDTO
 from app.interfaces.booking import IBookingDatabaseAdapter
 from tests.factories import make_booking
 from tests.fakes import FakeBookingDb
@@ -125,6 +125,10 @@ def test_fake_has_every_protocol_method_with_the_same_parameters() -> None:
     ]
     assert names
     for name in names:
+        # The Protocol's `...` stubs are inherited, so a method missing on the fake would still be found by getattr.
+        assert name in vars(FakeBookingDb), f"{name} is not defined on FakeBookingDb itself"
+        assert inspect.iscoroutinefunction(getattr(IBookingDatabaseAdapter, name)), name
+        assert inspect.iscoroutinefunction(vars(FakeBookingDb)[name]), name
         expected = inspect.signature(getattr(IBookingDatabaseAdapter, name)).parameters
         actual = inspect.signature(getattr(FakeBookingDb, name)).parameters
         assert [(p.name, p.kind) for p in actual.values()] == [(p.name, p.kind) for p in expected.values()], name
@@ -173,3 +177,28 @@ async def test_unused_methods_raise_not_implemented() -> None:
         await db.get_zoom_license_limits()
     with pytest.raises(NotImplementedError):
         await db.get_attendee_bookings_by_email(email="a@b.c")
+
+
+async def test_booking_reads_show_the_current_user_like_the_sql_join() -> None:
+    db = FakeBookingDb()
+    db.add_user(_user(1))
+    db.bookings = [
+        make_booking(
+            uid="b1",
+            user_id=1,
+            start_time=T0,
+            end_time=T0 + timedelta(hours=1),
+            user=UserDTO(id=1, name="Old", email="old@x.test", locked=False, time_zone="UTC"),
+        ),
+    ]
+
+    await db.set_locked_by_club(user_id=1, value=True)
+
+    for booking in (
+        await db.get_booking("b1"),
+        (await db.get_bookings(T0 - timedelta(days=1), T0 + timedelta(days=1)))[0],
+        (await db.get_organizer_bookings(user_id=1, ends_after=T0 - timedelta(days=1)))[0],
+    ):
+        assert booking.user.locked is True
+        assert (booking.user.name, booking.user.email) == ("Jane", "u1@example.test")
+    assert db.bookings[0].user.locked is False

@@ -644,6 +644,17 @@ class FakeBookingDb(IBookingDatabaseAdapter):
             telegram_chat_id=user.telegram_chat_id,
         )
 
+    def _read_booking(self, booking: BookingDTO) -> BookingDTO:
+        """Copy the stored booking, with the user taken from the fake's current users, as the SQL join would."""
+        copy = deepcopy(booking)
+        if booking.user_id is None:
+            return copy
+        current = self.users.get(booking.user_id)
+        if current is None or copy.user is None:
+            return copy
+        user = replace(copy.user, name=current.name, email=current.email, locked=current.locked)
+        return replace(copy, user=user)
+
     def add_user(self, user: ClubUserDTO) -> ClubUserDTO:
         stored = replace(_utc_fields(user), locked=user.locked_by_admin or user.locked_by_club)
         self.users[stored.id] = stored
@@ -696,7 +707,10 @@ class FakeBookingDb(IBookingDatabaseAdapter):
             for booking in self.bookings
             if booking.status == "accepted" and booking.user_id == user_id and booking.end_time > limit
         ]
-        return [deepcopy(booking) for booking in sorted(rows, key=lambda booking: (booking.start_time, booking.id))]
+        return [
+            self._read_booking(booking)
+            for booking in sorted(rows, key=lambda booking: (booking.start_time, booking.id))
+        ]
 
     async def get_user_by_email(self, email: str) -> UserDTO | None:
         await asyncio.sleep(0)
@@ -716,14 +730,14 @@ class FakeBookingDb(IBookingDatabaseAdapter):
 
     async def get_booking(self, booking_uid: str) -> BookingDTO | None:
         await asyncio.sleep(0)
-        return next((deepcopy(booking) for booking in self.bookings if booking.uid == booking_uid), None)
+        return next((self._read_booking(booking) for booking in self.bookings if booking.uid == booking_uid), None)
 
     async def get_bookings(self, start_time_from: datetime, start_time_to: datetime) -> list[BookingDTO]:
         await asyncio.sleep(0)
         low = _require_aware(start_time_from)
         high = _require_aware(start_time_to)
         return [
-            deepcopy(booking)
+            self._read_booking(booking)
             for booking in self.bookings
             if booking.status == "accepted" and low <= booking.start_time <= high
         ]
