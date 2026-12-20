@@ -5,14 +5,16 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from app.adapters.booking_reassign_client import ALLOWED_OUTCOMES, check_attempt_key, check_expected_start
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
     AttendeeBookingDTO,
     BookingDTO,
+    ClubAccessDTO,
     ClubBookingStateDTO,
+    ClubSnapshotDTO,
     ClubTransferDTO,
     ClubUserDTO,
     ClubUserStateDTO,
@@ -23,6 +25,7 @@ from app.dtos import (
     MeetingLogEntryDTO,
     MeetingSessionDTO,
     MeetingSessionEventDTO,
+    NewOrganizerDeliveryDTO,
     PendingReassignDTO,
     ReassignOutcomeDTO,
     UserDTO,
@@ -38,9 +41,11 @@ from app.interfaces.club_access import (
     ClubTransferConflictError,
     FinalTransferStatus,
     IBookingReassignClient,
+    IClubAccessClient,
     IClubAccessStateDb,
     TransferMark,
 )
+from app.interfaces.notification import INotificationController
 from app.interfaces.url_shortener import UrlShortenerError
 
 
@@ -1049,6 +1054,141 @@ class FakeBookingReassignClient(IBookingReassignClient):
 
     @staticmethod
     def _answer(answer: ReassignAnswer) -> ReassignOutcomeDTO:
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class FakeClubAccessClient(IClubAccessClient):
+    """Scriptable club client: the snapshot and every point check are set by the test and each call is recorded.
+
+    An answer may be an Exception (raised, like ClubAccessError). A call nobody scripted raises AssertionError,
+    so a test never relies on an answer it did not choose; `check` answers `None` only when scripted so (the 404).
+    """
+
+    def __init__(self) -> None:
+        self.snapshot_calls = 0
+        self.check_calls: list[str] = []
+        self._snapshot: ClubSnapshotDTO | Exception | None = None
+        self._checks: dict[str, ClubAccessDTO | Exception | None] = {}
+
+    def set_snapshot(self, answer: ClubSnapshotDTO | Exception) -> None:
+        self._snapshot = answer
+
+    def set_check(self, booking_user_uuid: str, answer: ClubAccessDTO | Exception | None) -> None:
+        self._checks[booking_user_uuid.lower()] = answer
+
+    async def snapshot(self) -> ClubSnapshotDTO:
+        await asyncio.sleep(0)
+        self.snapshot_calls += 1
+        assert self._snapshot is not None, "snapshot is not scripted"
+        if isinstance(self._snapshot, Exception):
+            raise self._snapshot
+        return self._snapshot
+
+    async def check(self, *, booking_user_uuid: str) -> ClubAccessDTO | None:
+        await asyncio.sleep(0)
+        self.check_calls.append(booking_user_uuid)
+        key = booking_user_uuid.lower()
+        assert key in self._checks, f"check of {booking_user_uuid} is not scripted"
+        answer = self._checks[key]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+SendOutcome = Literal["delivered", "no_chat", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class SentMessage:
+    chat_id: int | None
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class NewOrganizerCall:
+    user: ClubUserDTO
+    booking: BookingDTO
+    meeting_url: str
+    telegram: bool
+    email: bool
+
+
+class FakeNotificationController(INotificationController):
+    """Notification controller for the club step tests: records what it sends, answers as scripted.
+
+    Only `send_to_chat` and `notify_new_organizer` work; the other methods of the Protocol raise
+    NotImplementedError, so a test fails loudly when code under test starts using one of them.
+    Answers come from a queue per method (`script_send_to_chat`, `script_new_organizer`); an Exception is raised,
+    and once the queue is empty the answer is the success one. tests/test_fake_notification_controller.py
+    keeps the signatures in step with the Protocol.
+    """
+
+    def __init__(self) -> None:
+        self.sent: list[SentMessage] = []
+        self.new_organizer_calls: list[NewOrganizerCall] = []
+        self._send_answers: list[SendOutcome | Exception] = []
+        self._new_organizer_answers: list[NewOrganizerDeliveryDTO | Exception] = []
+
+    def script_send_to_chat(self, *answers: SendOutcome | Exception) -> None:
+        self._send_answers.extend(answers)
+
+    def script_new_organizer(self, *answers: NewOrganizerDeliveryDTO | Exception) -> None:
+        self._new_organizer_answers.extend(answers)
+
+    async def notify_organizer(self, user, booking, trigger_event, meeting_url=None) -> None:
+        raise NotImplementedError
+
+    async def notify_organizer_telegram(self, *, user, booking, trigger_event, meeting_url=None) -> None:
+        raise NotImplementedError
+
+    async def notify_client(self, booking, trigger_event, meeting_url=None, refund=None) -> None:
+        raise NotImplementedError
+
+    async def notify_client_booking_rejected(
+        self,
+        *,
+        booking,
+        available_from,
+        previous_meeting_dates,
+        rejection_type,
+        active_booking_start,
+    ) -> None:
+        raise NotImplementedError
+
+    async def notify_admins(self, text: str) -> bool:
+        raise NotImplementedError
+
+    async def send_to_chat(self, *, chat_id: int | None, text: str) -> SendOutcome:
+        await asyncio.sleep(0)
+        self.sent.append(SentMessage(chat_id=chat_id, text=text))
+        if not self._send_answers:
+            return "delivered"
+        answer = self._send_answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def notify_new_organizer(
+        self,
+        *,
+        user: ClubUserDTO,
+        booking: BookingDTO,
+        meeting_url: str,
+        telegram: bool = True,
+        email: bool = True,
+    ) -> NewOrganizerDeliveryDTO:
+        await asyncio.sleep(0)
+        self.new_organizer_calls.append(
+            NewOrganizerCall(user=user, booking=booking, meeting_url=meeting_url, telegram=telegram, email=email),
+        )
+        if not self._new_organizer_answers:
+            return NewOrganizerDeliveryDTO(
+                telegram="delivered" if telegram else "skipped",
+                email="sent" if email else "skipped",
+            )
+        answer = self._new_organizer_answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
         return answer

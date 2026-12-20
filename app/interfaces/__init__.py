@@ -6,6 +6,7 @@ from app.interfaces.club_access import (
     ClubTransferConflictError,
     IBookingReassignClient,
     IClubAccessClient,
+    IClubAccessController,
     IClubAccessStateDb,
 )
 from app.interfaces.mail import (
@@ -43,6 +44,7 @@ __all__ = [
     "IBookingReassignClient",
     "ICacheController",
     "IClubAccessClient",
+    "IClubAccessController",
     "IClubAccessStateDb",
     "IEmailClient",
     "IEmailController",

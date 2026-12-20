@@ -23,6 +23,7 @@ from app.adapters.zoom_meeting_log import ZoomMeetingLogDatabaseAdapter
 from app.controllers.booking import BookingController
 from app.controllers.booking_constraints import BookingConstraintsAnalyzer
 from app.controllers.cache import CacheController
+from app.controllers.club_access import ClubAccessController
 from app.controllers.mail import EmailController
 from app.controllers.mail_webhook import MailWebhookController
 from app.controllers.meet_notification_state import NotificationStateController
@@ -36,7 +37,12 @@ from app.controllers.zoom_webhook import ZoomWebhookController
 from app.interfaces.booking import IBookingController, IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
 from app.interfaces.cache import ICacheController
-from app.interfaces.club_access import IBookingReassignClient, IClubAccessClient, IClubAccessStateDb
+from app.interfaces.club_access import (
+    IBookingReassignClient,
+    IClubAccessClient,
+    IClubAccessController,
+    IClubAccessStateDb,
+)
 from app.interfaces.mail import (
     IEmailClient,
     IEmailController,
@@ -194,6 +200,25 @@ class AppProvider(Provider):
     @provide(scope=Scope.REQUEST)
     def provide_club_access_state_db(self, sql: ISqlExecutor) -> IClubAccessStateDb:
         return ClubAccessStateDatabaseAdapter(sql)
+
+    @provide(scope=Scope.REQUEST)
+    def provide_club_access_controller(
+        self,
+        club_client: IClubAccessClient,
+        db: IBookingDatabaseAdapter,
+        state_db: IClubAccessStateDb,
+        notification_controller: INotificationController,
+        cache: ICacheController,
+        settings: Settings,
+    ) -> IClubAccessController:
+        return ClubAccessController(
+            club_client=club_client,
+            booking_db=db,
+            state_db=state_db,
+            notification_controller=notification_controller,
+            cache=cache,
+            settings=settings,
+        )
 
     @provide(scope=Scope.REQUEST)
     def provide_meeting_controller(

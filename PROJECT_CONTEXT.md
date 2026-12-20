@@ -136,6 +136,14 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
 - `MeetingLogController`
   - Writes the chronological meeting log (`zoom_meeting_log`); never raises, returns whether the entry was written. An entry without `meeting_row_id`
     gets its owner from `zoom_meeting` by Zoom ID, or from the log itself for a recreated meeting.
+- `ClubAccessController` (`IClubAccessController`)
+  - One `run(now)` per tick under the non-blocking lock `club:access_step` (120 s); never raises, returns counts of
+    `CLUB_RESULT_KEYS`. Modes: `off`, `dry` (only logs `Club access dry run: ...`, writes nothing), `live`.
+  - Reads the club snapshot (`club:last_fresh_snapshot`, `club:first_run`; stale or failed -> one `stale_snapshot`
+    alert per episode, key `club:alert:<episode>` 24 h, reset by the next fresh snapshot), plans window writes and
+    cleanup of users the club answers 404 for, checks `club_access_max_changes_per_tick` before the first write
+    (over the limit: nothing is written, one `limit_exceeded` alert), then writes windows. Warnings, transfers and
+    locks are private seams filled by later tasks. The service user (`booking_service_user_id`) is never touched.
 - `MeetingDashboardController`
   - Reads Zoom Dashboard (Metrics API) quality into the meeting log, one `run` per tick under the non-blocking
     Redis lock `zoom:dashboard_poll` and a shared 20 s budget, checked before every Dashboard call and, through the

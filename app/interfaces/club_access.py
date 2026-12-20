@@ -167,3 +167,9 @@ class IClubAccessStateDb(Protocol):
     async def complete_transfer(self, *, attempt_key: str, now: datetime) -> None:
         """Set completed_at; the first time stays."""
         ...
+
+
+class IClubAccessController(Protocol):
+    async def run(self, *, now: datetime) -> dict[str, int]:
+        """One minute tick of the club access step; never raises. Keys: CLUB_RESULT_KEYS of the controller."""
+        ...

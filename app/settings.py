@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     club_access_transfer_open_hours: int = 30
     club_access_transfer_deadline_hours: int = 24
     club_access_min_wait_minutes: int = 60
+    # The booking system's own service account: the club step never reads or writes it, even if the club links it.
+    booking_service_user_id: int | None = None
     booking_service_url: str = ""
     booking_service_token: SecretStr | None = None
 
