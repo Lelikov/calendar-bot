@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS club_access_booking
 (
     booking_uid         text      NOT NULL,
     booking_user_uuid   text      NOT NULL,
-    decision            text      NOT NULL,  -- 'transfer' | 'keep'
+    decision            text      NOT NULL CHECK (decision IN ('transfer', 'keep')),
     transfer_not_before timestamp NULL,      -- only for 'transfer'
     first_message_at    timestamp NOT NULL,
     message_delivered   boolean   NOT NULL,
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS club_access_transfer
     booking_uid          text      NOT NULL,
     from_user_uuid       text      NOT NULL,
     expected_version     integer   NOT NULL,
-    status               text      NOT NULL,  -- 'open' | 'reassigned' | 'refused' | 'cancelled'
+    status               text      NOT NULL CHECK (status IN ('open', 'reassigned', 'refused', 'cancelled')),
     reason               text      NULL,
     to_user_uuid         text      NULL,
     result_version       integer   NULL,

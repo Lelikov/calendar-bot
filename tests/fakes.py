@@ -2,9 +2,9 @@ import asyncio
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
-from datetime import datetime
-from typing import Any
+from dataclasses import dataclass, fields, replace
+from datetime import UTC, datetime
+from typing import Any, TypeVar
 
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
@@ -24,7 +24,9 @@ from app.dtos import (
 )
 from app.interfaces.club_access import (
     TRANSFER_FINAL_STATUSES,
+    TRANSFER_MARKS,
     ClubTransferConflictError,
+    FinalTransferStatus,
     IClubAccessStateDb,
     TransferMark,
 )
@@ -585,14 +587,25 @@ class FakeShortener:
         return link.short_url if link else None
 
 
-_TRANSFER_MARKS = frozenset({"previous_notified_at", "zoom_done_at", "new_notified_at", "new_emailed_at"})
+_Dto = TypeVar("_Dto")
 
 
 def _require_aware(value: datetime) -> datetime:
+    """Reject a naive datetime and convert to UTC, as the adapter does at the database boundary."""
     if value.tzinfo is None:
         msg = f"Expected a timezone-aware datetime, got naive {value!r}"
         raise ValueError(msg)
-    return value
+    return value.astimezone(UTC)
+
+
+def _utc_fields(dto: _Dto) -> _Dto:
+    """Validate and convert every datetime field of a DTO, so reads give back what the database would."""
+    changes = {
+        field.name: _require_aware(value)
+        for field in fields(dto)  # type: ignore[arg-type]
+        if isinstance(value := getattr(dto, field.name), datetime)
+    }
+    return replace(dto, **changes)  # type: ignore[type-var]
 
 
 class FakeClubAccessStateDb(IClubAccessStateDb):
@@ -614,8 +627,7 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
 
     async def upsert_user(self, *, state: ClubUserStateDTO) -> None:
         await asyncio.sleep(0)
-        _require_aware(state.updated_at)
-        self.user_rows[state.booking_user_uuid] = state
+        self.user_rows[state.booking_user_uuid] = _utc_fields(state)
 
     async def delete_user(self, *, booking_user_uuid: str) -> None:
         await asyncio.sleep(0)
@@ -635,11 +647,11 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
 
     async def insert_booking_state(self, *, state: ClubBookingStateDTO) -> bool:
         await asyncio.sleep(0)
-        _require_aware(state.first_message_at)
+        stored = _utc_fields(state)
         key = (state.booking_uid, state.booking_user_uuid)
         if key in self.booking_rows:
             return False
-        self.booking_rows[key] = state
+        self.booking_rows[key] = stored
         return True
 
     async def add_admin_alert(self, *, booking_uid: str, booking_user_uuid: str, alert: str) -> bool:
@@ -660,12 +672,12 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
         now: datetime,
     ) -> None:
         await asyncio.sleep(0)
-        _require_aware(now)
+        moment = _require_aware(now)
         key = (booking_uid, booking_user_uuid)
         row = self.booking_rows.get(key)
         if row is None or row.closed_at is not None:
             return
-        self.booking_rows[key] = replace(row, closed_at=now, closed_reason=reason)
+        self.booking_rows[key] = replace(row, closed_at=moment, closed_reason=reason)
 
     async def unfinished_transfers(self) -> list[ClubTransferDTO]:
         await asyncio.sleep(0)
@@ -676,50 +688,56 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
         ]
         return sorted(rows, key=lambda row: (row.created_at, row.attempt_key))
 
-    async def open_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None:
-        await asyncio.sleep(0)
+    def _open_transfer(self, booking_uid: str) -> ClubTransferDTO | None:
+        # Synchronous on purpose: a check-then-write must not yield in between, or two callers both pass.
         return next(
             (row for row in self.transfers.values() if row.booking_uid == booking_uid and row.status == "open"),
             None,
         )
 
+    async def open_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None:
+        await asyncio.sleep(0)
+        return self._open_transfer(booking_uid)
+
     async def insert_transfer(self, *, transfer: ClubTransferDTO) -> None:
         await asyncio.sleep(0)
-        _require_aware(transfer.created_at)
+        stored = _utc_fields(transfer)
+        # No await from here to the write: the checks and the insert are atomic, like the database's indexes.
         if transfer.attempt_key in self.transfers:
             msg = f"Transfer {transfer.attempt_key} exists already"
             raise ClubTransferConflictError(msg)
-        if transfer.status == "open" and await self.open_transfer_for_booking(booking_uid=transfer.booking_uid):
+        if transfer.status == "open" and self._open_transfer(transfer.booking_uid):
             msg = f"Booking {transfer.booking_uid} has an open transfer already"
             raise ClubTransferConflictError(msg)
-        self.transfers[transfer.attempt_key] = transfer
+        self.transfers[transfer.attempt_key] = stored
 
     async def finish_transfer(
         self,
         *,
         attempt_key: str,
-        status: str,
+        status: FinalTransferStatus,
         reason: str | None,
         to_user_uuid: str | None,
         result_version: int | None,
         now: datetime,
-    ) -> None:
+    ) -> bool:
         await asyncio.sleep(0)
         if status not in TRANSFER_FINAL_STATUSES:
             msg = f"Transfer cannot be finished with status {status!r}: not a final status"
             raise ValueError(msg)
-        _require_aware(now)
+        moment = _require_aware(now)
         row = self.transfers.get(attempt_key)
         if row is None or row.status != "open":
-            return
+            return False
         self.transfers[attempt_key] = replace(
             row,
             status=status,
             reason=reason,
             to_user_uuid=to_user_uuid,
             result_version=result_version,
-            finished_at=now,
+            finished_at=moment,
         )
+        return True
 
     async def transfer_by_result(self, *, booking_uid: str, result_version: int) -> ClubTransferDTO | None:
         await asyncio.sleep(0)
@@ -732,14 +750,14 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
 
     async def mark_transfer(self, *, attempt_key: str, field: TransferMark, now: datetime) -> None:
         await asyncio.sleep(0)
-        if field not in _TRANSFER_MARKS:
+        if field not in TRANSFER_MARKS:
             msg = f"Unknown transfer mark {field!r}"
             raise ValueError(msg)
-        _require_aware(now)
+        moment = _require_aware(now)
         row = self.transfers.get(attempt_key)
         if row is None or getattr(row, field) is not None:
             return
-        self.transfers[attempt_key] = replace(row, **{field: now})
+        self.transfers[attempt_key] = replace(row, **{field: moment})
 
     async def skip_stale_transfer(self, *, attempt_key: str) -> None:
         await asyncio.sleep(0)
@@ -749,11 +767,11 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
 
     async def defer_reassign(self, *, booking_uid: str, assignment_version: int, now: datetime) -> None:
         await asyncio.sleep(0)
-        _require_aware(now)
+        moment = _require_aware(now)
         row = self.pending.get(booking_uid)
         if row is not None and row.assignment_version >= assignment_version:
             return
-        self.pending[booking_uid] = PendingReassignDTO(booking_uid, assignment_version, now)
+        self.pending[booking_uid] = PendingReassignDTO(booking_uid, assignment_version, moment)
 
     async def pending_reassigns(self) -> list[PendingReassignDTO]:
         await asyncio.sleep(0)
@@ -767,8 +785,8 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
 
     async def complete_transfer(self, *, attempt_key: str, now: datetime) -> None:
         await asyncio.sleep(0)
-        _require_aware(now)
+        moment = _require_aware(now)
         row = self.transfers.get(attempt_key)
         if row is None or row.completed_at is not None:
             return
-        self.transfers[attempt_key] = replace(row, completed_at=now)
+        self.transfers[attempt_key] = replace(row, completed_at=moment)

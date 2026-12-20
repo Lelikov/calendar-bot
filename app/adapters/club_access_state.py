@@ -1,9 +1,11 @@
 from datetime import UTC, datetime
+from typing import get_args
 
 from app.dtos import ClubBookingStateDTO, ClubTransferDTO, ClubUserStateDTO, PendingReassignDTO
 from app.interfaces.club_access import (
     TRANSFER_FINAL_STATUSES,
     ClubTransferConflictError,
+    FinalTransferStatus,
     IClubAccessStateDb,
     TransferMark,
 )
@@ -24,7 +26,7 @@ _TRANSFER_COLUMNS = """
 """
 
 # One fixed statement per mark: the column name is never built from the caller's input.
-_MARK_TRANSFER_QUERIES: dict[str, str] = {
+_MARK_TRANSFER_QUERIES: dict[TransferMark, str] = {
     "previous_notified_at": """
         UPDATE club_access_transfer SET previous_notified_at = :now
         WHERE attempt_key = :attempt_key AND previous_notified_at IS NULL
@@ -221,7 +223,8 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
         return self._to_transfer(row) if row else None
 
     async def insert_transfer(self, *, transfer: ClubTransferDTO) -> None:
-        # No conflict target: both the attempt key and the one-open-transfer index end in a clear error here.
+        # No conflict target: the attempt key and the one-open-transfer index both end in the same clear error.
+        # Note: any unique index added to this table later is swallowed by this DO NOTHING as well.
         query = """
                 INSERT INTO club_access_transfer (
                     attempt_key, booking_uid, from_user_uuid, expected_version, status, reason, to_user_uuid,
@@ -268,12 +271,12 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
         self,
         *,
         attempt_key: str,
-        status: str,
+        status: FinalTransferStatus,
         reason: str | None,
         to_user_uuid: str | None,
         result_version: int | None,
         now: datetime,
-    ) -> None:
+    ) -> bool:
         if status not in TRANSFER_FINAL_STATUSES:
             msg = (
                 f"Transfer cannot be finished with status {status!r}; final statuses: {sorted(TRANSFER_FINAL_STATUSES)}"
@@ -287,8 +290,9 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                     result_version = :result_version,
                     finished_at    = :now
                 WHERE attempt_key = :attempt_key AND status = 'open'
+                RETURNING 1 AS finished
                 """
-        await self.sql.execute(
+        row = await self.sql.execute_returning(
             query,
             {
                 "attempt_key": attempt_key,
@@ -299,6 +303,7 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 "now": _to_db(now),
             },
         )
+        return row is not None
 
     async def transfer_by_result(self, *, booking_uid: str, result_version: int) -> ClubTransferDTO | None:
         query = f"""
@@ -311,11 +316,10 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
         return self._to_transfer(row) if row else None
 
     async def mark_transfer(self, *, attempt_key: str, field: TransferMark, now: datetime) -> None:
-        query = _MARK_TRANSFER_QUERIES.get(field)
-        if query is None:
-            msg = f"Unknown transfer mark {field!r}; allowed: {sorted(_MARK_TRANSFER_QUERIES)}"
+        if field not in get_args(TransferMark):
+            msg = f"Unknown transfer mark {field!r}; allowed: {get_args(TransferMark)}"
             raise ValueError(msg)
-        await self.sql.execute(query, {"attempt_key": attempt_key, "now": _to_db(now)})
+        await self.sql.execute(_MARK_TRANSFER_QUERIES[field], {"attempt_key": attempt_key, "now": _to_db(now)})
 
     async def skip_stale_transfer(self, *, attempt_key: str) -> None:
         query = "UPDATE club_access_transfer SET skipped_stale = true WHERE attempt_key = :attempt_key"

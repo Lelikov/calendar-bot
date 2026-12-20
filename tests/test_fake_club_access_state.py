@@ -1,6 +1,7 @@
 """FakeClubAccessStateDb must behave like the SQL of ClubAccessStateDatabaseAdapter, or later tests lie."""
 
-from datetime import UTC, datetime, timedelta
+import asyncio
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -127,6 +128,16 @@ async def test_finish_transfer_never_overwrites_a_finished_one() -> None:
     )
 
 
+async def test_finish_transfer_reports_whether_it_finished() -> None:
+    db = FakeClubAccessStateDb()
+    await db.insert_transfer(transfer=_transfer())
+    kwargs = {"reason": None, "to_user_uuid": None, "result_version": None, "now": T0}
+
+    assert await db.finish_transfer(attempt_key="k1", status="refused", **kwargs) is True  # type: ignore[arg-type]
+    assert await db.finish_transfer(attempt_key="k1", status="cancelled", **kwargs) is False  # type: ignore[arg-type]
+    assert await db.finish_transfer(attempt_key="missing", status="refused", **kwargs) is False  # type: ignore[arg-type]
+
+
 async def test_finish_transfer_rejects_a_non_final_status() -> None:
     db = FakeClubAccessStateDb()
     await db.insert_transfer(transfer=_transfer())
@@ -134,7 +145,7 @@ async def test_finish_transfer_rejects_a_non_final_status() -> None:
     with pytest.raises(ValueError, match="final"):
         await db.finish_transfer(
             attempt_key="k1",
-            status="open",
+            status="open",  # type: ignore[arg-type]
             reason=None,
             to_user_uuid=None,
             result_version=None,
@@ -259,3 +270,77 @@ async def test_naive_datetime_is_a_programming_error() -> None:
 
     with pytest.raises(ValueError, match="timezone-aware"):
         await db.defer_reassign(booking_uid="b1", assignment_version=1, now=T0.replace(tzinfo=None))
+
+
+async def test_concurrent_inserts_leave_one_open_transfer_per_booking() -> None:
+    db = FakeClubAccessStateDb()
+
+    results = await asyncio.gather(
+        db.insert_transfer(transfer=_transfer(attempt_key="k1")),
+        db.insert_transfer(transfer=_transfer(attempt_key="k2")),
+        return_exceptions=True,
+    )
+
+    assert sorted(type(result).__name__ for result in results) == ["ClubTransferConflictError", "NoneType"]
+    assert len(db.transfers) == 1
+
+
+async def test_concurrent_inserts_with_one_key_keep_the_first() -> None:
+    db = FakeClubAccessStateDb()
+
+    results = await asyncio.gather(
+        db.insert_transfer(transfer=_transfer(booking_uid="b1")),
+        db.insert_transfer(transfer=_transfer(booking_uid="b2")),
+        return_exceptions=True,
+    )
+
+    assert sorted(type(result).__name__ for result in results) == ["ClubTransferConflictError", "NoneType"]
+    assert db.transfers["k1"].booking_uid == "b1"
+
+
+async def test_a_finished_transfer_coexists_with_a_new_open_one() -> None:
+    db = FakeClubAccessStateDb()
+    await db.insert_transfer(transfer=_transfer(attempt_key="k1", status="refused"))
+    await db.insert_transfer(transfer=_transfer(attempt_key="k2", status="reassigned"))
+    await db.insert_transfer(transfer=_transfer(attempt_key="k3"))
+
+    assert (await db.open_transfer_for_booking(booking_uid="b1")).attempt_key == "k3"  # type: ignore[union-attr]
+    assert len(db.transfers) == 3
+
+
+async def test_values_read_back_are_utc() -> None:
+    db = FakeClubAccessStateDb()
+    plus3 = datetime(2026, 1, 1, 15, tzinfo=timezone(timedelta(hours=3)))
+
+    await db.insert_transfer(transfer=_transfer(created_at=plus3, zoom_done_at=plus3))
+    await db.insert_booking_state(state=_booking(first_message_at=plus3, transfer_not_before=plus3))
+    await db.defer_reassign(booking_uid="b1", assignment_version=1, now=plus3)
+    await db.mark_transfer(attempt_key="k1", field="new_emailed_at", now=plus3)
+    await db.upsert_user(state=ClubUserStateDTO("u1", 1, "v", False, plus3))
+
+    transfer = db.transfers["k1"]
+    booking = (await db.booking_states(booking_uids=["b1"]))[0]
+    values = [
+        transfer.created_at,
+        transfer.zoom_done_at,
+        transfer.new_emailed_at,
+        booking.first_message_at,
+        booking.transfer_not_before,
+        (await db.pending_reassigns())[0].created_at,
+        (await db.users())[0].updated_at,
+    ]
+    assert all(value == T0 and value.tzinfo is UTC for value in values)  # type: ignore[union-attr]
+
+
+async def test_a_naive_value_in_an_optional_field_raises() -> None:
+    db = FakeClubAccessStateDb()
+    naive = T0.replace(tzinfo=None)
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await db.insert_transfer(transfer=_transfer(zoom_done_at=naive))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await db.insert_booking_state(state=_booking(transfer_not_before=naive))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await db.insert_booking_state(state=_booking(closed_at=naive))
+    assert db.transfers == {}
+    assert db.booking_rows == {}

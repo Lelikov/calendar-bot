@@ -1,7 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 
 if TYPE_CHECKING:
@@ -399,6 +399,10 @@ class ClubSnapshotDTO:
     items: list[ClubAccessDTO]
 
 
+ClubDecision = Literal["transfer", "keep"]
+ClubTransferStatus = Literal["open", "reassigned", "refused", "cancelled"]
+
+
 @dataclass(frozen=True, slots=True)
 class ClubUserStateDTO:
     booking_user_uuid: str
@@ -412,7 +416,7 @@ class ClubUserStateDTO:
 class ClubBookingStateDTO:
     booking_uid: str
     booking_user_uuid: str
-    decision: str
+    decision: ClubDecision
     first_message_at: datetime
     message_delivered: bool
     transfer_not_before: datetime | None = None
@@ -427,7 +431,7 @@ class ClubTransferDTO:
     booking_uid: str
     from_user_uuid: str
     expected_version: int
-    status: str
+    status: ClubTransferStatus
     created_at: datetime
     reason: str | None = None
     to_user_uuid: str | None = None

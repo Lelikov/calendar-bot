@@ -2,9 +2,9 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from app.adapters.club_access_state import ClubAccessStateDatabaseAdapter
+from app.adapters.club_access_state import _MARK_TRANSFER_QUERIES, ClubAccessStateDatabaseAdapter
 from app.dtos import ClubBookingStateDTO, ClubTransferDTO, ClubUserStateDTO
-from app.interfaces.club_access import ClubTransferConflictError
+from app.interfaces.club_access import TRANSFER_MARKS, ClubTransferConflictError
 from tests.fakes import FakeSqlExecutor
 
 
@@ -125,6 +125,7 @@ async def test_booking_states_filters_by_uids_and_maps_rows() -> None:
     result = await ClubAccessStateDatabaseAdapter(sql).booking_states(booking_uids=["b1", "b2"])
 
     assert result == [_booking(admin_alerts=("a1",))]
+    assert "= ANY(CAST(:booking_uids AS text[]))" in sql.fetch_all_calls[0][0]
     assert sql.fetch_all_calls[0][1] == {"booking_uids": ["b1", "b2"]}
 
 
@@ -231,6 +232,8 @@ async def test_insert_transfer_writes_all_columns() -> None:
 
     query, values = sql.execute_calls[0]
     assert "INSERT INTO club_access_transfer" in query
+    assert "ON CONFLICT DO NOTHING" in query
+    assert "RETURNING" in query
     assert values["attempt_key"] == "k1"
     assert values["created_at"] == NAIVE
     assert values["skipped_stale"] is False
@@ -244,7 +247,7 @@ async def test_insert_transfer_raises_on_conflict() -> None:
 
 
 async def test_finish_transfer_only_while_open() -> None:
-    sql = FakeSqlExecutor()
+    sql = FakeSqlExecutor(execute_returning_result={"finished": 1})
 
     await ClubAccessStateDatabaseAdapter(sql).finish_transfer(
         attempt_key="k1",
@@ -257,6 +260,8 @@ async def test_finish_transfer_only_while_open() -> None:
 
     query, values = sql.execute_calls[0]
     assert "status = 'open'" in query
+    assert "finished_at    = :now" in query
+    assert "RETURNING" in query
     assert values == {
         "attempt_key": "k1",
         "status": "reassigned",
@@ -267,13 +272,24 @@ async def test_finish_transfer_only_while_open() -> None:
     }
 
 
+async def test_finish_transfer_reports_whether_it_finished() -> None:
+    sql = FakeSqlExecutor(execute_returning_result={"finished": 1})
+    adapter = ClubAccessStateDatabaseAdapter(sql)
+    kwargs = {"attempt_key": "k1", "reason": None, "to_user_uuid": None, "result_version": None, "now": NOW}
+
+    assert await adapter.finish_transfer(status="refused", **kwargs) is True  # type: ignore[arg-type]
+
+    sql.execute_returning_result = None
+    assert await adapter.finish_transfer(status="refused", **kwargs) is False  # type: ignore[arg-type]
+
+
 async def test_finish_transfer_rejects_a_non_final_status() -> None:
     sql = FakeSqlExecutor()
 
     with pytest.raises(ValueError, match="final"):
         await ClubAccessStateDatabaseAdapter(sql).finish_transfer(
             attempt_key="k1",
-            status="open",
+            status="open",  # type: ignore[arg-type]
             reason=None,
             to_user_uuid=None,
             result_version=None,
@@ -289,6 +305,7 @@ async def test_transfer_by_result_selects_reassigned_with_that_version() -> None
 
     query, values = sql.fetch_one_calls[0]
     assert "status = 'reassigned'" in query
+    assert "result_version = :result_version" in query
     assert values == {"booking_uid": "b1", "result_version": 4}
     assert result is not None
     assert result.result_version == 4
@@ -344,6 +361,7 @@ async def test_pending_reassigns_maps_rows() -> None:
 
     result = await ClubAccessStateDatabaseAdapter(sql).pending_reassigns()
 
+    assert "FROM club_access_pending_reassign" in sql.fetch_all_calls[0][0]
     assert [(row.booking_uid, row.assignment_version, row.created_at) for row in result] == [("b1", 5, NOW)]
 
 
@@ -373,3 +391,7 @@ async def test_naive_datetime_is_a_programming_error() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         await ClubAccessStateDatabaseAdapter(sql).complete_transfer(attempt_key="k1", now=NAIVE)
     assert sql.execute_calls == []
+
+
+def test_every_transfer_mark_has_its_fixed_statement() -> None:
+    assert set(_MARK_TRANSFER_QUERIES) == TRANSFER_MARKS

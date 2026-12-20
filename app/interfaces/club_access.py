@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, get_args
 
 
 if TYPE_CHECKING:
@@ -16,7 +16,9 @@ if TYPE_CHECKING:
 
 
 TransferMark = Literal["previous_notified_at", "zoom_done_at", "new_notified_at", "new_emailed_at"]
-TRANSFER_FINAL_STATUSES = frozenset({"reassigned", "refused", "cancelled"})
+FinalTransferStatus = Literal["reassigned", "refused", "cancelled"]
+TRANSFER_FINAL_STATUSES = frozenset(get_args(FinalTransferStatus))
+TRANSFER_MARKS = frozenset(get_args(TransferMark))
 
 
 class ClubAccessError(Exception):
@@ -24,7 +26,10 @@ class ClubAccessError(Exception):
 
 
 class ClubTransferConflictError(Exception):
-    """A transfer was not stored: its attempt key exists or the booking already has an open transfer."""
+    """A transfer was not stored: an open transfer already exists for this booking.
+
+    Practically impossible: the attempt key repeats. Read `open_transfer_for_booking` to see which one it is.
+    """
 
 
 class IClubAccessClient(Protocol):
@@ -82,20 +87,28 @@ class IClubAccessStateDb(Protocol):
     async def open_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None: ...
 
     async def insert_transfer(self, *, transfer: ClubTransferDTO) -> None:
-        """Store the transfer; raise ClubTransferConflictError when the key exists or the booking has an open one."""
+        """Store the transfer.
+
+        ClubTransferConflictError means an open transfer already exists for this booking (or, practically
+        impossible, the key repeats); read `open_transfer_for_booking`.
+        """
         ...
 
     async def finish_transfer(
         self,
         *,
         attempt_key: str,
-        status: str,
+        status: FinalTransferStatus,
         reason: str | None,
         to_user_uuid: str | None,
         result_version: int | None,
         now: datetime,
-    ) -> None:
-        """Move an open transfer to a final status; a finished one is never overwritten."""
+    ) -> bool:
+        """Move an open transfer to a final status; a finished one is never overwritten.
+
+        True when this call made the move; False when the transfer was not open (finished by another path)
+        or does not exist, so the caller knows its outcome was not recorded.
+        """
         ...
 
     async def transfer_by_result(self, *, booking_uid: str, result_version: int) -> ClubTransferDTO | None:
