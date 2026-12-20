@@ -344,3 +344,46 @@ async def test_a_naive_value_in_an_optional_field_raises() -> None:
         await db.insert_booking_state(state=_booking(closed_at=naive))
     assert db.transfers == {}
     assert db.booking_rows == {}
+
+
+_FINISH = {"reason": None, "to_user_uuid": None, "result_version": None, "now": T0}
+
+# method, keyword arguments, what the step after the initial yield must do: finish or raise.
+_CHECK_THEN_WRITE_CASES = [
+    ("insert_booking_state", {"state": _booking(booking_uid="new")}, StopIteration),
+    ("add_admin_alert", {"booking_uid": "b1", "booking_user_uuid": "u1", "alert": "a"}, StopIteration),
+    ("close_booking_state", {"booking_uid": "b1", "booking_user_uuid": "u1", "reason": "r", "now": T0}, StopIteration),
+    ("insert_transfer", {"transfer": _transfer(attempt_key="k2", booking_uid="empty")}, StopIteration),
+    ("insert_transfer", {"transfer": _transfer(attempt_key="k2", booking_uid="b1")}, ClubTransferConflictError),
+    ("finish_transfer", {"attempt_key": "k1", "status": "refused", **_FINISH}, StopIteration),
+    ("mark_transfer", {"attempt_key": "k1", "field": "zoom_done_at", "now": T0}, StopIteration),
+    ("skip_stale_transfer", {"attempt_key": "k1"}, StopIteration),
+    ("defer_reassign", {"booking_uid": "b1", "assignment_version": 2, "now": T0}, StopIteration),
+    ("clear_pending_reassign", {"booking_uid": "b1", "processed_version": 1}, StopIteration),
+    ("complete_transfer", {"attempt_key": "k1", "now": T0}, StopIteration),
+]
+
+
+@pytest.mark.parametrize(("method", "kwargs", "outcome"), _CHECK_THEN_WRITE_CASES)
+async def test_fake_methods_do_not_suspend_between_check_and_write(
+    method: str,
+    kwargs: dict,
+    outcome: type[BaseException],
+) -> None:
+    """A method may yield once at its start; after that it must run to the end, as one database statement does.
+
+    Driven by hand: the first send reaches the initial yield, the second must finish (or raise) without
+    suspending again. Another task could otherwise slip in between a check and its write.
+    """
+    db = FakeClubAccessStateDb()
+    await db.insert_booking_state(state=_booking())
+    await db.insert_transfer(transfer=_transfer())
+    await db.defer_reassign(booking_uid="b1", assignment_version=1, now=T0)
+    coro = getattr(db, method)(**kwargs)
+
+    try:
+        coro.send(None)
+        with pytest.raises(outcome):
+            coro.send(None)
+    finally:
+        coro.close()

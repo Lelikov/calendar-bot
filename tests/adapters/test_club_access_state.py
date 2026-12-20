@@ -362,6 +362,7 @@ async def test_pending_reassigns_maps_rows() -> None:
     result = await ClubAccessStateDatabaseAdapter(sql).pending_reassigns()
 
     assert "FROM club_access_pending_reassign" in sql.fetch_all_calls[0][0]
+    assert "ORDER BY created_at" in sql.fetch_all_calls[0][0]
     assert [(row.booking_uid, row.assignment_version, row.created_at) for row in result] == [("b1", 5, NOW)]
 
 
