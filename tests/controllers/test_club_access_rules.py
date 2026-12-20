@@ -117,6 +117,23 @@ def test_transfer_due_follows_a_later_not_before() -> None:
     assert transfer_due(start=S, now=not_before, transfer_not_before=not_before, timings=TIMINGS) == "due"
 
 
+def test_transfer_due_with_a_not_before_later_than_the_deadline_is_never_due() -> None:
+    not_before = S - 23 * H
+    results = {
+        transfer_due(start=S, now=now, transfer_not_before=not_before, timings=TIMINGS)
+        for now in (S - 25 * H, S - 24 * H - timedelta(seconds=1), S - 24 * H, S - 23 * H - timedelta(seconds=1))
+    }
+
+    assert (
+        transfer_due(start=S, now=S - 24 * H - timedelta(seconds=1), transfer_not_before=not_before, timings=TIMINGS)
+        == "early"
+    )
+    assert transfer_due(start=S, now=S - 24 * H, transfer_not_before=not_before, timings=TIMINGS) == "early"
+    assert transfer_due(start=S, now=not_before, transfer_not_before=not_before, timings=TIMINGS) == "late"
+    assert transfer_due(start=S, now=S + H, transfer_not_before=not_before, timings=TIMINGS) == "late"
+    assert "due" not in results
+
+
 # unpaid_reason
 
 
@@ -237,6 +254,13 @@ def test_meeting_that_starts_in_paid_time_and_is_not_running_does_not_block() ->
 
 def test_no_meetings_and_a_freeze_may_lock() -> None:
     assert _lock_at(S, _access(freeze=(S - H, S + H))) is True
+
+
+def test_future_grace_without_meetings_does_not_lock() -> None:
+    access = _access(unpaid_from=S - H, grace_until=S + H)
+
+    assert _lock_at(S, access) is False
+    assert _lock_at(S + H, access) is True
 
 
 def test_paid_access_never_locks() -> None:

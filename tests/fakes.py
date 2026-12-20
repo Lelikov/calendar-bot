@@ -7,6 +7,7 @@ from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
+from app.adapters.booking_reassign_client import ALLOWED_OUTCOMES, check_attempt_key, check_expected_start
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
     AttendeeBookingDTO,
@@ -975,15 +976,18 @@ class FakeBookingReassignClient(IBookingReassignClient):
         self._cancels: dict[str, list[ReassignAnswer]] = {}
 
     def script_reassign(self, *answers: ReassignAnswer, key: str | None = None) -> None:
+        self._check_scripted("reassign", answers)
         if key is None:
             self._reassign_queue.extend(answers)
             return
         self._reassign_by_key.setdefault(key, []).extend(answers)
 
     def set_result(self, key: str, *answers: ReassignAnswer) -> None:
+        self._check_scripted("result", answers)
         self._results[key] = list(answers)
 
     def set_cancel(self, key: str, *answers: ReassignAnswer) -> None:
+        self._check_scripted("cancel", answers)
         self._cancels[key] = list(answers)
 
     async def reassign(
@@ -996,6 +1000,8 @@ class FakeBookingReassignClient(IBookingReassignClient):
         attempt_key: str,
     ) -> ReassignOutcomeDTO:
         await asyncio.sleep(0)
+        check_expected_start(expected_start)
+        check_attempt_key(attempt_key, booking_uid=booking_uid)
         self.calls.append(
             ReassignCall(
                 method="reassign",
@@ -1008,20 +1014,30 @@ class FakeBookingReassignClient(IBookingReassignClient):
                 },
             ),
         )
-        keyed = self._reassign_by_key.get(attempt_key)
-        queue = keyed if keyed else self._reassign_queue
+        # A key with its own script never falls back to the call-order queue, even when it ran out.
+        queue = self._reassign_by_key.get(attempt_key, self._reassign_queue)
         assert queue, f"reassign for {attempt_key} is not scripted"
         return self._answer(queue.pop(0))
 
     async def result(self, *, attempt_key: str) -> ReassignOutcomeDTO:
         await asyncio.sleep(0)
+        check_attempt_key(attempt_key)
         self.calls.append(ReassignCall(method="result", arguments={"attempt_key": attempt_key}))
         return self._answer(self._sticky(self._results, attempt_key, "result"))
 
     async def cancel(self, *, attempt_key: str) -> ReassignOutcomeDTO:
         await asyncio.sleep(0)
+        check_attempt_key(attempt_key)
         self.calls.append(ReassignCall(method="cancel", arguments={"attempt_key": attempt_key}))
         return self._answer(self._sticky(self._cancels, attempt_key, "cancel"))
+
+    @staticmethod
+    def _check_scripted(method: str, answers: tuple[ReassignAnswer, ...]) -> None:
+        for answer in answers:
+            if isinstance(answer, Exception):
+                continue
+            allowed = ALLOWED_OUTCOMES[method]
+            assert answer.outcome in allowed, f"the booking system never answers {answer.outcome} to {method}"
 
     @staticmethod
     def _sticky(answers: dict[str, list[ReassignAnswer]], key: str, method: str) -> ReassignAnswer:

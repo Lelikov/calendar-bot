@@ -6,7 +6,7 @@ from urllib.parse import quote
 import httpx
 import structlog
 
-from app.dtos import ReassignOutcomeDTO, ReassignOutcomeName
+from app.dtos import REASSIGN_OUTCOMES, REASSIGN_REASONS, ReassignOutcomeDTO, ReassignOutcomeName
 from app.interfaces.club_access import BookingReassignError, IBookingReassignClient
 from app.settings import Settings
 
@@ -14,22 +14,28 @@ from app.settings import Settings
 logger = structlog.get_logger(__name__)
 
 REASSIGN_PATH = "/api/club-access/reassign"
-OUTCOMES = frozenset({"reassigned", "refused", "cancelled", "in_progress", "unknown"})
-REASONS = frozenset({"no_candidate", "booking_changed", "too_late", "not_permitted", "commercial"})
 CANCEL_OUTCOMES = frozenset({"reassigned", "refused", "cancelled"})
+# Outcomes the booking system can really answer to each method; the fake obeys the same table.
+ALLOWED_OUTCOMES = {
+    "reassign": REASSIGN_OUTCOMES - {"unknown"},
+    "result": REASSIGN_OUTCOMES,
+    "cancel": CANCEL_OUTCOMES,
+}
 MAX_ATTEMPT_KEY_LENGTH = 200
 
 
-def _fail(message: str, *, cause: Exception | None = None) -> BookingReassignError:
+def _fail(message: str, *, cause: Exception | None = None, booking_uid: str | None = None) -> BookingReassignError:
     # Field names and reasons only: response bodies and the token never reach the log.
+    if booking_uid is not None:
+        message = f"{message} (booking {booking_uid})"
     logger.warning(message)
     error = BookingReassignError(message)
     error.__cause__ = cause
     return error
 
 
-def _malformed(*, field: str, reason: str) -> BookingReassignError:
-    return _fail(f"Booking reassign answer is malformed: field {field}, {reason}")
+def _malformed(*, field: str, reason: str, booking_uid: str | None = None) -> BookingReassignError:
+    return _fail(f"Booking reassign answer is malformed: field {field}, {reason}", booking_uid=booking_uid)
 
 
 def _optional_string(data: dict[str, Any], *, field: str) -> str | None:
@@ -50,35 +56,52 @@ def _optional_int(data: dict[str, Any], *, field: str) -> int | None:
     return value
 
 
-def _parse_outcome(data: object) -> ReassignOutcomeDTO:
+def _parse_outcome(data: object, *, booking_uid: str | None = None) -> ReassignOutcomeDTO:
     if not isinstance(data, dict):
-        raise _malformed(field="body", reason="not an object")
+        raise _malformed(field="body", reason="not an object", booking_uid=booking_uid)
     outcome = data.get("outcome")
-    if not isinstance(outcome, str) or outcome not in OUTCOMES:
-        raise _malformed(field="outcome", reason="missing or unknown")
+    if not isinstance(outcome, str) or outcome not in REASSIGN_OUTCOMES:
+        raise _malformed(field="outcome", reason="missing or unknown", booking_uid=booking_uid)
     reason = data.get("reason")
-    if reason is not None and (not isinstance(reason, str) or reason not in REASONS):
-        raise _malformed(field="reason", reason="unknown")
+    if reason is not None and (not isinstance(reason, str) or reason not in REASSIGN_REASONS):
+        raise _malformed(field="reason", reason="unknown", booking_uid=booking_uid)
     from_user_uuid = _optional_string(data, field="fromUserUuid")
     to_user_uuid = _optional_string(data, field="toUserUuid")
     assignment_version = _optional_int(data, field="assignmentVersion")
     if outcome == "reassigned" and not to_user_uuid:
-        raise _malformed(field="toUserUuid", reason="missing for a reassigned outcome")
+        raise _malformed(field="toUserUuid", reason="missing for a reassigned outcome", booking_uid=booking_uid)
     if outcome == "reassigned" and assignment_version is None:
-        raise _malformed(field="assignmentVersion", reason="missing for a reassigned outcome")
-    return ReassignOutcomeDTO(
-        outcome=cast("ReassignOutcomeName", outcome),
-        reason=reason,
-        from_user_uuid=from_user_uuid,
-        to_user_uuid=to_user_uuid,
-        assignment_version=assignment_version,
-    )
+        raise _malformed(field="assignmentVersion", reason="missing for a reassigned outcome", booking_uid=booking_uid)
+    try:
+        return ReassignOutcomeDTO(
+            outcome=cast("ReassignOutcomeName", outcome),
+            reason=reason,
+            from_user_uuid=from_user_uuid,
+            to_user_uuid=to_user_uuid,
+            assignment_version=assignment_version,
+        )
+    except ValueError as error:
+        raise _fail(
+            "Booking reassign answer is malformed: inconsistent fields",
+            cause=error,
+            booking_uid=booking_uid,
+        ) from error
 
 
-def _check_attempt_key(attempt_key: str) -> str:
-    if not attempt_key or len(attempt_key) > MAX_ATTEMPT_KEY_LENGTH or "/" in attempt_key:
-        raise _fail("Booking reassign attempt key is empty, too long or contains a slash")
+def check_attempt_key(attempt_key: str, *, booking_uid: str | None = None) -> str:
+    """Return the percent-encoded key; refuse one that is not URL-safe. The real client and the fake share it."""
+    if not attempt_key or len(attempt_key) > MAX_ATTEMPT_KEY_LENGTH or "/" in attempt_key or attempt_key in {".", ".."}:
+        raise _fail(
+            "Booking reassign attempt key is empty, too long, a dot segment or contains a slash",
+            booking_uid=booking_uid,
+        )
     return quote(attempt_key, safe="")
+
+
+def check_expected_start(expected_start: datetime) -> None:
+    if expected_start.tzinfo is None:
+        msg = "expected_start must be timezone-aware"
+        raise ValueError(msg)
 
 
 class BookingReassignClient(IBookingReassignClient):
@@ -95,10 +118,8 @@ class BookingReassignClient(IBookingReassignClient):
         expected_version: int,
         attempt_key: str,
     ) -> ReassignOutcomeDTO:
-        if expected_start.tzinfo is None:
-            msg = "expected_start must be timezone-aware"
-            raise ValueError(msg)
-        _check_attempt_key(attempt_key)
+        check_expected_start(expected_start)
+        check_attempt_key(attempt_key, booking_uid=booking_uid)
         body = {
             "bookingUid": booking_uid,
             "expectedHostUuid": expected_host_uuid,
@@ -106,28 +127,41 @@ class BookingReassignClient(IBookingReassignClient):
             "expectedAssignmentVersion": expected_version,
             "attemptKey": attempt_key,
         }
-        outcome = _parse_outcome(await self._request(method="POST", path=REASSIGN_PATH, body=body))
-        if outcome.outcome == "unknown":
-            raise _malformed(field="outcome", reason="unknown is not an answer to reassign")
+        answer = await self._request(method="POST", path=REASSIGN_PATH, body=body, booking_uid=booking_uid)
+        outcome = _parse_outcome(answer, booking_uid=booking_uid)
+        if outcome.outcome not in ALLOWED_OUTCOMES["reassign"]:
+            raise _malformed(
+                field="outcome",
+                reason=f"{outcome.outcome} is not an answer to reassign",
+                booking_uid=booking_uid,
+            )
         return outcome
 
     async def result(self, *, attempt_key: str) -> ReassignOutcomeDTO:
-        encoded = _check_attempt_key(attempt_key)
+        encoded = check_attempt_key(attempt_key)
         return _parse_outcome(await self._request(method="GET", path=f"{REASSIGN_PATH}/{encoded}"))
 
     async def cancel(self, *, attempt_key: str) -> ReassignOutcomeDTO:
-        encoded = _check_attempt_key(attempt_key)
+        encoded = check_attempt_key(attempt_key)
         outcome = _parse_outcome(await self._request(method="POST", path=f"{REASSIGN_PATH}/{encoded}/cancel"))
-        if outcome.outcome not in CANCEL_OUTCOMES:
+        if outcome.outcome not in ALLOWED_OUTCOMES["cancel"]:
             raise _malformed(field="outcome", reason=f"{outcome.outcome} is not an answer to cancel")
         return outcome
 
-    async def _request(self, *, method: str, path: str, body: dict[str, Any] | None = None) -> object:
+    async def _request(
+        self,
+        *,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        booking_uid: str | None = None,
+    ) -> object:
         secret = self.settings.booking_service_token
         token = secret.get_secret_value().strip() if secret is not None else ""
         base_url = self.settings.booking_service_url.strip().rstrip("/")
-        if not base_url or not token:
-            raise _fail("Booking service URL or token is not set")
+        if not base_url or not token or not token.isascii():
+            # A token that cannot go into a header counts as not set; its value is never logged.
+            raise _fail("Booking service URL or token is not set", booking_uid=booking_uid)
         try:
             async with httpx.AsyncClient(
                 timeout=self.settings.club_access_timeout_seconds,
@@ -140,10 +174,18 @@ class BookingReassignClient(IBookingReassignClient):
                     json=body,
                 )
         except (httpx.HTTPError, httpx.InvalidURL) as error:
-            raise _fail(f"Booking reassign request failed: {type(error).__name__}", cause=error) from error
+            raise _fail(
+                f"Booking reassign request failed: {type(error).__name__}",
+                cause=error,
+                booking_uid=booking_uid,
+            ) from error
         if response.status_code != HTTPStatus.OK:
-            raise _fail(f"Booking reassign answered HTTP {response.status_code}")
+            raise _fail(f"Booking reassign answered HTTP {response.status_code}", booking_uid=booking_uid)
         try:
             return response.json()
         except ValueError as error:
-            raise _fail("Booking reassign answer is malformed: field body, non-JSON", cause=error) from error
+            raise _fail(
+                "Booking reassign answer is malformed: field body, non-JSON",
+                cause=error,
+                booking_uid=booking_uid,
+            ) from error

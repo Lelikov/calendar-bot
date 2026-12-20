@@ -78,6 +78,7 @@ def transfer_due(
     transfer_not_before: datetime,
     timings: ClubTimings,
 ) -> Literal["early", "due", "late"]:
+    """Early before `transfer_not_before`, late from `start - deadline`, due in between; early wins over late."""
     _require_aware(start, now, transfer_not_before)
     if now < transfer_not_before:
         return "early"
@@ -87,6 +88,7 @@ def transfer_due(
 
 
 def unpaid_now(*, now: datetime, access: ClubAccessDTO) -> bool:
+    """Tell whether a freeze is on, or `now` is at or after the later of `unpaid_from` and `grace_until`."""
     _require_aware(now)
     _require_aware_access(access)
     return _in_freeze(moment=now, access=access) or _is_unpaid(moment=now, access=access)

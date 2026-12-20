@@ -15,6 +15,8 @@ METHODS = ["reassign", "result", "cancel"]
 
 
 def _outcome(name: str = "reassigned") -> ReassignOutcomeDTO:
+    if name == "reassigned":
+        return ReassignOutcomeDTO(outcome="reassigned", to_user_uuid="h2", assignment_version=4)
     return ReassignOutcomeDTO(outcome=name)  # type: ignore[arg-type]
 
 
@@ -107,3 +109,66 @@ async def test_result_can_raise_and_other_keys_stay_unscripted() -> None:
         await fake.result(attempt_key="k1")
     with pytest.raises(AssertionError):
         await fake.result(attempt_key="k2")
+
+
+async def test_exhausted_per_key_script_fails_instead_of_using_the_call_order_queue() -> None:
+    fake = FakeBookingReassignClient()
+    fake.script_reassign(_outcome("cancelled"))
+    fake.script_reassign(_outcome("refused"), key="k2")
+
+    assert (await _reassign(fake, "k2")).outcome == "refused"
+    with pytest.raises(AssertionError):
+        await _reassign(fake, "k2")
+    assert (await _reassign(fake, "k1")).outcome == "cancelled"
+
+
+def test_scripting_an_answer_the_client_never_returns_fails_at_scripting_time() -> None:
+    fake = FakeBookingReassignClient()
+
+    with pytest.raises(AssertionError, match="unknown to reassign"):
+        fake.script_reassign(_outcome("unknown"))
+    with pytest.raises(AssertionError, match="unknown to reassign"):
+        fake.script_reassign(_outcome("unknown"), key="k1")
+    with pytest.raises(AssertionError, match="unknown to cancel"):
+        fake.set_cancel("k1", _outcome("unknown"))
+    with pytest.raises(AssertionError, match="in_progress to cancel"):
+        fake.set_cancel("k1", _outcome("in_progress"))
+    fake.script_reassign(_outcome("in_progress"), BookingReassignError("x"))
+    fake.set_result("k1", _outcome("unknown"), _outcome("in_progress"))
+    fake.set_cancel("k1", _outcome("reassigned"), _outcome("refused"), BookingReassignError("x"))
+
+
+def test_a_reassigned_answer_without_a_target_cannot_even_be_built() -> None:
+    with pytest.raises(ValueError, match="to_user_uuid"):
+        ReassignOutcomeDTO(outcome="reassigned", assignment_version=1)
+
+
+@pytest.mark.parametrize("key", ["", "a" * 201, "a/b", ".", ".."])
+async def test_bad_keys_are_refused_like_the_real_client(key: str) -> None:
+    fake = FakeBookingReassignClient()
+    fake.script_reassign(_outcome("refused"))
+    fake.set_result(key, _outcome("refused"))
+    fake.set_cancel(key, _outcome("cancelled"))
+
+    with pytest.raises(BookingReassignError):
+        await _reassign(fake, key)
+    with pytest.raises(BookingReassignError):
+        await fake.result(attempt_key=key)
+    with pytest.raises(BookingReassignError):
+        await fake.cancel(attempt_key=key)
+    assert fake.calls == []
+
+
+async def test_naive_expected_start_is_a_value_error() -> None:
+    fake = FakeBookingReassignClient()
+    fake.script_reassign(_outcome("refused"))
+
+    with pytest.raises(ValueError, match="aware"):
+        await fake.reassign(
+            booking_uid="b1",
+            expected_host_uuid="h1",
+            expected_start=datetime(2027, 2, 1, 12),  # noqa: DTZ001
+            expected_version=3,
+            attempt_key="k1",
+        )
+    assert fake.calls == []

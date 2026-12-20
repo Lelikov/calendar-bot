@@ -472,16 +472,36 @@ class PendingReassignDTO:
 
 
 ReassignOutcomeName = Literal["reassigned", "refused", "cancelled", "in_progress", "unknown"]
+REASSIGN_OUTCOMES = frozenset({"reassigned", "refused", "cancelled", "in_progress", "unknown"})
 REASSIGN_FINAL_OUTCOMES = frozenset({"reassigned", "refused", "cancelled"})
+REASSIGN_REASONS = frozenset({"no_candidate", "booking_changed", "too_late", "not_permitted", "commercial"})
 
 
 @dataclass(frozen=True, slots=True)
 class ReassignOutcomeDTO:
+    """Outcome of a hand-over attempt; an impossible combination raises ValueError."""
+
     outcome: ReassignOutcomeName
     reason: str | None = None
     from_user_uuid: str | None = None
     to_user_uuid: str | None = None
     assignment_version: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.outcome not in REASSIGN_OUTCOMES:
+            msg = "unknown reassign outcome"
+            raise ValueError(msg)
+        if self.reason is not None and self.reason not in REASSIGN_REASONS:
+            msg = "unknown reassign reason"
+            raise ValueError(msg)
+        if self.outcome != "reassigned":
+            return
+        if not isinstance(self.to_user_uuid, str) or not self.to_user_uuid:
+            msg = "a reassigned outcome needs a non-empty to_user_uuid"
+            raise ValueError(msg)
+        if isinstance(self.assignment_version, bool) or not isinstance(self.assignment_version, int):
+            msg = "a reassigned outcome needs an integer assignment_version"
+            raise ValueError(msg)  # noqa: TRY004
 
     @property
     def final(self) -> bool:

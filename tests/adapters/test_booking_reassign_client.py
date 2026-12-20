@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 import pytest
 
+import app.adapters.booking_reassign_client as module
 from app.adapters.booking_reassign_client import BookingReassignClient
 from app.dtos import ReassignOutcomeDTO
 from app.interfaces.club_access import BookingReassignError
@@ -246,6 +247,7 @@ async def test_transport_failure_is_an_error_with_cause(error: Exception) -> Non
         {"booking_service_url": "   "},
         {"booking_service_token": None},
         {"booking_service_token": "   "},
+        {"booking_service_token": "tokén-secret"},
     ],
 )
 async def test_unconfigured_fails_without_a_request(settings: dict[str, Any]) -> None:
@@ -266,7 +268,7 @@ async def test_unconfigured_fails_without_a_request(settings: dict[str, Any]) ->
     assert calls == []
 
 
-@pytest.mark.parametrize("key", ["", "a" * 201, "a/b", "booking-1:/x"])
+@pytest.mark.parametrize("key", ["", "a" * 201, "a/b", "booking-1:/x", ".", ".."])
 async def test_bad_attempt_key_fails_without_a_request(key: str) -> None:
     calls: list[httpx.Request] = []
 
@@ -334,3 +336,56 @@ async def test_secrets_and_bodies_are_not_logged(capsys: pytest.CaptureFixture[s
     output = capsys.readouterr()
     assert "svc-secret" not in output.out + output.err
     assert "body-secret-text" not in output.out + output.err
+
+
+async def test_non_ascii_token_is_unconfigured_and_not_logged(capsys: pytest.CaptureFixture[str]) -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json=_body())
+
+    with pytest.raises(BookingReassignError) as caught:
+        await _reassign(_client(handler, booking_service_token="tokén-secret"))  # noqa: S106
+
+    assert calls == []
+    output = capsys.readouterr()
+    assert "tokén-secret" not in str(caught.value) + output.out + output.err
+
+
+async def test_dto_invariant_violation_never_leaks_as_a_bare_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(**_: Any) -> ReassignOutcomeDTO:
+        raise ValueError("invariant")
+
+    monkeypatch.setattr(module, "ReassignOutcomeDTO", broken)
+
+    with pytest.raises(BookingReassignError) as caught:
+        await _reassign(_client(_answer(_body())))
+
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"outcome": "bogus"},
+        {"outcome": "refused", "reason": "other"},
+        {"outcome": "reassigned"},
+        {"outcome": "reassigned", "to_user_uuid": "", "assignment_version": 1},
+        {"outcome": "reassigned", "to_user_uuid": "h", "assignment_version": True},
+        {"outcome": "reassigned", "to_user_uuid": "h"},
+    ],
+)
+def test_dto_rejects_impossible_answers(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="reassign"):
+        ReassignOutcomeDTO(**kwargs)
+
+
+async def test_failures_of_reassign_name_the_booking_but_not_the_token(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(BookingReassignError) as caught:
+        await _reassign(_client(_answer({"detail": "x"}, 500)))
+
+    assert "booking-1" in str(caught.value)
+    output = capsys.readouterr()
+    assert "booking-1" in output.out + output.err
+    assert "svc-secret" not in output.out + output.err
