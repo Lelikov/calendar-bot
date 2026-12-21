@@ -184,6 +184,45 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
         )
         return row is not None
 
+    async def reopen_booking_state(self, *, state: ClubBookingStateDTO, reasons: tuple[str, ...]) -> bool:
+        query = """
+                UPDATE club_access_booking
+                SET decision            = :decision,
+                    transfer_not_before = :transfer_not_before,
+                    first_message_at    = :first_message_at,
+                    message_delivered   = :message_delivered,
+                    admin_alerts        = '{}',
+                    closed_at           = NULL,
+                    closed_reason       = NULL
+                WHERE booking_uid = :booking_uid
+                  AND booking_user_uuid = :booking_user_uuid
+                  AND closed_at IS NOT NULL
+                  AND closed_reason = ANY(CAST(:reasons AS text[]))
+                RETURNING 1 AS reopened
+                """
+        row = await self.sql.execute_returning(
+            query,
+            {
+                "booking_uid": state.booking_uid,
+                "booking_user_uuid": state.booking_user_uuid,
+                "decision": state.decision,
+                "transfer_not_before": _to_db_or_none(state.transfer_not_before),
+                "first_message_at": _to_db(state.first_message_at),
+                "message_delivered": state.message_delivered,
+                "reasons": list(reasons),
+            },
+        )
+        return row is not None
+
+    async def recent_booking_states(self, *, since: datetime) -> list[ClubBookingStateDTO]:
+        query = f"""
+                SELECT {_BOOKING_COLUMNS} FROM club_access_booking
+                WHERE first_message_at >= :since OR closed_at >= :since
+                ORDER BY first_message_at, booking_uid, booking_user_uuid
+                """  # noqa: S608
+        rows = await self.sql.fetch_all(query, {"since": _to_db(since)})
+        return [self._to_booking(row) for row in rows]
+
     async def add_admin_alert(self, *, booking_uid: str, booking_user_uuid: str, alert: str) -> bool:
         query = """
                 UPDATE club_access_booking
@@ -323,6 +362,16 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
             },
         )
         return row is not None
+
+    async def latest_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None:
+        query = f"""
+                SELECT {_TRANSFER_COLUMNS} FROM club_access_transfer
+                WHERE booking_uid = :booking_uid
+                ORDER BY created_at DESC, attempt_key DESC
+                LIMIT 1
+                """  # noqa: S608
+        row = await self.sql.fetch_one(query, {"booking_uid": booking_uid})
+        return self._to_transfer(row) if row else None
 
     async def transfer_by_key(self, *, attempt_key: str) -> ClubTransferDTO | None:
         query = f"SELECT {_TRANSFER_COLUMNS} FROM club_access_transfer WHERE attempt_key = :attempt_key"  # noqa: S608

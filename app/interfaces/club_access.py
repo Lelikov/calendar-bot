@@ -102,6 +102,17 @@ class IClubAccessStateDb(Protocol):
         """Store the row; False when it exists already, closed or not."""
         ...
 
+    async def reopen_booking_state(self, *, state: ClubBookingStateDTO, reasons: tuple[str, ...]) -> bool:
+        """Reopen a closed row whose closed_reason is one of `reasons` with the new decision; clears admin_alerts.
+
+        One conditional statement; False when the row is open, missing or was closed for another reason.
+        """
+        ...
+
+    async def recent_booking_states(self, *, since: datetime) -> list[ClubBookingStateDTO]:
+        """Rows (open or closed) whose first message or closing is not older than `since`."""
+        ...
+
     async def add_admin_alert(self, *, booking_uid: str, booking_user_uuid: str, alert: str) -> bool:
         """Append the alert unless it is there; False when it was there or the row does not exist."""
         ...
@@ -146,6 +157,10 @@ class IClubAccessStateDb(Protocol):
         True when this call made the move; False when the transfer was not open (finished by another path)
         or does not exist, so the caller knows its outcome was not recorded.
         """
+        ...
+
+    async def latest_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None:
+        """Return the newest transfer of the booking in any status."""
         ...
 
     async def transfer_by_key(self, *, attempt_key: str) -> ClubTransferDTO | None:

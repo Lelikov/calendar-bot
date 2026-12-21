@@ -11,6 +11,7 @@ from app.controllers.meet_notification_state import (
     meeting_link_room,
     meeting_link_ttl_seconds,
 )
+from app.controllers.meeting import ACCEPTED_BOOKING_STATUS
 from app.dtos import BookingDTO, BookingEventDTO, MeetingLinksDTO, TriggerEvent, UserDTO
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
@@ -229,8 +230,12 @@ class BookingController:
         """Stand for the club transfer flow: True when the webhook belongs to a transfer and was fully handled there."""
         return False
 
-    async def handle_reassigned_for_current(self, *, booking_uid: str) -> None:
+    async def handle_reassigned_for_current(self, *, booking_uid: str) -> bool:
         """Handle the ordinary reassignment: Zoom and the link go to whoever holds the booking under the lock.
+
+        Returns True when the Zoom step succeeded or there was nothing to move (booking gone, not accepted, held by
+        the service user); False when the Zoom step failed or gave no link for an accepted booking. The webhook
+        handler ignores the value; the club step keeps a deferred reassignment until it is True.
 
         The webhook says only that the booking changed hands. The earlier read tells whom to tell "you no longer hold
         it"; everything else comes from the booking read under the lock, so a reassignment that lands in between
@@ -239,7 +244,7 @@ class BookingController:
         booking = await self.db.get_booking(booking_uid)
         if booking is None:
             logger.warning("Booking not found while handling reassignment")
-            return
+            return True
         try:
             meeting_url, current = await self.meeting_controller.reassign_organizer(booking=booking)
         except Exception:
@@ -247,16 +252,17 @@ class BookingController:
             meeting_url, current = None, booking
         if current.user is None:
             logger.error("Reassigned booking has no organizer, nobody is notified")
-            return
+            return True
         if self._is_service_user(current.user.id):
             logger.info("Booking is held by the service user, nobody is notified")
-            return
+            return True
         await self._notify_previous_organizer(
             previous_id=booking.reassign_by_id,
             version=booking.assignment_version,
             current=current,
         )
         await self._notify_new_organizer(current=current, meeting_url=meeting_url)
+        return meeting_url is not None or current.status != ACCEPTED_BOOKING_STATUS
 
     def _is_service_user(self, user_id: int | None) -> bool:
         return user_id is not None and user_id == self.settings.booking_service_user_id

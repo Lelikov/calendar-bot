@@ -414,3 +414,52 @@ async def test_fake_methods_do_not_suspend_between_check_and_write(
             coro.send(None)
     finally:
         coro.close()
+
+
+async def test_reopen_booking_state_reopens_only_for_the_listed_reasons() -> None:
+    db = FakeClubAccessStateDb()
+    await db.insert_booking_state(state=_booking(decision="transfer", transfer_not_before=T1, admin_alerts=("late",)))
+    fresh = _booking(decision="keep", first_message_at=T1, message_delivered=False)
+    assert await db.reopen_booking_state(state=fresh, reasons=("paid",)) is False  # open rows are not reopened
+
+    await db.close_booking_state(booking_uid="b1", booking_user_uuid="u1", reason="transferred", now=T1)
+    assert await db.reopen_booking_state(state=fresh, reasons=("paid", "switch_off")) is False
+
+    db2 = FakeClubAccessStateDb()
+    await db2.insert_booking_state(state=_booking(decision="transfer", transfer_not_before=T1, admin_alerts=("late",)))
+    await db2.close_booking_state(booking_uid="b1", booking_user_uuid="u1", reason="paid", now=T1)
+    assert await db2.reopen_booking_state(state=fresh, reasons=("paid", "switch_off")) is True
+    row = db2.booking_rows[("b1", "u1")]
+    assert (row.decision, row.closed_at, row.closed_reason, row.admin_alerts) == ("keep", None, None, ())
+    assert (row.first_message_at, row.message_delivered, row.transfer_not_before) == (T1, False, None)
+
+
+async def test_recent_booking_states_covers_first_message_and_closing() -> None:
+    db = FakeClubAccessStateDb()
+    old = T0 - timedelta(days=5)
+    await db.insert_booking_state(state=_booking(booking_uid="old", first_message_at=old))
+    await db.insert_booking_state(state=_booking(booking_uid="closed", first_message_at=old))
+    await db.close_booking_state(booking_uid="closed", booking_user_uuid="u1", reason="paid", now=T0)
+    await db.insert_booking_state(state=_booking(booking_uid="new", first_message_at=T0))
+
+    rows = await db.recent_booking_states(since=T0 - timedelta(hours=1))
+
+    assert sorted(row.booking_uid for row in rows) == ["closed", "new"]
+
+
+async def test_latest_transfer_for_booking_is_the_newest_in_any_status() -> None:
+    db = FakeClubAccessStateDb()
+    assert await db.latest_transfer_for_booking(booking_uid="b1") is None
+    await db.insert_transfer(transfer=_transfer(attempt_key="k1", created_at=T0))
+    await db.finish_transfer(
+        attempt_key="k1",
+        status="refused",
+        reason="no_candidate",
+        to_user_uuid=None,
+        result_version=None,
+        now=T0,
+    )
+    await db.insert_transfer(transfer=_transfer(attempt_key="k2", created_at=T1))
+
+    assert (await db.latest_transfer_for_booking(booking_uid="b1")).attempt_key == "k2"  # type: ignore[union-attr]
+    assert await db.latest_transfer_for_booking(booking_uid="b2") is None

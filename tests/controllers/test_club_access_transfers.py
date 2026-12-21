@@ -243,6 +243,7 @@ class TransferEnv(Env):
             transfer_completer=self.completer,
             booking_controller=self.booking_controller,
             uuid_factory=lambda: f"k{next(self.attempt_numbers)}",
+            clock=lambda: self.current + self.drift,
         )
 
 
@@ -442,7 +443,7 @@ async def test_transfer_window_opens_at_30h_and_retries_until_24h(env: TransferE
     assert "некому взять" in env.admin_texts()[0]
     env.hand_over()
 
-    second = await env.tick(due + MINUTE)
+    second = await env.tick(due + 10 * MINUTE)
 
     assert second["club_transferred"] == 1
     keys = env.attempt_keys()
@@ -458,7 +459,7 @@ async def test_no_candidate_alerts_once_per_booking(env: TransferEnv) -> None:
     env.reassign.script_reassign(refused("no_candidate"), refused("no_candidate"), refused("no_candidate"))
 
     for step in range(3):
-        await env.tick(due + step * MINUTE)
+        await env.tick(due + step * 10 * MINUTE)
 
     assert len(env.fork_calls("reassign")) == 3
     assert len(env.admin_texts()) == 1
@@ -614,12 +615,12 @@ async def test_conflict_on_insert_sends_nothing_to_the_fork(env: TransferEnv) ->
 
 async def test_keep_lock_lost_before_an_attempt_inserts_nothing_and_calls_nothing(env: TransferEnv) -> None:
     due = await warn_and_get_due(env)
-    answers = iter([True, True, False])  # the tick's own check, the attempts phase, then the first attempt
+    answers = iter([True, False])  # the tick's own check, then the first attempt
     env.controller._keep_lock = AsyncMock(side_effect=lambda: next(answers))  # type: ignore[method-assign]  # noqa: SLF001
 
     await env.tick(due)
 
-    assert env.controller._keep_lock.await_count == 3  # noqa: SLF001
+    assert env.controller._keep_lock.await_count == 2  # noqa: SLF001
     assert env.fork_calls() == []
     assert env.state_db.transfers == {}
 
@@ -884,6 +885,7 @@ async def test_restart_after_zoom_done_sends_the_link_without_touching_zoom_agai
         previous_notified_at=NOW,
         zoom_done_at=NOW,
     )
+    env.rewire()  # the process restarted: a new controller and completer on the same state
 
     await env.tick(NOW + MINUTE)
 
@@ -1276,6 +1278,405 @@ async def test_pending_failure_keeps_the_row(env: TransferEnv) -> None:
     await env.tick()
 
     assert len(await env.state_db.pending_reassigns()) == 1
+
+
+# Fix round 1
+
+
+def unpay(env: TransferEnv, number: int) -> None:
+    env.accesses[number] = replace(env.accesses[number], unpaid_from=UNPAID_FROM)
+
+
+async def test_blocked_previous_notice_does_not_hold_zoom_and_new_host_and_is_given_up_after_the_start(
+    env: TransferEnv,
+) -> None:
+    env.book(owner=2, version=4)
+    await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4)
+    env.notifications.script_send_to_chat("failed")
+
+    first = await env.tick()
+
+    assert first["club_transferred"] == 0
+    assert env.meeting.calls[0] == ("reassign_organizer_locked", "b1")
+    assert [call.user.id for call in env.notifications.new_organizer_calls] == [2]
+    stored = env.state_db.transfers["b1:seed"]
+    assert (stored.previous_notified_at, stored.completed_at) == (None, None)
+    assert env.admin_texts() == []
+
+    after_start = hours(50) + MINUTE
+    second = await env.tick(after_start)
+    third = await env.tick(after_start + MINUTE)
+
+    assert second["club_transferred"] == 1
+    assert third["club_transferred"] == 0
+    stored = env.state_db.transfers["b1:seed"]
+    assert (stored.previous_notified_at is not None, stored.completed_at is not None) == (True, True)
+    assert len(env.to_chat(1)) == 1  # sent (and failed) once, never again
+    assert len(env.admin_texts()) == 1
+    assert "attempt_key=b1:seed" in env.admin_texts()[0]
+    assert len(env.notifications.new_organizer_calls) == 1
+
+
+async def test_missing_notices_are_given_up_for_a_cancelled_booking(env: TransferEnv) -> None:
+    env.book(owner=2, version=4, status="cancelled")
+    await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4)
+    env.state_db.mark_transfer = env.state_db.mark_transfer  # the real marks
+
+    await env.tick()
+
+    stored = env.state_db.transfers["b1:seed"]
+    assert stored.completed_at is not None
+    assert env.to_chat(1) == []
+    assert env.notifications.new_organizer_calls == []
+    assert len(env.admin_texts()) == 1
+
+
+async def test_identity_mismatch_alerts_once_retries_before_the_start_and_closes_after_it(env: TransferEnv) -> None:
+    env.person(3, unpaid=False)
+    env.book(owner=3, version=4)
+    await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4)
+
+    await env.tick()
+    await env.tick(NOW + MINUTE)
+
+    stored = env.state_db.transfers["b1:seed"]
+    assert stored.completed_at is None
+    assert len(env.admin_texts()) == 1
+    assert env.notifications.new_organizer_calls == []
+
+    await env.tick(hours(50) + MINUTE)
+
+    stored = env.state_db.transfers["b1:seed"]
+    assert (stored.skipped_stale, stored.completed_at is not None) == (True, True)
+    assert len(env.admin_texts()) == 1
+    assert env.meeting.calls == []
+
+
+async def test_older_booking_than_the_result_is_closed_after_the_start(env: TransferEnv) -> None:
+    env.book(owner=2, version=1)
+    await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4)
+
+    await env.tick()
+    assert env.state_db.transfers["b1:seed"].completed_at is None
+    await env.tick(hours(50) + MINUTE)
+
+    assert env.state_db.transfers["b1:seed"].completed_at is not None
+    assert len(env.admin_texts()) == 1
+
+
+async def test_stuck_reassigned_rows_do_not_delay_an_open_attempt() -> None:
+    env = TransferEnv()
+    env.person(1)
+    env.person(2, unpaid=False)
+    for number in range(25):
+        env.book(f"s{number}", owner=2, version=1)
+        await env.seed_transfer(
+            f"s{number}:k",
+            booking_uid=f"s{number}",
+            status="reassigned",
+            to_user_uuid=uid(2),
+            result_version=4,
+            created_at=NOW - timedelta(minutes=100 - number),
+        )
+    env.book("b1")
+    await env.seed_transfer("b1:k", created_at=NOW)
+    env.reassign.set_result("b1:k", outcome("in_progress"))
+
+    await env.tick()
+
+    assert [call.arguments["attempt_key"] for call in env.fork_calls("result")] == ["b1:k"]
+
+
+async def test_stale_transfer_defers_the_newer_assignment_once(env: TransferEnv) -> None:
+    """Seeded webhook: B -> C by hand over the unfinished bot transfer A -> B; the notice to A keeps failing."""
+    env.person(3, unpaid=False)
+    env.book(owner=3, version=5, reassign_by_id=2)
+    await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4)
+    env.notifications.script_send_to_chat("failed", "failed", "failed")
+
+    for step in range(3):
+        await env.tick(NOW + step * MINUTE)
+
+    env.booking_controller.handle_reassigned_for_current.assert_awaited_once_with(booking_uid="b1")
+    assert await env.state_db.pending_reassigns() == []
+    assert env.meeting.calls == []
+    stored = env.state_db.transfers["b1:seed"]
+    assert (stored.skipped_stale, stored.completed_at) == (True, None)
+
+    await env.tick(NOW + 3 * MINUTE)
+
+    assert env.state_db.transfers["b1:seed"].completed_at is not None
+    env.booking_controller.handle_reassigned_for_current.assert_awaited_once()
+
+
+# Durable alerts of the booking rows
+
+
+async def test_an_alert_that_was_not_delivered_is_sent_on_a_later_tick_and_once(env: TransferEnv) -> None:
+    env.book(event_type_id=COMMERCIAL)
+    env.notifications.script_send_to_chat("delivered", "failed")  # the keep notice, then the admin alert
+
+    await env.tick()
+    assert env.row().admin_alerts == ()
+    await env.tick(NOW + MINUTE)
+    await env.tick(NOW + 2 * MINUTE)
+
+    assert len(env.admin_texts()) == 2
+    assert env.row().admin_alerts == ("commercial",)
+
+
+async def test_a_closing_alert_is_owed_after_the_closing_tick(env: TransferEnv) -> None:
+    await warn_and_get_due(env)
+    env.admin_failure = None
+    env.notifications.script_send_to_chat("failed")
+    late = hours(26) + timedelta(seconds=35)
+
+    await env.tick(late)
+    assert env.row().closed_reason == "deadline_missed"
+    assert env.row().admin_alerts == ()
+    await env.tick(late + MINUTE)
+    await env.tick(late + 2 * MINUTE)
+
+    assert len(env.admin_texts()) == 2
+    assert env.row().admin_alerts == ("deadline_missed",)
+
+
+async def test_owed_alerts_are_only_logged_in_dry_mode() -> None:
+    env = TransferEnv(club_access_dry_run=True)
+    env.person(1)
+    await env.state_db.insert_booking_state(
+        state=replace(
+            __import__("app.dtos", fromlist=["ClubBookingStateDTO"]).ClubBookingStateDTO(
+                booking_uid="b1",
+                booking_user_uuid=uid(1),
+                decision="keep",
+                first_message_at=NOW,
+                message_delivered=False,
+            ),
+        ),
+    )
+
+    with capture_logs() as logs:
+        await env.tick()
+
+    assert env.notifications.sent == []
+    assert env.state_db.booking_rows[("b1", uid(1))].admin_alerts == ()
+    assert any("alert owed" in log["event"] for log in logs)
+
+
+# Deadline on a fresh clock
+
+
+async def test_attempt_is_skipped_and_the_row_closed_when_the_fresh_clock_is_past_the_deadline(
+    env: TransferEnv,
+) -> None:
+    due = await warn_and_get_due(env)
+    env.drift = timedelta(hours=7)  # the tick started in time, the attempt would start after start - 24h
+
+    await env.tick(due)
+
+    assert env.fork_calls() == []
+    assert env.state_db.transfers == {}
+    assert env.row().closed_reason == "deadline_missed"
+    assert len(env.admin_texts()) == 1
+
+
+async def test_attempt_is_stamped_with_the_fresh_clock(env: TransferEnv) -> None:
+    due = await warn_and_get_due(env)
+    env.drift = timedelta(minutes=2)
+    env.reassign.script_reassign(refused("no_candidate"))
+
+    await env.tick(due)
+
+    assert env.state_db.transfers["b1:k1"].created_at == due + timedelta(minutes=2)
+
+
+# Reopening closed decisions
+
+
+async def test_unpaid_then_paid_then_unpaid_again_warns_again_and_transfers(env: TransferEnv) -> None:
+    await warn_and_get_due(env)
+    env.pay(1)
+    await env.tick(NOW + MINUTE)
+    assert env.row().closed_reason == "paid"
+    unpay(env, 1)
+
+    result = await env.tick(NOW + 2 * MINUTE)
+
+    assert result["club_warned"] == 1
+    assert len(env.to_chat(1)) == 2
+    assert (env.row().closed_at, env.row().decision, env.row().transfer_not_before) == (None, "transfer", hours(20))
+    env.hand_over()
+    done = await env.tick(hours(20))
+    assert done["club_transferred"] == 1
+
+
+async def test_switch_off_then_switched_on_again_warns_again(env: TransferEnv) -> None:
+    await warn_and_get_due(env)
+    env.settings.club_access_transfers_enabled = False
+    await env.tick(NOW + MINUTE)
+    assert env.row().closed_reason == "switch_off"
+    assert len(env.admin_texts()) == 1
+    env.settings.club_access_transfers_enabled = True
+
+    result = await env.tick(NOW + 2 * MINUTE)
+
+    assert result["club_warned"] == 1
+    assert len(env.to_chat(1)) == 2
+    assert (env.row().closed_at, env.row().admin_alerts) == (None, ())
+
+
+async def test_unlinked_then_relinked_user_is_decided_afresh(env: TransferEnv) -> None:
+    env.book()
+    await env.tick()
+    await env.state_db.close_booking_state(booking_uid="b1", booking_user_uuid=uid(1), reason="unlinked", now=NOW)
+
+    result = await env.tick(NOW + MINUTE)
+
+    assert result["club_warned"] == 1
+    assert env.row().closed_at is None
+
+
+@pytest.mark.parametrize("reason", ["transferred", "commercial", "not_permitted", "deadline_missed"])
+async def test_other_closings_are_final(env: TransferEnv, reason: str) -> None:
+    env.book()
+    await env.tick()
+    await env.state_db.close_booking_state(booking_uid="b1", booking_user_uuid=uid(1), reason=reason, now=NOW)
+
+    result = await env.tick(NOW + MINUTE)
+
+    assert result["club_warned"] == 0
+    assert env.row().closed_reason == reason
+
+
+async def test_windows_off_configuration_error_closes_nothing() -> None:
+    env = TransferEnv(club_access_windows_enabled=False)
+    env.person(1)
+    await env.state_db.insert_booking_state(
+        state=replace(
+            __import__("app.dtos", fromlist=["ClubBookingStateDTO"]).ClubBookingStateDTO(
+                booking_uid="b1",
+                booking_user_uuid=uid(1),
+                decision="transfer",
+                transfer_not_before=hours(20),
+                first_message_at=NOW,
+                message_delivered=True,
+            ),
+        ),
+    )
+    env.book()
+
+    with capture_logs() as logs:
+        await env.tick()
+
+    assert env.row().closed_at is None
+    assert env.admin_texts() == []
+    assert env.fork_calls() == []
+    assert any(log["log_level"] == "error" and "configuration" in log["event"] for log in logs)
+
+
+# Deferred reassignments and the Zoom step
+
+
+async def test_pending_row_is_kept_while_the_zoom_step_fails_and_cleared_after_success(env: TransferEnv) -> None:
+    env.book(owner=2, version=5)
+    await env.state_db.defer_reassign(booking_uid="b1", assignment_version=5, now=NOW)
+    env.booking_controller.handle_reassigned_for_current.return_value = False
+
+    await env.tick()
+    await env.tick(NOW + MINUTE)
+
+    assert len(await env.state_db.pending_reassigns()) == 1
+    assert env.booking_controller.handle_reassigned_for_current.await_count == 2
+    assert env.admin_texts() == []
+    env.booking_controller.handle_reassigned_for_current.return_value = True
+
+    await env.tick(NOW + 2 * MINUTE)
+
+    assert await env.state_db.pending_reassigns() == []
+
+
+async def test_pending_row_is_cleared_with_one_alert_once_the_consultation_has_started(env: TransferEnv) -> None:
+    env.book(owner=2, version=5)
+    await env.state_db.defer_reassign(booking_uid="b1", assignment_version=5, now=NOW)
+    env.booking_controller.handle_reassigned_for_current.return_value = False
+
+    await env.tick(hours(50) + MINUTE)
+    await env.tick(hours(50) + 2 * MINUTE)
+
+    assert await env.state_db.pending_reassigns() == []
+    assert len(env.admin_texts()) == 1
+    env.booking_controller.handle_reassigned_for_current.assert_awaited_once()
+
+
+# Load control
+
+
+async def test_no_candidate_backs_off_for_ten_minutes_but_the_deadline_wins(env: TransferEnv) -> None:
+    due = await warn_and_get_due(env)
+    env.reassign.script_reassign(refused("no_candidate"), refused("no_candidate"))
+    await env.tick(due)
+
+    for minutes in (1, 5, 9):
+        await env.tick(due + minutes * MINUTE)
+    assert len(env.fork_calls("reassign")) == 1
+    await env.tick(due + 10 * MINUTE)
+    assert len(env.fork_calls("reassign")) == 2
+
+    late = hours(26) + timedelta(seconds=5)
+    await env.tick(late)
+
+    assert len(env.fork_calls("reassign")) == 2
+    assert env.row().closed_reason == "deadline_missed"
+
+
+async def test_at_most_three_attempts_per_tick_earliest_consultation_first(env: TransferEnv) -> None:
+    for number in range(5):
+        env.book(f"b{number + 1}", start=hours(50 + number))
+    await env.tick()
+    due = hours(24)
+    env.reassign.script_reassign(*[refused("no_candidate")] * 5)
+
+    first = await env.tick(due)
+    first_keys = [call.arguments["booking_uid"] for call in env.fork_calls("reassign")]
+    second = await env.tick(due + MINUTE)
+
+    assert first_keys == ["b1", "b2", "b3"]
+    assert [call.arguments["booking_uid"] for call in env.fork_calls("reassign")][3:] == ["b4", "b5"]
+    assert first["club_transferred"] == second["club_transferred"] == 0
+
+
+async def test_a_psychologist_without_windows_or_open_rows_is_not_queried() -> None:
+    env = TransferEnv()
+    env.person(1, unpaid=False)
+    env.book()
+    queried: list[int] = []
+    original = env.booking_db.get_organizer_bookings
+
+    async def spy(*, user_id: int, ends_after: datetime) -> list[BookingDTO]:
+        queried.append(user_id)
+        return await original(user_id=user_id, ends_after=ends_after)
+
+    env.booking_db.get_organizer_bookings = spy  # type: ignore[method-assign]
+
+    await env.tick()
+    assert queried == []
+    await env.add_open_booking(1)
+    await env.tick(NOW + MINUTE)
+
+    assert queried == [1]
+
+
+async def test_recovery_closes_the_previous_row_when_the_crash_came_between_result_and_closing(
+    env: TransferEnv,
+) -> None:
+    await warn_and_get_due(env)
+    env.move("b1", to=2, version=4)
+    await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4)
+
+    await env.tick(NOW + MINUTE)
+
+    assert env.row().closed_reason == "transferred"
 
 
 # The real meeting and booking controllers

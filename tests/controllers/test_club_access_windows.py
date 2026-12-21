@@ -102,6 +102,7 @@ class Env:
         self.meeting = FakeMeetingController()
         self.booking_controller = AsyncMock()
         self.current = NOW
+        self.drift = timedelta(0)  # how far the controller's own clock runs ahead of the tick's `now`
         self.completer = ClubTransferCompleter(
             state_db=self.state_db,
             booking_db=self.booking_db,
@@ -123,6 +124,7 @@ class Env:
             transfer_completer=self.completer,
             booking_controller=self.booking_controller,
             uuid_factory=lambda: f"k{next(self.attempt_numbers)}",
+            clock=lambda: self.current + self.drift,
         )
         self.window_writes: list[int] = []
         self.lock_writes: list[tuple[int, bool]] = []
@@ -168,6 +170,7 @@ class Env:
                 decision="keep",
                 first_message_at=NOW - timedelta(hours=5),
                 message_delivered=True,
+                admin_alerts=("late",),  # its alert was delivered: the fixture owes the admins nothing
             ),
         )
 
@@ -513,7 +516,7 @@ async def test_dry_run_logs_and_writes_nothing() -> None:
     with capture_logs() as logs:
         result = await env.run()
 
-    assert result == {**ZEROS, "club_windows": 1, "club_unlocked": 1}
+    assert result == {**ZEROS, "club_windows": 1, "club_unlocked": 1, "club_transferred": 1}
     assert env.reassign.calls == []
     assert env.meeting.calls == []
     env.booking_controller.handle_reassigned_for_current.assert_not_awaited()
@@ -567,7 +570,7 @@ async def test_transfers_enabled_without_windows_starts_no_transfers_and_logs_a_
         await env.run()
 
     assert seams["_warn_and_transfer"].await_count == 0
-    assert seams["_handle_switch_off"].await_count == 1
+    assert seams["_handle_switch_off"].await_count == 0  # a configuration error pauses transfers, it closes nothing
     assert env.window_writes == []
     assert [log["log_level"] for log in logs if "configuration" in log["event"].lower()] == ["error"]
 

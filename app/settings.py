@@ -85,6 +85,10 @@ class Settings(BaseSettings):
     club_access_attempt_stale_minutes: int = 5
     # Recovery handles at most this many unfinished transfers, and as many deferred reassignments, per tick.
     club_access_recovery_batch: int = 20
+    # After "no candidate" the next attempt for the booking waits this long (the deadline still wins).
+    club_access_no_candidate_retry_minutes: int = 10
+    # New hand-over attempts per tick, earliest consultation first; the rest waits for the next tick.
+    club_access_max_attempts_per_tick: int = 3
     # The booking system's own service account: the club step never reads or writes it, even if the club links it.
     booking_service_user_id: int | None = None
     booking_service_url: str = ""

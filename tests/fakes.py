@@ -832,6 +832,35 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
         self.booking_rows[key] = stored
         return True
 
+    async def reopen_booking_state(self, *, state: ClubBookingStateDTO, reasons: tuple[str, ...]) -> bool:
+        await asyncio.sleep(0)
+        stored = _utc_fields(state)
+        key = (state.booking_uid, state.booking_user_uuid)
+        row = self.booking_rows.get(key)
+        # No await from the check to the write: one atomic statement in the database.
+        if row is None or row.closed_at is None or row.closed_reason not in reasons:
+            return False
+        self.booking_rows[key] = replace(
+            row,
+            decision=stored.decision,
+            transfer_not_before=stored.transfer_not_before,
+            first_message_at=stored.first_message_at,
+            message_delivered=stored.message_delivered,
+            admin_alerts=(),
+            closed_at=None,
+            closed_reason=None,
+        )
+        return True
+
+    async def recent_booking_states(self, *, since: datetime) -> list[ClubBookingStateDTO]:
+        await asyncio.sleep(0)
+        moment = _require_aware(since)
+        return [
+            row
+            for _, row in sorted(self.booking_rows.items())
+            if row.first_message_at >= moment or (row.closed_at is not None and row.closed_at >= moment)
+        ]
+
     async def add_admin_alert(self, *, booking_uid: str, booking_user_uuid: str, alert: str) -> bool:
         await asyncio.sleep(0)
         key = (booking_uid, booking_user_uuid)
@@ -916,6 +945,11 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
             finished_at=moment,
         )
         return True
+
+    async def latest_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None:
+        await asyncio.sleep(0)
+        rows = [row for row in self.transfers.values() if row.booking_uid == booking_uid]
+        return max(rows, key=lambda row: (row.created_at, row.attempt_key), default=None)
 
     async def transfer_by_key(self, *, attempt_key: str) -> ClubTransferDTO | None:
         await asyncio.sleep(0)

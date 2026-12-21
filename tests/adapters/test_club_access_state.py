@@ -431,3 +431,61 @@ async def test_naive_datetime_is_a_programming_error() -> None:
 
 def test_every_transfer_mark_has_its_fixed_statement() -> None:
     assert set(_MARK_TRANSFER_QUERIES) == TRANSFER_MARKS
+
+
+async def test_reopen_booking_state_is_one_conditional_statement() -> None:
+    sql = FakeSqlExecutor(execute_returning_result={"reopened": 1})
+    state = ClubBookingStateDTO(
+        booking_uid="b1",
+        booking_user_uuid="u1",
+        decision="transfer",
+        transfer_not_before=NOW,
+        first_message_at=NOW,
+        message_delivered=True,
+    )
+
+    reopened = await ClubAccessStateDatabaseAdapter(sql).reopen_booking_state(state=state, reasons=("paid", "unlinked"))
+
+    query, values = sql.execute_calls[0]
+    assert "closed_at IS NOT NULL" in query
+    assert "closed_reason = ANY" in query
+    assert "admin_alerts        = '{}'" in query
+    assert values["reasons"] == ["paid", "unlinked"]
+    assert values["first_message_at"] == NAIVE
+    assert reopened is True
+
+
+async def test_reopen_booking_state_is_false_when_nothing_matched() -> None:
+    sql = FakeSqlExecutor(execute_returning_result=None)
+    state = ClubBookingStateDTO(
+        booking_uid="b1",
+        booking_user_uuid="u1",
+        decision="keep",
+        first_message_at=NOW,
+        message_delivered=True,
+    )
+
+    assert await ClubAccessStateDatabaseAdapter(sql).reopen_booking_state(state=state, reasons=("paid",)) is False
+
+
+async def test_recent_booking_states_selects_by_first_message_or_closing() -> None:
+    sql = FakeSqlExecutor(fetch_all_result=[_booking_row()])
+
+    rows = await ClubAccessStateDatabaseAdapter(sql).recent_booking_states(since=NOW)
+
+    query, values = sql.fetch_all_calls[0]
+    assert "first_message_at >= :since OR closed_at >= :since" in query
+    assert values == {"since": NAIVE}
+    assert [row.booking_uid for row in rows] == ["b1"]
+
+
+async def test_latest_transfer_for_booking_takes_the_newest() -> None:
+    sql = FakeSqlExecutor(fetch_one_result=_transfer_row())
+
+    result = await ClubAccessStateDatabaseAdapter(sql).latest_transfer_for_booking(booking_uid="b1")
+
+    query, values = sql.fetch_one_calls[0]
+    assert "ORDER BY created_at DESC" in query
+    assert "LIMIT 1" in query
+    assert values == {"booking_uid": "b1"}
+    assert result is not None
