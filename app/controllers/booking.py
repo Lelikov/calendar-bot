@@ -1,6 +1,7 @@
 import datetime
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import structlog
 from structlog.contextvars import bind_contextvars, unbind_contextvars
@@ -12,9 +13,15 @@ from app.controllers.meet_notification_state import (
     meeting_link_ttl_seconds,
 )
 from app.controllers.meeting import ACCEPTED_BOOKING_STATUS
-from app.dtos import BookingDTO, BookingEventDTO, MeetingLinksDTO, TriggerEvent, UserDTO
+from app.dtos import BookingDTO, BookingEventDTO, ClubTransferDTO, MeetingLinksDTO, TriggerEvent, UserDTO
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
+from app.interfaces.club_access import (
+    BookingReassignError,
+    IBookingReassignClient,
+    IClubAccessStateDb,
+    IClubTransferCompleter,
+)
 from app.interfaces.meeting import IMeetingController, INotificationStateController
 from app.interfaces.notification import INotificationController
 from app.settings import Settings
@@ -35,6 +42,14 @@ REASSIGN_NEW_KEY = "reassign_new"
 CALENDAR_PAY_CANCELLATION_PREFIX = "[calendar-pay:"
 
 
+@dataclass(slots=True)
+class _ClubWebhookProgress:
+    """What the club branches of one webhook learned before they failed."""
+
+    booking: BookingDTO | None = None
+    bot_handover: bool = False
+
+
 class BookingController:
     def __init__(
         self,
@@ -44,6 +59,9 @@ class BookingController:
         notification_state_controller: INotificationStateController,
         booking_constraints_analyzer: IBookingConstraintsAnalyzer,
         settings: Settings,
+        club_state_db: IClubAccessStateDb,
+        reassign_client: IBookingReassignClient,
+        transfer_completer: IClubTransferCompleter,
     ) -> None:
         self.db = db
         self.meeting_controller = meeting_controller
@@ -52,6 +70,9 @@ class BookingController:
         self.booking_constraints_analyzer = booking_constraints_analyzer
         self.client_meeting_prefix = "client_"
         self.settings = settings
+        self.club_state_db = club_state_db
+        self.reassign_client = reassign_client
+        self.transfer_completer = transfer_completer
 
     async def handle_booking(self, booking_event: BookingEventDTO) -> None:
         await self._background_processing(booking_event)
@@ -226,9 +247,129 @@ class BookingController:
             return
         await self.handle_reassigned_for_current(booking_uid=booking_uid)
 
-    async def _handle_club_transfer_reassignment(self, *, booking_uid: str) -> bool:  # noqa: ARG002
-        """Stand for the club transfer flow: True when the webhook belongs to a transfer and was fully handled there."""
-        return False
+    async def _handle_club_transfer_reassignment(self, *, booking_uid: str) -> bool:
+        """Handle the webhook of a hand-over made by the bot; True when it was fully handled here.
+
+        Runs only while the club step is configured (the club switch is on and the booking has an assignment
+        version). It never raises: a failure is logged, the change is deferred to the tick when possible, and the
+        ordinary path runs only when no bot hand-over is known for the booking, because that path would message
+        the service user's stand-in and double-notify.
+        """
+        if not self.settings.club_access_enabled:
+            return False
+        progress = _ClubWebhookProgress()
+        try:
+            return await self._club_reassignment(booking_uid=booking_uid, progress=progress)
+        except Exception as error:  # noqa: BLE001
+            # The class name only: the message of a database error may carry the parameters of the query.
+            logger.error(f"Club branches of a reassignment failed: {type(error).__name__}", booking_uid=booking_uid)  # noqa: TRY400
+            return await self._after_club_failure(progress=progress)
+
+    async def _club_reassignment(self, *, booking_uid: str, progress: "_ClubWebhookProgress") -> bool:
+        booking = await self.db.get_booking(booking_uid)
+        if booking is None or booking.assignment_version is None:
+            return False
+        progress.booking = booking
+        open_transfer = await self.club_state_db.open_transfer_for_booking(booking_uid=booking_uid)
+        if open_transfer is not None:
+            progress.bot_handover = True
+            await self._finish_open_attempt(transfer=open_transfer, booking=booking)
+            return True
+        return await self._reconcile_transfers(booking_uid=booking_uid, progress=progress)
+
+    async def _finish_open_attempt(self, *, transfer: ClubTransferDTO, booking: BookingDTO) -> None:
+        """Settle an attempt whose command answer is not stored: ask the booking system, finish it only when it moved.
+
+        Any other answer is not decided here: recovery finishes or cancels the attempt, and the change is deferred
+        so that it is handled on the tick whatever the attempt turns out to be.
+        """
+        if self.settings.club_access_dry_run:
+            await self._defer(booking=booking)
+            return
+        try:
+            result = await self.reassign_client.result(attempt_key=transfer.attempt_key)
+        except BookingReassignError as error:
+            logger.warning(f"Attempt result is not available: {type(error).__name__}", booking_uid=booking.uid)
+            await self._defer(booking=booking)
+            return
+        if result.outcome != "reassigned":
+            await self._defer(booking=booking)
+            return
+        now = datetime.datetime.now(datetime.UTC)
+        recorded = await self.club_state_db.finish_transfer(
+            attempt_key=transfer.attempt_key,
+            status="reassigned",
+            reason=result.reason,
+            to_user_uuid=result.to_user_uuid,
+            result_version=result.assignment_version,
+            now=now,
+        )
+        stored = transfer
+        if not recorded:
+            # Somebody else recorded it first: what is stored counts, not the answer in hand.
+            found = await self.club_state_db.transfer_by_key(attempt_key=transfer.attempt_key)
+            if found is None or found.status != "reassigned":
+                logger.warning("Transfer outcome was not recorded as reassigned, deferred", booking_uid=booking.uid)
+                await self._defer(booking=booking)
+                return
+            stored = found
+        await self.transfer_completer.close_booking_row(
+            booking_uid=booking.uid,
+            user_uuid=stored.from_user_uuid,
+            reason="transferred",
+            now=now,
+        )
+        await self.transfer_completer.complete_transfer(attempt_key=stored.attempt_key)
+
+    async def _reconcile_transfers(self, *, booking_uid: str, progress: "_ClubWebhookProgress") -> bool:
+        """Tell a bot hand-over of the current version from an older bot transfer behind a manual change."""
+        booking = await self.db.get_booking(booking_uid)
+        if booking is None or booking.assignment_version is None:
+            return False
+        progress.booking = booking
+        version = booking.assignment_version
+        own = await self.club_state_db.transfer_by_result(booking_uid=booking_uid, result_version=version)
+        if own is not None:
+            progress.bot_handover = True
+            await self.transfer_completer.complete_transfer(attempt_key=own.attempt_key)
+            return True
+        older = [
+            transfer
+            for transfer in await self.club_state_db.unfinished_transfers()
+            if transfer.booking_uid == booking_uid
+            and transfer.status == "reassigned"
+            and transfer.result_version is not None
+            and transfer.result_version < version
+        ]
+        if not older:
+            return False
+        # The completer queues the current assignment, then skips the stale transfer without touching Zoom.
+        for transfer in sorted(older, key=lambda item: item.result_version or 0):
+            await self.transfer_completer.complete_transfer(attempt_key=transfer.attempt_key)
+        if await self.handle_reassigned_for_current(booking_uid=booking_uid):
+            await self.club_state_db.clear_pending_reassign(booking_uid=booking_uid, processed_version=version)
+        return True
+
+    async def _defer(self, *, booking: BookingDTO) -> None:
+        if booking.assignment_version is None:
+            return
+        await self.club_state_db.defer_reassign(
+            booking_uid=booking.uid,
+            assignment_version=booking.assignment_version,
+            now=datetime.datetime.now(datetime.UTC),
+        )
+
+    async def _after_club_failure(self, *, progress: "_ClubWebhookProgress") -> bool:
+        """Answer a failed club branch: defer when possible; the ordinary path only when no hand-over is known."""
+        booking = progress.booking
+        if booking is not None and booking.assignment_version is not None:
+            try:
+                await self._defer(booking=booking)
+            except Exception as error:  # noqa: BLE001
+                logger.error(f"Reassignment could not be deferred: {type(error).__name__}", booking_uid=booking.uid)  # noqa: TRY400
+            else:
+                return True
+        return progress.bot_handover
 
     async def handle_reassigned_for_current(self, *, booking_uid: str) -> bool:
         """Handle the ordinary reassignment: Zoom and the link go to whoever holds the booking under the lock.

@@ -91,7 +91,7 @@ class TransferEnv(Env):
         self.accesses: dict[int, ClubAccessDTO] = {}
         self.ids = itertools.count(1)
         self.checks: dict[int, ClubAccessDTO | Exception | None] = {}
-        self.pending_move: tuple[int, int] | None = None
+        self.pending_move: tuple[int, int, int | None] | None = None
         self._wrap_reassign()
 
     def _wrap_reassign(self) -> None:
@@ -104,7 +104,7 @@ class TransferEnv(Env):
             finally:
                 if move is not None:
                     self.pending_move = None
-                    self.move(kwargs["booking_uid"], to=move[0], version=move[1])
+                    self.move(kwargs["booking_uid"], to=move[0], version=move[1], by=move[2])
 
         self.reassign.reassign = moving  # type: ignore[method-assign]
 
@@ -171,10 +171,10 @@ class TransferEnv(Env):
             reassign_by_id=by,
         )
 
-    def hand_over(self, *, to: int = 2, version: int = 4) -> None:
+    def hand_over(self, *, to: int = 2, version: int = 4, by: int | None = None) -> None:
         """Make the next attempt succeed: the booking system moves the booking and answers `reassigned`."""
         self.reassign.script_reassign(moved(to, version))
-        self.pending_move = (to, version)
+        self.pending_move = (to, version, by)
 
     async def tick(self, now: datetime = NOW) -> dict[str, int]:
         self.snapshot(*self.accesses.values(), generated_at=now)
@@ -217,6 +217,7 @@ class TransferEnv(Env):
         meeting: Any = None,
         booking_controller: Any = None,
         notifications: Any = None,
+        completer: Any = None,
     ) -> None:
         """Build a new controller instance on the same state, like a restarted process."""
         if notifications is not None:
@@ -225,7 +226,7 @@ class TransferEnv(Env):
             self.meeting = meeting
         if booking_controller is not None:
             self.booking_controller = booking_controller
-        self.completer = ClubTransferCompleter(
+        self.completer = completer or ClubTransferCompleter(
             state_db=self.state_db,
             booking_db=self.booking_db,
             meeting_controller=self.meeting,
@@ -822,7 +823,7 @@ async def test_successful_transfer_completes_in_the_same_tick(env: TransferEnv) 
 async def test_timeout_then_reassigned_result_completes_once(env: TransferEnv) -> None:
     due = await warn_and_get_due(env)
     env.reassign.script_reassign(BookingReassignError("timeout"))
-    env.pending_move = (2, 4)
+    env.pending_move = (2, 4, None)
 
     first = await env.tick(due)
 
@@ -1065,7 +1066,7 @@ async def test_timeout_then_unknown_key_is_cancelled_without_transfer(env: Trans
 async def test_unknown_then_cancel_returns_reassigned_is_completed(env: TransferEnv) -> None:
     due = await warn_and_get_due(env)
     env.reassign.script_reassign(BookingReassignError("timeout"))
-    env.pending_move = (2, 4)
+    env.pending_move = (2, 4, None)
     await env.tick(due)
     env.reassign.set_result("b1:k1", outcome("unknown"))
     env.reassign.set_cancel("b1:k1", moved())
@@ -2096,6 +2097,15 @@ class RealParts:
             meeting_log=MeetingLogController(log_db=FakeMeetingLogDb(), zoom_db=self.zoom_db),
             settings=env.settings,
         )
+        self.completer = ClubTransferCompleter(
+            state_db=env.state_db,
+            booking_db=env.booking_db,
+            meeting_controller=self.meeting,
+            notification_controller=env.notifications,
+            cache=env.cache,
+            settings=env.settings,
+            clock=lambda: env.current,
+        )
         self.booking_controller = BookingController(
             db=env.booking_db,
             meeting_controller=self.meeting,
@@ -2103,6 +2113,9 @@ class RealParts:
             notification_state_controller=NotificationStateController(cache_controller=env.cache),
             booking_constraints_analyzer=AsyncMock(),
             settings=env.settings,
+            club_state_db=env.state_db,
+            reassign_client=env.reassign,
+            transfer_completer=self.completer,
         )
 
     async def publish_links(self) -> None:
@@ -2133,7 +2146,7 @@ async def real_env() -> tuple[TransferEnv, RealParts]:
     env.book(version=3)
     parts = RealParts(env)
     await parts.publish_links()
-    env.rewire(meeting=parts.meeting, booking_controller=parts.booking_controller)
+    env.rewire(meeting=parts.meeting, booking_controller=parts.booking_controller, completer=parts.completer)
     return env, parts
 
 
@@ -2234,6 +2247,9 @@ async def test_stop_after_old_transfer_completed_does_not_lose_the_manual_assign
         notification_state_controller=NotificationStateController(cache_controller=env.cache),
         booking_constraints_analyzer=AsyncMock(),
         settings=env.settings,
+        club_state_db=env.state_db,
+        reassign_client=env.reassign,
+        transfer_completer=parts.completer,
     )
     env.rewire(meeting=parts.meeting, booking_controller=real_booking)
 

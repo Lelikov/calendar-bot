@@ -85,9 +85,6 @@ PlannedLock = Any
 TransferKind = Literal["warn", "keep", "due", "late", "paid"]
 KeepCause = Literal["commercial", "late"]
 Reason = Literal["freeze", "unpaid"]
-# Episodic alerts of a booking (one per booking until its row closes); the other alerts of a row are durable
-# (`admin_alerts`, see club_access_alerts).
-BOOKING_ALERT_KINDS: tuple[AlertKind, ...] = ("no_candidate",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -900,16 +897,13 @@ class ClubAccessController(IClubAccessController):
         now: datetime,
         detail: str | None = None,
     ) -> None:
-        await self.state_db.close_booking_state(
+        await self.transfer_completer.close_booking_row(
             booking_uid=booking_uid,
-            booking_user_uuid=user_uuid.lower(),
+            user_uuid=user_uuid,
             reason=reason,
             now=now,
             detail=detail,
         )
-        # A closed row ends the booking's alert episodes.
-        for kind in BOOKING_ALERT_KINDS:
-            await self.cache.delete(f"{ALERT_KEY_PREFIX}{kind}:{booking_uid}")
 
     async def _send_to_user(self, *, user: ClubUserDTO, text: str, booking_uid: str) -> ChatSendOutcome:
         try:

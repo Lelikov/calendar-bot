@@ -371,6 +371,9 @@ class AppProvider(Provider):
         notification_state_controller: INotificationStateController,
         booking_constraints_analyzer: IBookingConstraintsAnalyzer,
         settings: Settings,
+        club_state_db: IClubAccessStateDb,
+        reassign_client: IBookingReassignClient,
+        transfer_completer: IClubTransferCompleter,
     ) -> IBookingController:
         return BookingController(
             db=db,
@@ -379,4 +382,7 @@ class AppProvider(Provider):
             notification_state_controller=notification_state_controller,
             booking_constraints_analyzer=booking_constraints_analyzer,
             settings=settings,
+            club_state_db=club_state_db,
+            reassign_client=reassign_client,
+            transfer_completer=transfer_completer,
         )

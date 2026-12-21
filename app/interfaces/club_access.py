@@ -208,6 +208,18 @@ class IClubTransferCompleter(Protocol):
         """
         ...
 
+    async def close_booking_row(
+        self,
+        *,
+        booking_uid: str,
+        user_uuid: str,
+        reason: str,
+        now: datetime,
+        detail: str | None = None,
+    ) -> None:
+        """Close the club row of a booking and end its episodic alerts; the one place that does it, idempotent."""
+        ...
+
 
 class IClubAccessController(Protocol):
     async def run(self, *, now: datetime) -> dict[str, int]:

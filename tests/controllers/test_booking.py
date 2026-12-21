@@ -18,7 +18,7 @@ from app.dtos import (
     TriggerEvent,
 )
 from tests.factories import make_booking, make_settings, make_user
-from tests.fakes import FakeCache
+from tests.fakes import FakeBookingReassignClient, FakeCache, FakeClubAccessStateDb
 
 
 def make_event(trigger_event: TriggerEvent, **payload_overrides: object) -> BookingEventDTO:
@@ -55,6 +55,9 @@ class Env:
             notification_state_controller=self.state,
             booking_constraints_analyzer=AsyncMock(),
             settings=make_settings(is_enable_booking_constraints=False),
+            club_state_db=FakeClubAccessStateDb(),
+            reassign_client=FakeBookingReassignClient(),
+            transfer_completer=AsyncMock(),
         )
 
 

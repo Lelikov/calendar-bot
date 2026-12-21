@@ -32,6 +32,9 @@ logger = structlog.get_logger(__name__)
 
 ALERT_KEY_PREFIX = "club:alert:"
 ALERT_TTL_SECONDS = 7 * 24 * 60 * 60
+# Episodic alerts of a booking (one per booking until its row closes); the other alerts of a row are durable
+# (`admin_alerts`, see club_access_alerts).
+BOOKING_ALERT_KINDS: tuple[str, ...] = ("no_candidate",)
 
 
 def _utc_now() -> datetime:
@@ -67,6 +70,26 @@ class ClubTransferCompleter(IClubTransferCompleter):
             return False
         async with hold_booking_locks(self.cache, booking_uids=[transfer.booking_uid]):
             return await self._complete_locked(attempt_key=attempt_key)
+
+    async def close_booking_row(
+        self,
+        *,
+        booking_uid: str,
+        user_uuid: str,
+        reason: str,
+        now: datetime,
+        detail: str | None = None,
+    ) -> None:
+        await self.state_db.close_booking_state(
+            booking_uid=booking_uid,
+            booking_user_uuid=user_uuid.lower(),
+            reason=reason,
+            now=now,
+            detail=detail,
+        )
+        # A closed row ends the booking's alert episodes.
+        for kind in BOOKING_ALERT_KINDS:
+            await self.cache.delete(f"{ALERT_KEY_PREFIX}{kind}:{booking_uid}")
 
     async def _complete_locked(self, *, attempt_key: str) -> bool:
         # Both rows are read again under the lock: a parallel path may have changed either since the caller looked.

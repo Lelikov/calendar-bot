@@ -10,6 +10,7 @@ from tests.controllers.test_booking import make_event
 from tests.controllers.test_meeting import ORGANIZER, add_links, make_row
 from tests.controllers.test_meeting import Env as MeetingEnv
 from tests.factories import make_booking, make_settings, make_user
+from tests.fakes import FakeBookingReassignClient, FakeClubAccessStateDb
 
 
 PSYCHOLOGISTS = {
@@ -44,6 +45,9 @@ class Harness:
             notification_state_controller=NotificationStateController(cache_controller=self.meeting_env.cache),
             booking_constraints_analyzer=AsyncMock(),
             settings=settings,
+            club_state_db=FakeClubAccessStateDb(),
+            reassign_client=FakeBookingReassignClient(),
+            transfer_completer=AsyncMock(),
         )
 
     @staticmethod

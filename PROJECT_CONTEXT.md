@@ -94,6 +94,18 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     re-reads; `reassign_organizer_locked` is the same work for a caller that already holds it; `published_link_locked`
     says whether the current psychologist has a link). `BookingController.handle_reassigned_for_current` never
     messages `booking_service_user_id` and sends each message once per `reassign_prev|reassign_new:{version}:{user}`.
+  - Reassignment webhook (`_handle_reassigned`), club branches only when `club_access_enabled` is on and the booking has
+    an `assignment_version` (otherwise: no club table read, no fork call, the ordinary path). The controller gets the
+    club state db, the reassign client and `IClubTransferCompleter` (never the club controller: it depends on this one).
+    1) An open transfer exists (the command answer is not stored): `result(attempt_key)`; `reassigned` -> `finish_transfer`
+    (False: follow the stored status) -> close the previous psychologist's club row as `transferred`
+    (`completer.close_booking_row`, the same helper the step uses) -> `complete_transfer`. Any other answer, an error, or
+    dry mode -> `defer_reassign(booking, current version)` and return (recovery owns finishing the attempt).
+    2) Otherwise re-read the booking: a transfer with `result_version == assignment_version` -> `complete_transfer`; an
+    unfinished older bot transfer -> `complete_transfer` for it (queues the current assignment, skips itself as stale),
+    the ordinary path for the current version, and `clear_pending_reassign` only when that path returned True.
+    3) Otherwise the ordinary path. A failure in 1-2 never reaches the caller: it is logged (class name), the change is
+    deferred when possible, and the ordinary path runs only when no bot hand-over is known for the booking.
 - `BookingConstraintsAnalyzer`
   - Enforces constraints:
     - minimum interval between bookings,
