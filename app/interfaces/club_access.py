@@ -245,6 +245,10 @@ class IClubTransferCompleter(Protocol):
         """Close the club row of a booking and end its episodic alerts; the one place that does it, idempotent."""
         ...
 
+    def reset_fork_health(self) -> None:
+        """Forget that the booking system was unreachable; called at the start and the end of every club tick."""
+        ...
+
 
 class IClubAccessController(Protocol):
     async def run(self, *, now: datetime) -> dict[str, int]:

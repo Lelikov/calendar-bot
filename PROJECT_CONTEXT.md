@@ -195,8 +195,9 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     `club_access_transfer` and `club_access_pending_reassign`, the ordering column of recovery): APPLY IT AGAIN, it is safe to
     repeat (`IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`); without the columns recovery fails to read its rows. The same file also gained
     `club_access_transfer.fork_done_at` (the booking system's completion mark): apply it again for that too. Deploy the booking
-    system (the `/complete` command and the `completion` field) BEFORE this bot; against an older one the bot treats the missing
-    field as "done". The dedupe keys of a
+    system (the `/complete` command and the `completion` field) BEFORE this bot: an older one has no `/complete` route and answers
+    HTTP 404, which the bot cannot tell from a permanent refusal (see the rule below: an alert after the start or after 6 hours, then the
+    mark). The dedupe keys of a
     manual change of psychologist changed format: `reassign_prev|reassign_new:{version}:{user}` became one key per channel,
     `...:{channel}` (delivered, long) and `...:{channel}:sending` (in flight, 5 minutes). Marks of the old format are not read: a
     message that was sent before the deploy and whose webhook arrives again after it may be sent once more.
@@ -271,7 +272,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     failed): open attempts are asked for `result` (unknown or running > `club_access_attempt_stale_minutes` ->
     `cancel`), reassigned ones without `completed_at` are completed, deferred reassignments (`club_access_pending_reassign`)
     go to the completer or to `IBookingController.handle_reassigned_for_current`; at most `club_access_recovery_batch`
-    of each per tick (reassigned rows whose consultation is still ahead go before rows past their start; the starts of all unfinished reassigned rows come from one `get_booking_starts` query, only the processing is bounded by the batch). Inside each group rows go in the order of `last_checked_at` (NULL first, then the longest unchecked), and a row is stamped before it is handled, so rows that stay unfinished go to the back of the line and a full batch of stuck rows never hides the ones behind it. Alerts of a booking are one per booking and kind (`club:alert:<kind>:<uid>`, reset when its row closes).
+    of each per tick (reassigned rows whose consultation is still ahead go before rows past their start; the starts of all unfinished reassigned rows come from one `get_booking_starts` query, only the processing is bounded by the batch). With a batch of 2 or more, a quarter of it (at least one row) is kept for the rows past their start; with a batch of 1 the two groups take the single slot in turns, a minute each. Inside each group rows go in the order of `last_checked_at` (NULL first, then the longest unchecked), and a row is stamped before it is handled, so rows that stay unfinished go to the back of the line and a full batch of stuck rows never hides the ones behind it. Alerts of a booking are one per booking and kind (`club:alert:<kind>:<uid>`, reset when its row closes).
   - A hand-over that is never answered: an open attempt still unresolved when the consultation's hand-over deadline (`start - club_access_transfer_deadline_hours`,
     the deadline planning uses, on a fresh clock) has passed sends ONE `transfer_incomplete` alert per attempt key
     (`club:alert:transfer_incomplete:<attempt key>`, 7 days; ids only, retried until delivered) and stays open: recovery keeps asking the fork. The same holds for a
@@ -297,10 +298,16 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     transfer whose booking moved on (newer assignment version) is skipped as stale after the newer assignment is queued.
     The booking system's own work after the recorded change (calendar, mails to the client, workflows) is asked for
     first, whatever else is left: `POST {REASSIGN_PATH}/{key}/complete` answers the stored outcome with
-    `completion` = `pending | done | superseded | failed | null`. `done`, `superseded` and a missing field (an older
-    booking system) set `fork_done_at`; `pending` and an error leave it for the next tick (the row takes part in the
-    recovery rotation like any other); `failed` (the booking system gave up) sends ONE `calendar_sync_failed` alert
-    (`club:alert:calendar_sync_failed:<attempt key>`) and sets the mark only after the admins were told. `completed_at`
+    `completion` = `pending | done | superseded | failed | null`. `done`, `superseded` and a `null` field set `fork_done_at`;
+    `pending` leaves it for the next tick (the row takes part in the recovery rotation like any other); `failed` (the booking system
+    gave up) sends ONE `calendar_sync_failed` alert (`club:alert:calendar_sync_failed:<attempt key>`) and sets the mark only after the
+    admins were told. No usable answer (HTTP 404, `unknown`, `refused`/`cancelled`, a malformed body, a timeout, a network error, 5xx)
+    is repeated every tick until the consultation has started (or the booking is not accepted) or `FORK_COMPLETE_PATIENCE` (6 hours
+    since the hand-over was recorded) has passed; from then on it follows the `failed` rule (one alert, mark after delivery), so a
+    permanently refusing booking system never holds a transfer open silently. After the first error of `complete` in a tick the other
+    rows of that tick do not call it (the club step resets this at the start and the end of every tick; the other steps of those rows
+    go on). A transfer whose booking is gone calls `complete` once (the fork answers `superseded`); if that fails it is closed anyway,
+    with a log line. `completed_at`
     and the give-up of a started consultation require `fork_done_at`. Dry mode calls `complete` too, for a hand-over
     already recorded (finishing what was started, like the other steps); it never creates a call for a booking without a transfer. A refusal
     that no retry can change (bot blocked, chat not found) at a message to a psychologist ends that message like "no chat"; admin alerts are

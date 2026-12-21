@@ -274,5 +274,6 @@ def test_calendar_sync_failed_alert_is_written_for_the_admins_and_names_the_book
     )
 
     assert "календар" in text
-    assert "приглашение клиента" in text
+    assert "события в календарях прежнего и нового психолога, письма участникам и напоминания клиенту" in text
+    assert "в календаре психолога" not in text
     assert "booking_uid=b1" in text

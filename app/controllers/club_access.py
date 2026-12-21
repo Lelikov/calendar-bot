@@ -383,13 +383,17 @@ class ClubAccessController(IClubAccessController):
         self._organizer_bookings_read.clear()
         self._open_rows_read.clear()
         self._snapshot_generated_at = None
+        self.transfer_completer.reset_fork_health()
         try:
-            await self._tick_steps(mode=mode, now=now, counts=counts)
-        except Exception:
-            # An ordinary failure of a step still lets the owed alerts out; a cancellation (a BaseException) does not.
+            try:
+                await self._tick_steps(mode=mode, now=now, counts=counts)
+            except Exception:
+                # A failure of a step still lets the owed alerts out; a cancellation (a BaseException) does not.
+                await self._deliver_owed_alerts(now=now)
+                raise
             await self._deliver_owed_alerts(now=now)
-            raise
-        await self._deliver_owed_alerts(now=now)
+        finally:
+            self.transfer_completer.reset_fork_health()
 
     async def _deliver_owed_alerts(self, *, now: datetime) -> None:
         try:
@@ -1771,6 +1775,9 @@ class ClubAccessController(IClubAccessController):
             (past if started else ahead).append(row)
         if not ahead or not past:
             return [*ahead, *past][:batch]
+        if batch < 2:
+            # One slot cannot be shared: the two kinds take it in turn, a minute each.
+            return ([*ahead, *past] if int(now.timestamp() // 60) % 2 == 0 else [*past, *ahead])[:1]
         reserved = min(len(past), max(1, batch // 4))
         chosen = [*ahead[: batch - reserved], *past[:reserved]]
         return [*chosen, *past[reserved:]][:batch]
