@@ -1419,6 +1419,63 @@ async def test_stuck_reassigned_rows_do_not_delay_an_open_attempt() -> None:
     assert [call.arguments["attempt_key"] for call in env.fork_calls("result")] == ["b1:k"]
 
 
+async def test_reassigned_rows_before_their_start_come_before_rows_past_it() -> None:
+    env = TransferEnv(club_access_recovery_batch=2)
+    env.person(1)
+    env.person(2, unpaid=False)
+    for number in range(3):
+        env.book(f"p{number}", owner=2, version=1, start=NOW - timedelta(hours=1))
+        await env.seed_transfer(
+            f"p{number}:k",
+            booking_uid=f"p{number}",
+            status="reassigned",
+            to_user_uuid=uid(2),
+            result_version=4,
+            created_at=NOW - timedelta(minutes=100 - number),
+        )
+    env.book("a", owner=2, version=1, start=hours(5))
+    await env.seed_transfer("a:k", booking_uid="a", status="reassigned", to_user_uuid=uid(2), result_version=4)
+    seen: list[str] = []
+    original = env.completer.complete_transfer
+
+    async def recorded(*, attempt_key: str) -> bool:
+        seen.append(attempt_key)
+        return await original(attempt_key=attempt_key)
+
+    env.completer.complete_transfer = recorded  # type: ignore[method-assign]
+
+    await env.tick()
+
+    assert seen[0] == "a:k"
+    assert len(seen) == 2  # the batch bound stays
+
+
+async def test_transfers_without_admin_chats_are_paused_and_the_error_is_logged_once() -> None:
+    env = TransferEnv(admin_chat_ids=[])
+    env.person(1)
+    env.person(2, unpaid=False)
+    env.book()
+
+    with capture_logs() as logs:
+        await env.tick()
+
+    assert env.fork_calls("reassign") == []
+    assert env.to_chat(1) == []
+    errors = [log for log in logs if log["log_level"] == "error" and "admin chats" in log["event"]]
+    assert len(errors) == 1
+
+
+async def test_transfers_without_admin_chats_in_dry_mode_are_not_an_error() -> None:
+    env = TransferEnv(admin_chat_ids=[], club_access_dry_run=True)
+    env.person(1)
+    env.book()
+
+    with capture_logs() as logs:
+        await env.tick()
+
+    assert not any("admin chats" in log["event"] for log in logs)
+
+
 async def test_stale_transfer_defers_the_newer_assignment_once(env: TransferEnv) -> None:
     """Seeded webhook: B -> C by hand over the unfinished bot transfer A -> B; the notice to A keeps failing."""
     env.person(3, unpaid=False)

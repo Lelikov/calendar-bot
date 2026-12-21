@@ -247,13 +247,19 @@ class ClubAccessController(IClubAccessController):
     def _transfers_enabled(self, *, mode: WorkMode) -> bool:
         if not self.settings.club_access_transfers_enabled:
             return False
-        if self.settings.club_access_windows_enabled:
-            return True
-        if mode == "live":
+        if not self.settings.club_access_windows_enabled:
+            if mode == "live":
+                logger.error(
+                    "Club access configuration error: transfers are enabled while windows are not, "
+                    "transfers are paused",
+                )
+            return False
+        if mode == "live" and not self.settings.admin_chat_ids:
             logger.error(
-                "Club access configuration error: transfers are enabled while windows are not, transfers are paused",
+                "Club access configuration error: transfers are enabled without admin chats, transfers are paused",
             )
-        return False
+            return False
+        return True
 
     async def _acquire_lock(self) -> str | None:
         try:
@@ -1263,7 +1269,9 @@ class ClubAccessController(IClubAccessController):
             logger.error(f"Unfinished transfers were not read: {type(error).__name__}")  # noqa: TRY400
             unfinished = []
         attempts = [item for item in unfinished if item.status == "open"][:batch]
-        reassigned = [item for item in unfinished if item.status != "open"][:batch]
+        reassigned = (await self._upcoming_first(now=now, rows=[item for item in unfinished if item.status != "open"]))[
+            :batch
+        ]
         for transfer in (*attempts, *reassigned):
             if not await self._keep_lock():
                 return counts
@@ -1284,6 +1292,27 @@ class ClubAccessController(IClubAccessController):
                 action=self._recover_pending(mode=mode, row=row),
             )
         return counts
+
+    async def _upcoming_first(self, *, now: datetime, rows: list[ClubTransferDTO]) -> list[ClubTransferDTO]:
+        """Rows before their consultation go first, so rows past the start (waiting on an alert) cannot starve them.
+
+        The transfer row holds no start, so the booking is read (a few rows at most); a booking that cannot be read
+        counts as past, its row needs the give-up path anyway. Order inside each group stays as stored.
+        """
+        ahead: list[ClubTransferDTO] = []
+        past: list[ClubTransferDTO] = []
+        for row in rows:
+            try:
+                booking = await self.booking_db.get_booking(row.booking_uid)
+            except Exception as error:  # noqa: BLE001
+                logger.warning(
+                    f"Booking of a transfer was not read: {type(error).__name__}",
+                    booking_uid=row.booking_uid,
+                )
+                booking = None
+            started = booking is None or now >= booking.start_time
+            (past if started else ahead).append(row)
+        return [*ahead, *past]
 
     async def _recover_one(self, *, mode: WorkMode, now: datetime, transfer: ClubTransferDTO) -> int:
         uid = transfer.booking_uid

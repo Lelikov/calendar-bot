@@ -157,7 +157,8 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     failed): open attempts are asked for `result` (unknown or running > `club_access_attempt_stale_minutes` ->
     `cancel`), reassigned ones without `completed_at` are completed, deferred reassignments (`club_access_pending_reassign`)
     go to the completer or to `IBookingController.handle_reassigned_for_current`; at most `club_access_recovery_batch`
-    of each per tick. Alerts of a booking are one per booking and kind (`club:alert:<kind>:<uid>`, reset when its row closes).
+    of each per tick (reassigned rows whose consultation is still ahead go before rows past their start). In live mode transfers
+    with an empty `admin_chat_ids` are a configuration error: paused like "transfers on, windows off", one error log per tick. Alerts of a booking are one per booking and kind (`club:alert:<kind>:<uid>`, reset when its row closes).
   - `ClubTransferCompleter` (`controllers/club_transfer.py`, `IClubTransferCompleter`; also `ClubAccessController.complete_transfer`):
     the only acquirer of the booking lock on the hand-over path; under it re-reads the transfer and the booking, tells
     the previous psychologist, moves Zoom (`reassign_organizer_locked`), reads the link again (`published_link_locked`)
@@ -224,7 +225,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     and the Dashboard; entries with a `dedup_key` are upserted. Also answers which sessions still need collection.
   - `adapters/club_access_state.py`: `ClubAccessStateDatabaseAdapter` (`IClubAccessStateDb`) over the service-owned
     `club_access_user`, `club_access_booking`, `club_access_transfer` and `club_access_pending_reassign` tables
-    (`migrations/004_club_access.sql` and `005_club_access_closed_detail.sql`, applied manually; timestamps are naive UTC). Each "only if" rule is one
+    (`migrations/004_club_access.sql`, applied manually and safe to apply again (it also adds `closed_detail` to tables created by an earlier version of the file); timestamps are naive UTC). Each "only if" rule is one
     conditional statement, so repeats are no-ops; a booking has at most one `open` transfer (partial unique index).
   - `ZoomAdapter` Dashboard methods (`get_meeting_metrics`, `get_participants`, `get_participants_qos`, live or
     past) go without retries on 429 and with a 10 s timeout.

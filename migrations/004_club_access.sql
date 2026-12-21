@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS club_access_booking
     admin_alerts        text[]    NOT NULL DEFAULT '{}',
     closed_at           timestamp NULL,
     closed_reason       text      NULL,
+    closed_detail       text      NULL,      -- what a missed deadline was about: freeze, unpaid or too_late
     PRIMARY KEY (booking_uid, booking_user_uuid)
 );
 
@@ -71,3 +72,7 @@ CREATE TABLE IF NOT EXISTS club_access_pending_reassign
     assignment_version integer   NOT NULL,
     created_at         timestamp NOT NULL
 );
+
+-- Environments that applied an earlier 004 (without closed_detail) get the column here.
+ALTER TABLE club_access_booking
+    ADD COLUMN IF NOT EXISTS closed_detail text NULL;
