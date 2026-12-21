@@ -1213,7 +1213,7 @@ async def test_switch_off_leaves_open_attempts_to_recovery(env: TransferEnv) -> 
     await env.tick(NOW + MINUTE)
 
     assert env.state_db.transfers["b1:k9"].status == "open"
-    assert env.row().closed_reason == "switch_off"
+    assert env.row().closed_at is None  # closed only after recovery settles the attempt
     assert [call.method for call in env.fork_calls()] == ["result"]
 
 

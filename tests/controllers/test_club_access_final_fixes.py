@@ -5,7 +5,7 @@ longer matter. Through the public `run` on fakes.
 """
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -20,6 +20,7 @@ from tests.controllers.test_club_access_transfers import (
     MINUTE,
     TransferEnv,
     hours,
+    moved,
     outcome,
     refused,
     warn_and_get_due,
@@ -462,3 +463,119 @@ async def test_a_booking_in_the_middle_of_a_hand_over_is_not_closed_as_gone(env:
     await env.tick(NOW + MINUTE)
 
     assert env.row().closed_at is None
+
+
+# Re-review: no closing that owes the keep notice while a hand-over is unfinished
+
+
+async def open_attempt_then_switch_off(env: TransferEnv) -> datetime:
+    due = await warn_and_get_due(env)
+    env.reassign.script_reassign(BookingReassignError("timeout"))
+    env.reassign.set_result("b1:k1", outcome("in_progress"))
+    await env.tick(due)
+    assert env.state_db.transfers["b1:k1"].status == "open"
+    env.settings.club_access_transfers_enabled = False
+    return due
+
+
+def switch_off_alerts(env: TransferEnv) -> list[str]:
+    return [text for text in env.admin_texts() if "не передана" in text or "остаётся у психолога" in text]
+
+
+async def test_switch_off_leaves_a_row_with_an_open_attempt_until_the_fork_answers_reassigned(
+    env: TransferEnv,
+) -> None:
+    due = await open_attempt_then_switch_off(env)
+    before = len(env.to_chat(1))
+
+    await env.tick(due + MINUTE)
+    await env.tick(due + 2 * MINUTE)
+
+    assert env.row().closed_at is None
+    assert env.to_chat(1)[before:] == []
+    assert switch_off_alerts(env) == []
+
+    env.move("b1", to=2, version=4)  # the fork moved the booking after the timeout
+    env.reassign.set_result("b1:k1", moved())
+    await env.tick(due + 3 * MINUTE)
+    await env.tick(due + 4 * MINUTE)
+
+    assert env.row().closed_reason == "transferred"
+    assert [text for text in env.to_chat(1)[before:] if "передана" in text] == env.to_chat(1)[before:]
+    assert len(env.to_chat(1)[before:]) == 1
+    assert switch_off_alerts(env) == []
+
+
+async def test_switch_off_closes_with_one_notice_and_one_alert_when_the_open_attempt_is_refused(
+    env: TransferEnv,
+) -> None:
+    due = await open_attempt_then_switch_off(env)
+    before = len(env.to_chat(1))
+
+    await env.tick(due + MINUTE)
+    assert env.row().closed_at is None
+    assert env.to_chat(1)[before:] == []
+    env.reassign.set_result("b1:k1", refused("booking_changed"))
+    await env.tick(due + MINUTE + MINUTE // 2)
+    await env.tick(due + 2 * MINUTE)
+    await env.tick(due + 3 * MINUTE)
+
+    assert env.row().closed_reason == "switch_off"
+    assert env.to_chat(1)[before:] == [keep_text(env)]
+    assert len(switch_off_alerts(env)) == 1
+
+
+@pytest.mark.parametrize("reason", ["deadline_missed", "switch_off", "commercial", "not_permitted"])
+@pytest.mark.parametrize("pending", ["open", "reassigned"])
+async def test_no_closing_that_owes_the_keep_notice_goes_through_while_a_hand_over_is_unfinished(
+    env: TransferEnv,
+    reason: str,
+    pending: str,
+) -> None:
+    await promised_row(env)
+    env.book()
+    await env.seed_transfer("b1:k9", status=pending, finished_at=None if pending == "open" else NOW)
+
+    await env.controller._close_booking_row(  # noqa: SLF001
+        booking_uid="b1",
+        user_uuid=uid(1),
+        reason=reason,
+        now=NOW,
+    )
+
+    assert env.row().closed_at is None
+
+
+async def test_a_closing_without_a_notice_still_goes_through_the_shared_helper(env: TransferEnv) -> None:
+    await promised_row(env)
+    env.book()
+    await env.seed_transfer("b1:k9", status="reassigned", result_version=4, finished_at=NOW)
+
+    await env.controller._close_booking_row(  # noqa: SLF001
+        booking_uid="b1",
+        user_uuid=uid(1),
+        reason="transferred",
+        now=NOW,
+    )
+
+    assert env.row().closed_reason == "transferred"
+
+
+# Re-review: the unanswered-attempt alert and the completer's alert are both delivered
+
+
+async def test_an_unanswered_attempt_alert_does_not_hide_the_completers_alert(env: TransferEnv) -> None:
+    due = await warn_and_get_due(env)
+    env.reassign.script_reassign(BookingReassignError("timeout"))
+    env.reassign.set_result("b1:k1", BookingReassignError("401"))
+    env.reassign.set_cancel("b1:k1", BookingReassignError("401"))
+    await env.tick(due)
+    await env.tick(DEADLINE + MINUTE)
+    assert len(incomplete_alerts(env)) == 1
+
+    # The fork answers at last, but only after the start: the completer gives up the missing notices, with its alert.
+    env.reassign.set_result("b1:k1", moved())
+    await env.tick(hours(50) + MINUTE)
+    await env.tick(hours(50) + 2 * MINUTE)
+
+    assert len(incomplete_alerts(env)) == 2

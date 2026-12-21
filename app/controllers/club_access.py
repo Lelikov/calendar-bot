@@ -23,7 +23,7 @@ from uuid import uuid4
 
 import structlog
 
-from app.controllers.club_access_alerts import ClubAlertDelivery
+from app.controllers.club_access_alerts import KEEP_NOTICE_REASONS, ClubAlertDelivery
 from app.controllers.club_access_log import log_action
 from app.controllers.club_access_messages import (
     AlertKind,
@@ -1163,7 +1163,17 @@ class ClubAccessController(IClubAccessController):
         reason: str,
         now: datetime,
         detail: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Close the row; False (nothing closed) when the closing owes the keep notice but a hand-over is unfinished.
+
+        The one place every closing with a keep notice goes through: while an attempt is open or a reassigned
+        transfer is not completed, recovery settles it first and the row is closed on a later tick.
+        """
+        if reason in KEEP_NOTICE_REASONS and (
+            await self.state_db.open_transfer_for_booking(booking_uid=booking_uid) is not None
+            or await self.state_db.unfinished_transfers_for_booking(booking_uid=booking_uid)
+        ):
+            return False
         await self.transfer_completer.close_booking_row(
             booking_uid=booking_uid,
             user_uuid=user_uuid,
@@ -1171,6 +1181,7 @@ class ClubAccessController(IClubAccessController):
             now=now,
             detail=detail,
         )
+        return True
 
     async def _send_to_user(self, *, user: ClubUserDTO, text: str, booking_uid: str | None = None) -> ChatSendOutcome:
         try:
@@ -1703,7 +1714,7 @@ class ClubAccessController(IClubAccessController):
         await self._alert_once(
             mode="live",
             kind="transfer_incomplete",
-            episode_key=f"transfer_incomplete:{current.attempt_key}",
+            episode_key=f"transfer_incomplete:{current.attempt_key}:unanswered",
             ttl_seconds=ALERT_TTL_SECONDS,
             booking_uid=current.booking_uid,
             attempt_key=current.attempt_key,

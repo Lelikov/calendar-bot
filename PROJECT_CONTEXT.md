@@ -189,23 +189,25 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     first live window write touches every linked psychologist, so the limit has to be raised for that tick and restored after
     it. 3) Transfers on (warnings and hand-overs together): first check the fork's token and URL with one real call (a
     `GET <BOOKING_SERVICE_URL>/api/club-access/reassign/<any URL-safe key>` with the bearer token; the expected answer is HTTP 200
-    with outcome `unknown`, 401 means a wrong token and 404 a wrong URL), then switch on. 4) Locks on: raise the limit for the first locking tick, then restore it. Locks are set whether
+    with outcome `unknown` for an unknown attempt key; 401 means the token is wrong OR the fork's `CLUB_ACCESS_SERVICE_TOKEN` is unset or blank; 404 a wrong URL; a key longer than 200 characters answers 400), then switch on. 4) Locks on: raise the limit for the first locking tick, then restore it. Locks are set whether
     or not the psychologist has a Telegram chat (without one the lock still happens and nobody is messaged).
   - Rollback, in this order and never the reverse: 1) locks off, 2) transfers off, 3) windows off. While `CLUB_ACCESS_ENABLED`
     is true and the mode is live, turning a switch off stops only NEW things: no new lock (a lock of ours is still released
     when the psychologist is paid again, and told once), no new or changed non-null window (the windows of a psychologist who
     is no longer unpaid or frozen are still cleared), no warnings or hand-overs. Transfers off closes the unfulfilled
-    promises (`switch_off`, one alert and, if the warning reached the psychologist, a keep notice). Windows off while transfers
+    promises (`switch_off`, one alert and, if the warning reached the psychologist, a keep notice); rows whose hand-over attempt is still open (or reassigned but not completed) are closed only after recovery settles the attempt, not in the same tick. Windows off while transfers
     are on is a configuration error (transfers pause, see below). Before `CLUB_ACCESS_DRY_RUN=true` or
     `CLUB_ACCESS_ENABLED=false` (these two write NOTHING, so psychologists who pay meanwhile stay closed until it is done by
     hand or the step is switched back on) 1) drain the open transfers: `SELECT count(*) FROM club_access_transfer WHERE
     status = 'open' OR (status = 'reassigned' AND completed_at IS NULL);` and `SELECT count(*) FROM
     club_access_pending_reassign;` must both be 0 (or switch to dry mode first and wait: recovery keeps finishing them there);
-    2) check what the bot still holds: `SELECT count(*) FROM club_access_user WHERE locked_by_us;` and `SELECT id FROM users
-    WHERE "clubUnpaidFrom" IS NOT NULL OR "clubFreezeStart" IS NOT NULL OR "clubFreezeEnd" IS NOT NULL;`. Release them by hand
-    for the given ids (`locked` follows from `lockedByAdmin OR lockedByClub` by trigger and is not written): `UPDATE users SET
-    "lockedByClub" = false, "clubUnpaidFrom" = NULL, "clubFreezeStart" = NULL, "clubFreezeEnd" = NULL WHERE id IN (...);` and
-    reset the bot's state row, `UPDATE club_access_user SET locked_by_us = false, lock_pending = false, lock_notice = NULL,
+    2) check what the bot still holds: `SELECT count(*) FROM club_access_user WHERE locked_by_us;`, the ids to release
+    `SELECT user_id FROM club_access_user WHERE locked_by_us;` (list A) and the users with a window
+    `SELECT id FROM users WHERE "clubUnpaidFrom" IS NOT NULL OR "clubFreezeStart" IS NOT NULL OR "clubFreezeEnd" IS NOT NULL;` (list B).
+    Release by hand (`locked` follows from `lockedByAdmin OR lockedByClub` by trigger and is not written): the lock only for
+    list A, a lock the bot does not own must not be cleared: `UPDATE users SET "lockedByClub" = false WHERE id IN (<list A>);`;
+    the windows for list B with its own ids: `UPDATE users SET "clubUnpaidFrom" = NULL, "clubFreezeStart" = NULL,
+    "clubFreezeEnd" = NULL WHERE id IN (<list B>);`; and reset the bot's state row (list A), `UPDATE club_access_user SET locked_by_us = false, lock_pending = false, lock_notice = NULL,
     lock_notice_since = NULL WHERE user_id IN (...);`.
   - One `run(now)` per tick under the non-blocking lock `club:access_step` (120 s); never raises, returns counts of
     `CLUB_RESULT_KEYS`. Modes: `off` (the tick does nothing at all), `dry`, `live`. Dry mode stops new decisions (no warnings, keep notices,
@@ -289,7 +291,9 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     alert about one transfer attempt uses a 7 day key (`club_transfer.ALERT_TTL_SECONDS`) because nothing resets it and it must outlive the attempt.
   - Known limits: `club_access_user.state_version` and `updated_at` are written but never read. A consultation that an admin returns to the same
     unpaid psychologist after a hand-over is not handled again (its row is closed for good). A second warning is possible for the same consultation after
-    paid -> unpaid again (the closed `paid` row is decided afresh).
+    paid -> unpaid again (the closed `paid` row is decided afresh). The `close_row` log line repeats every tick for a hand-over that is
+    reassigned but not yet completed. The keep notice to a psychologist who blocked the bot is retried until the consultation's start
+    (at most 48 h) without a separate admin alert.
 - `MeetingDashboardController`
   - Reads Zoom Dashboard (Metrics API) quality into the meeting log, one `run` per tick under the non-blocking
     Redis lock `zoom:dashboard_poll` and a shared 20 s budget, checked before every Dashboard call and, through the
