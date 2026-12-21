@@ -265,7 +265,7 @@ class BookingController:
             logger.error(f"Club branches of a reassignment failed: {type(error).__name__}", booking_uid=booking_uid)  # noqa: TRY400
             return await self._after_club_failure(progress=progress)
 
-    async def _club_reassignment(self, *, booking_uid: str, progress: "_ClubWebhookProgress") -> bool:
+    async def _club_reassignment(self, *, booking_uid: str, progress: _ClubWebhookProgress) -> bool:
         booking = await self.db.get_booking(booking_uid)
         if booking is None or booking.assignment_version is None:
             return False
@@ -283,9 +283,6 @@ class BookingController:
         Any other answer is not decided here: recovery finishes or cancels the attempt, and the change is deferred
         so that it is handled on the tick whatever the attempt turns out to be.
         """
-        if self.settings.club_access_dry_run:
-            await self._defer(booking=booking)
-            return
         try:
             result = await self.reassign_client.result(attempt_key=transfer.attempt_key)
         except BookingReassignError as error:
@@ -321,7 +318,7 @@ class BookingController:
         )
         await self.transfer_completer.complete_transfer(attempt_key=stored.attempt_key)
 
-    async def _reconcile_transfers(self, *, booking_uid: str, progress: "_ClubWebhookProgress") -> bool:
+    async def _reconcile_transfers(self, *, booking_uid: str, progress: _ClubWebhookProgress) -> bool:
         """Tell a bot hand-over of the current version from an older bot transfer behind a manual change."""
         booking = await self.db.get_booking(booking_uid)
         if booking is None or booking.assignment_version is None:
@@ -335,11 +332,8 @@ class BookingController:
             return True
         older = [
             transfer
-            for transfer in await self.club_state_db.unfinished_transfers()
-            if transfer.booking_uid == booking_uid
-            and transfer.status == "reassigned"
-            and transfer.result_version is not None
-            and transfer.result_version < version
+            for transfer in await self.club_state_db.unfinished_transfers_for_booking(booking_uid=booking_uid)
+            if transfer.result_version is not None and transfer.result_version < version
         ]
         if not older:
             return False
@@ -359,7 +353,7 @@ class BookingController:
             now=datetime.datetime.now(datetime.UTC),
         )
 
-    async def _after_club_failure(self, *, progress: "_ClubWebhookProgress") -> bool:
+    async def _after_club_failure(self, *, progress: _ClubWebhookProgress) -> bool:
         """Answer a failed club branch: defer when possible; the ordinary path only when no hand-over is known."""
         booking = progress.booking
         if booking is not None and booking.assignment_version is not None:
@@ -369,6 +363,12 @@ class BookingController:
                 logger.error(f"Reassignment could not be deferred: {type(error).__name__}", booking_uid=booking.uid)  # noqa: TRY400
             else:
                 return True
+        service_user_id = self.settings.booking_service_user_id
+        if booking is not None and service_user_id is not None and booking.reassign_by_id == service_user_id:
+            # The fork marks a hand-over of the bot with the service user; its transfer row always exists, so
+            # recovery finishes it, and the ordinary path would message the stand-in and double-notify.
+            logger.error("Reassignment made by the bot could not be read from the club state", booking_uid=booking.uid)
+            return True
         return progress.bot_handover
 
     async def handle_reassigned_for_current(self, *, booking_uid: str) -> bool:

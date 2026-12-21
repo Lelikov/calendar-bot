@@ -12,7 +12,6 @@ from app.dtos import (
     ClubAccessDTO,
     ClubBookingStateDTO,
     ClubSnapshotDTO,
-    ClubTransferDTO,
     ClubUserDTO,
     ClubUserStateDTO,
 )
@@ -483,30 +482,8 @@ async def test_dry_run_logs_and_writes_nothing() -> None:
     await env.add_open_booking(2)
     env.snapshot(make_access(1))
     env.club.set_check(uid(2), None)
-    del env.controller._recover_transfers  # the real recovery: dry mode must not call the fork  # noqa: SLF001
-    await env.state_db.insert_transfer(
-        transfer=ClubTransferDTO(
-            attempt_key="b8:k1",
-            booking_uid="b8",
-            from_user_uuid=uid(1),
-            expected_version=1,
-            status="open",
-            created_at=NOW - timedelta(hours=1),
-        ),
-    )
-    await env.state_db.insert_transfer(
-        transfer=ClubTransferDTO(
-            attempt_key="b9:k1",
-            booking_uid="b9",
-            from_user_uuid=uid(1),
-            expected_version=1,
-            status="reassigned",
-            to_user_uuid=uid(3),
-            result_version=2,
-            created_at=NOW - timedelta(hours=1),
-        ),
-    )
-    await env.state_db.defer_reassign(booking_uid="b9", assignment_version=3, now=NOW)
+    # The real recovery: nothing is in flight, so it calls nothing.
+    del env.controller._recover_transfers  # noqa: SLF001
     users_before = dict(env.booking_db.users)
     rows_before = dict(env.state_db.user_rows)
     bookings_before = dict(env.state_db.booking_rows)
@@ -516,7 +493,7 @@ async def test_dry_run_logs_and_writes_nothing() -> None:
     with capture_logs() as logs:
         result = await env.run()
 
-    assert result == {**ZEROS, "club_windows": 1, "club_unlocked": 1, "club_transferred": 1}
+    assert result == {**ZEROS, "club_windows": 1, "club_unlocked": 1}
     assert env.reassign.calls == []
     assert env.meeting.calls == []
     env.booking_controller.handle_reassigned_for_current.assert_not_awaited()
@@ -533,9 +510,7 @@ async def test_dry_run_logs_and_writes_nothing() -> None:
     assert any("write_windows" in event and uid(1) in event for event in events)
     assert any("cleanup" in event and uid(2) in event for event in events)
     assert any("create_state_row" in event and uid(1) in event for event in events)
-    assert any("would_ask_result" in event and "b8" in event for event in events)
-    assert any("would_complete" in event and "b9" in event for event in events)
-    assert any("would_process_pending_reassign" in event and "b9" in event for event in events)
+    assert not any("would_ask_result" in event or "would_complete" in event for event in events)
 
 
 async def test_dry_run_does_not_alert_or_remember_anything() -> None:

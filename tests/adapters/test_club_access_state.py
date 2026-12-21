@@ -509,3 +509,16 @@ async def test_latest_transfer_for_booking_takes_the_newest() -> None:
     assert "LIMIT 1" in query
     assert values == {"booking_uid": "b1"}
     assert result is not None
+
+
+async def test_unfinished_transfers_for_booking_reads_one_booking_by_result_version() -> None:
+    sql = FakeSqlExecutor(fetch_all_result=[_transfer_row(status="reassigned")])
+
+    result = await ClubAccessStateDatabaseAdapter(sql).unfinished_transfers_for_booking(booking_uid="b1")
+
+    [(query, values)] = sql.fetch_all_calls
+    query = " ".join(query.split())
+    assert values == {"booking_uid": "b1"}
+    assert "booking_uid = :booking_uid AND status = 'reassigned' AND completed_at IS NULL" in query
+    assert "ORDER BY result_version" in query
+    assert [transfer.attempt_key for transfer in result] == ["k1"]

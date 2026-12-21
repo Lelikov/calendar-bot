@@ -489,3 +489,18 @@ async def test_latest_transfer_for_booking_is_the_newest_in_any_status() -> None
 
     assert (await db.latest_transfer_for_booking(booking_uid="b1")).attempt_key == "k2"  # type: ignore[union-attr]
     assert await db.latest_transfer_for_booking(booking_uid="b2") is None
+
+
+async def test_unfinished_transfers_for_booking_are_only_that_bookings_reassigned_rows_by_version() -> None:
+    db = FakeClubAccessStateDb()
+    await db.insert_transfer(transfer=_transfer(attempt_key="k1", status="reassigned", result_version=5))
+    await db.insert_transfer(transfer=_transfer(attempt_key="k2", status="reassigned", result_version=4))
+    await db.insert_transfer(
+        transfer=_transfer(attempt_key="k3", status="reassigned", result_version=3, completed_at=T1),
+    )
+    await db.insert_transfer(transfer=_transfer(attempt_key="k4", booking_uid="b2", status="reassigned"))
+    await db.insert_transfer(transfer=_transfer(attempt_key="k5", status="refused"))
+
+    found = await db.unfinished_transfers_for_booking(booking_uid="b1")
+
+    assert [t.attempt_key for t in found] == ["k2", "k1"]

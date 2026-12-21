@@ -54,19 +54,16 @@ class ClubAlertDelivery:
         self.notification_controller = notification_controller
         self.settings = settings
 
-    async def deliver(self, *, dry: bool, now: datetime, keep_lock: Callable[[], Awaitable[bool]]) -> None:
-        """Send the owed alerts of recent rows, marking each after it was delivered; dry mode only logs them.
+    async def deliver(self, *, now: datetime, keep_lock: Callable[[], Awaitable[bool]]) -> None:
+        """Send the owed alerts of recent rows, marking each after it was delivered (dry mode too).
 
         `keep_lock` is awaited once before the first send; False (the step lock is lost) stops the pass.
         """
         rows = await self.state_db.recent_booking_states(since=now - LOOKBACK)
         owing = [row for row in rows if owed_kinds(row=row)][:ROWS_PER_TICK]
-        if owing and not dry and not await keep_lock():
+        if owing and not await keep_lock():
             return
         for row in owing:
-            if dry:
-                logger.info(f"Club access dry run: alert owed by booking {row.booking_uid}: {owed_kinds(row=row)}")
-                continue
             try:
                 await self._deliver_row(row=row)
             except Exception as error:  # noqa: BLE001

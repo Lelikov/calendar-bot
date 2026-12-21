@@ -99,13 +99,15 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     club state db, the reassign client and `IClubTransferCompleter` (never the club controller: it depends on this one).
     1) An open transfer exists (the command answer is not stored): `result(attempt_key)`; `reassigned` -> `finish_transfer`
     (False: follow the stored status) -> close the previous psychologist's club row as `transferred`
-    (`completer.close_booking_row`, the same helper the step uses) -> `complete_transfer`. Any other answer, an error, or
-    dry mode -> `defer_reassign(booking, current version)` and return (recovery owns finishing the attempt).
+    (`completer.close_booking_row`, the same helper the step uses) -> `complete_transfer`. Any other answer or an error
+    -> `defer_reassign(booking, current version)` and return (recovery owns finishing the attempt). Dry mode behaves as
+    live here: a webhook for a bot hand-over is completed (Zoom moved, messages sent) because the fork already moved it.
     2) Otherwise re-read the booking: a transfer with `result_version == assignment_version` -> `complete_transfer`; an
-    unfinished older bot transfer -> `complete_transfer` for it (queues the current assignment, skips itself as stale),
+    unfinished older bot transfer of this booking (`unfinished_transfers_for_booking`) -> `complete_transfer` for it (queues the current assignment, skips itself as stale),
     the ordinary path for the current version, and `clear_pending_reassign` only when that path returned True.
     3) Otherwise the ordinary path. A failure in 1-2 never reaches the caller: it is logged (class name), the change is
-    deferred when possible, and the ordinary path runs only when no bot hand-over is known for the booking.
+    deferred when possible; when it cannot be, a booking whose `reassign_by_id` is the service user (the fork's mark of a bot
+    hand-over) is left to recovery, and the ordinary path runs only when no bot hand-over is known for the booking.
 - `BookingConstraintsAnalyzer`
   - Enforces constraints:
     - minimum interval between bookings,
@@ -154,7 +156,15 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     gets its owner from `zoom_meeting` by Zoom ID, or from the log itself for a recreated meeting.
 - `ClubAccessController` (`IClubAccessController`)
   - One `run(now)` per tick under the non-blocking lock `club:access_step` (120 s); never raises, returns counts of
-    `CLUB_RESULT_KEYS`. Modes: `off`, `dry` (only logs `Club access dry run: ...`, writes nothing), `live`.
+    `CLUB_RESULT_KEYS`. Modes: `off` (the tick does nothing at all), `dry`, `live`. Dry mode stops new decisions (no warnings, keep notices,
+    attempts, closures by decision, window writes, cleanups or locks; it only logs `Club access dry run: ...`) but never the
+    finishing of what was already started: recovery (open attempts: `result`/`cancel`/`finish_transfer`, reassigned transfers,
+    deferred reassignments) and the owed alerts of existing rows run as in live mode, with one warning per tick when
+    something in flight is finished. With nothing in flight dry mode writes nothing and calls nothing.
+    Rollout note: `CLUB_ACCESS_ENABLED=false` stops the tick entirely and nothing finishes unfinished work while it is off.
+    Before switching it off check that nothing is in flight: `SELECT count(*) FROM club_access_transfer WHERE status = 'open' OR
+    (status = 'reassigned' AND completed_at IS NULL);` and `SELECT count(*) FROM club_access_pending_reassign;` must both be 0
+    (or switch to dry mode first and wait until they are).
   - Reads the club snapshot (`club:last_fresh_snapshot`, `club:first_run`; stale or failed -> one `stale_snapshot`
     alert per episode, key `club:alert:<episode>` 24 h, reset by the next fresh snapshot), plans window writes and
     cleanup of users the club answers 404 for, checks `club_access_max_changes_per_tick` before the first write
@@ -169,7 +179,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     failed): open attempts are asked for `result` (unknown or running > `club_access_attempt_stale_minutes` ->
     `cancel`), reassigned ones without `completed_at` are completed, deferred reassignments (`club_access_pending_reassign`)
     go to the completer or to `IBookingController.handle_reassigned_for_current`; at most `club_access_recovery_batch`
-    of each per tick (reassigned rows whose consultation is still ahead go before rows past their start). In live mode transfers
+    of each per tick (reassigned rows whose consultation is still ahead go before rows past their start; at most 5 x the batch of the oldest rows are examined, their starts come from one `get_booking_starts` query). In live mode transfers
     with an empty `admin_chat_ids` are a configuration error: paused like "transfers on, windows off", one error log per tick. Alerts of a booking are one per booking and kind (`club:alert:<kind>:<uid>`, reset when its row closes).
   - `ClubTransferCompleter` (`controllers/club_transfer.py`, `IClubTransferCompleter`; also `ClubAccessController.complete_transfer`):
     the only acquirer of the booking lock on the hand-over path; under it re-reads the transfer and the booking, tells

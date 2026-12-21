@@ -280,6 +280,15 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
         rows = await self.sql.fetch_all(query, {})
         return [self._to_transfer(row) for row in rows]
 
+    async def unfinished_transfers_for_booking(self, *, booking_uid: str) -> list[ClubTransferDTO]:
+        query = f"""
+                SELECT {_TRANSFER_COLUMNS} FROM club_access_transfer
+                WHERE booking_uid = :booking_uid AND status = 'reassigned' AND completed_at IS NULL
+                ORDER BY result_version, created_at, attempt_key
+                """  # noqa: S608
+        rows = await self.sql.fetch_all(query, {"booking_uid": booking_uid})
+        return [self._to_transfer(row) for row in rows]
+
     async def open_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None:
         query = f"""
                 SELECT {_TRANSFER_COLUMNS} FROM club_access_transfer

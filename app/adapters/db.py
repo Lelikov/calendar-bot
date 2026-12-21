@@ -168,6 +168,17 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
             return self._fill_booking_dto(row)
         return None
 
+    async def get_booking_starts(self, *, booking_uids: list[str]) -> dict[str, tuple[datetime.datetime, str]]:
+        if not booking_uids:
+            return {}
+        query = """
+            SELECT uid, "startTime", status
+            FROM public."Booking"
+            WHERE uid = ANY(CAST(:uids AS text[]))
+        """
+        rows = await self.sql.fetch_all(query, {"uids": list(booking_uids)})
+        return {row["uid"]: (row["startTime"].replace(tzinfo=UTC), row["status"]) for row in rows}
+
     async def update_booking_meeting_url(self, booking_uid: str, url: str, metadata_key: str) -> None:
         query = """
             UPDATE public."Booking"

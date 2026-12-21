@@ -29,6 +29,10 @@ class IBookingDatabaseAdapter(Protocol):
 
     async def get_booking(self, booking_uid: str) -> BookingDTO | None: ...
 
+    async def get_booking_starts(self, *, booking_uids: list[str]) -> dict[str, tuple[datetime.datetime, str]]:
+        """Start time (UTC) and status of each existing booking in one query; unknown uids are absent."""
+        ...
+
     async def update_booking_meeting_url(self, booking_uid: str, url: str, metadata_key: str) -> None: ...
 
     async def get_bookings(

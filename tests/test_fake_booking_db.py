@@ -202,3 +202,14 @@ async def test_booking_reads_show_the_current_user_like_the_sql_join() -> None:
         assert booking.user.locked is True
         assert (booking.user.name, booking.user.email) == ("Jane", "u1@example.test")
     assert db.bookings[0].user.locked is False
+
+
+async def test_get_booking_starts_answers_known_uids_only_and_records_the_call() -> None:
+    db = FakeBookingDb()
+    db.bookings.append(make_booking(uid="in", start_time=T0, status="accepted"))
+    db.bookings.append(make_booking(uid="other", start_time=T0))
+
+    found = await db.get_booking_starts(booking_uids=["in", "missing"])
+
+    assert found == {"in": (T0, "accepted")}
+    assert db.get_booking_starts_calls == [["in", "missing"]]

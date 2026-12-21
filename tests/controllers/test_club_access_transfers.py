@@ -1222,8 +1222,6 @@ async def test_dry_mode_logs_intentions_and_changes_nothing() -> None:
     env.person(2, unpaid=False)
     env.book()
     env.book("b2", start=hours(40), event_type_id=COMMERCIAL)
-    await env.seed_transfer("b3:open", booking_uid="b3")
-    await env.seed_transfer("b4:done", booking_uid="b4", status="reassigned", to_user_uuid=uid(2), result_version=4)
     rows_before = dict(env.state_db.booking_rows)
     transfers_before = dict(env.state_db.transfers)
 
@@ -1240,8 +1238,7 @@ async def test_dry_mode_logs_intentions_and_changes_nothing() -> None:
     events = [log["event"] for log in logs if log["event"].startswith("Club access dry run:")]
     assert any("warn" in event and "b1" in event for event in events)
     assert any("keep" in event and "b2" in event for event in events)
-    assert any("would_ask_result" in event and "b3" in event for event in events)
-    assert any("would_complete" in event and "b4" in event for event in events)
+    assert env.state_db.pending == {}
 
 
 # Deferred reassignments (seeded webhook state)
@@ -1451,6 +1448,26 @@ async def test_reassigned_rows_before_their_start_come_before_rows_past_it() -> 
     assert len(seen) == 2  # the batch bound stays
 
 
+async def test_recovery_reads_the_starts_of_the_oldest_rows_in_one_query() -> None:
+    env = TransferEnv(club_access_recovery_batch=2)
+    env.person(1)
+    env.person(2, unpaid=False)
+    for number in range(12):
+        env.book(f"p{number:02d}", owner=2, version=1, start=hours(5))
+        await env.seed_transfer(
+            f"p{number:02d}:k",
+            booking_uid=f"p{number:02d}",
+            status="reassigned",
+            to_user_uuid=uid(2),
+            result_version=4,
+            created_at=NOW - timedelta(minutes=100 - number),
+        )
+
+    await env.tick()
+
+    assert env.booking_db.get_booking_starts_calls == [[f"p{number:02d}" for number in range(10)]]  # 5 x the batch
+
+
 async def test_transfers_without_admin_chats_are_paused_and_the_error_is_logged_once() -> None:
     env = TransferEnv(admin_chat_ids=[])
     env.person(1)
@@ -1531,7 +1548,7 @@ async def test_a_closing_alert_is_owed_after_the_closing_tick(env: TransferEnv) 
     assert env.row().admin_alerts == ("deadline_missed",)
 
 
-async def test_owed_alerts_are_only_logged_in_dry_mode() -> None:
+async def test_owed_alerts_of_existing_rows_are_delivered_in_dry_mode() -> None:
     env = TransferEnv(club_access_dry_run=True)
     env.person(1)
     await env.state_db.insert_booking_state(
@@ -1549,9 +1566,9 @@ async def test_owed_alerts_are_only_logged_in_dry_mode() -> None:
     with capture_logs() as logs:
         await env.tick()
 
-    assert env.notifications.sent == []
-    assert env.state_db.booking_rows[("b1", uid(1))].admin_alerts == ()
-    assert any("alert owed" in log["event"] for log in logs)
+    assert len(env.admin_texts()) == 2  # the keep decision and the undelivered warning
+    assert env.state_db.booking_rows[("b1", uid(1))].admin_alerts != ()
+    assert not any("alert owed" in log["event"] for log in logs)
 
 
 # Deadline on a fresh clock
@@ -2287,3 +2304,78 @@ async def test_stop_after_queueing_before_old_transfer_completed() -> None:
     assert parts.registrants() == ["u3@example.test"]
     assert parts.links_sent_to() == [(3, "https://short.test/b1")]
     assert await env.state_db.pending_reassigns() == []
+
+
+# Dry mode finishes what is already in flight
+
+
+async def test_dry_mode_finishes_what_is_already_in_flight_and_warns_once_per_tick() -> None:
+    env, parts = await dry_in_flight_env()
+    env.reassign.set_result("b1:k1", moved(2, 4))
+    await env.seed_transfer("b1:k1")
+    env.move("b1", to=2, version=4, by=None)
+
+    with capture_logs() as logs:
+        result = await env.tick(NOW + MINUTE)
+        again = await env.tick(NOW + 2 * MINUTE)
+
+    assert result["club_transferred"] == 1
+    assert again["club_transferred"] == 0
+    assert [call.method for call in env.fork_calls()] == ["result"]
+    assert env.state_db.transfers["b1:k1"].completed_at is not None
+    assert env.row().closed_reason == "transferred"
+    assert parts.organizer_email() == "u2@example.test"
+    assert new_organizer_links(env) == ["https://short.test/b1"]
+    warnings = [log for log in logs if log["log_level"] == "warning" and "dry" in log["event"].lower()]
+    assert len(warnings) == 1
+
+
+async def test_dry_mode_cancels_a_stuck_attempt_and_processes_a_deferred_reassignment() -> None:
+    env, parts = await dry_in_flight_env()
+    await env.seed_transfer("b1:k1", created_at=NOW - timedelta(hours=1))
+    env.reassign.set_result("b1:k1", outcome("unknown"))
+    env.reassign.set_cancel("b1:k1", refused("booking_changed"))
+    env.move("b1", to=3, version=5, by=1)
+    await env.state_db.defer_reassign(booking_uid="b1", assignment_version=5, now=NOW)
+
+    await env.tick(NOW + MINUTE)
+
+    assert [call.method for call in env.fork_calls()] == ["result", "cancel"]
+    assert env.state_db.transfers["b1:k1"].status == "refused"
+    assert await env.state_db.pending_reassigns() == []
+    assert parts.organizer_email() == "u3@example.test"
+
+
+async def test_a_clean_dry_run_writes_nothing_and_calls_nothing() -> None:
+    env, parts = await dry_in_flight_env()
+    rows = dict(env.state_db.booking_rows)
+
+    with capture_logs() as logs:
+        result = await env.tick(NOW + MINUTE)
+
+    assert result["club_transferred"] == 0
+    assert env.fork_calls() == []
+    assert parts.zoom_client.calls == []
+    assert env.state_db.transfers == {}
+    assert await env.state_db.pending_reassigns() == []
+    assert env.state_db.booking_rows == rows
+    assert not any(log["log_level"] == "warning" for log in logs)
+
+
+async def dry_in_flight_env() -> tuple[TransferEnv, RealParts]:
+    """Dry mode, real controllers, the club row and the warning of an earlier live run already there."""
+    env = TransferEnv(club_access_dry_run=False)
+    env.person(1)
+    env.person(2, unpaid=False)
+    env.person(3, unpaid=False)
+    env.book(version=3)
+    parts = RealParts(env)
+    await parts.publish_links()
+    env.rewire(meeting=parts.meeting, booking_controller=parts.booking_controller, completer=parts.completer)
+    await env.tick()
+    env.settings.club_access_dry_run = True
+    return env, parts
+
+
+def new_organizer_links(env: TransferEnv) -> list[str | None]:
+    return [call.meeting_url for call in env.notifications.new_organizer_calls]

@@ -226,3 +226,28 @@ async def test_booking_without_the_fork_column_reads_assignment_version_none() -
 
     assert booking is not None
     assert (booking.assignment_version, listed.assignment_version, organizer.assignment_version) == (None, None, None)
+
+
+async def test_get_booking_starts_without_uids_does_not_query() -> None:
+    sql = FakeSqlExecutor()
+
+    assert await BookingDatabaseAdapter(sql).get_booking_starts(booking_uids=[]) == {}
+
+    assert sql.fetch_all_calls == []
+
+
+async def test_get_booking_starts_reads_all_uids_in_one_parameterised_query() -> None:
+    sql = FakeSqlExecutor(
+        fetch_all_result=[
+            {"uid": "b1", "startTime": NAIVE, "status": "accepted"},
+            {"uid": "b2", "startTime": NAIVE, "status": "cancelled"},
+        ],
+    )
+
+    found = await BookingDatabaseAdapter(sql).get_booking_starts(booking_uids=["b1", "b2", "gone"])
+
+    assert found == {"b1": (NOW, "accepted"), "b2": (NOW, "cancelled")}
+    assert found["b1"][0].tzinfo is not None
+    [(query, values)] = sql.fetch_all_calls
+    assert values == {"uids": ["b1", "b2", "gone"]}
+    assert "uid = ANY(CAST(:uids AS text[]))" in query

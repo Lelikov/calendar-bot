@@ -133,6 +133,10 @@ class IClubAccessStateDb(Protocol):
         """Open transfers and reassigned ones without completed_at, oldest first."""
         ...
 
+    async def unfinished_transfers_for_booking(self, *, booking_uid: str) -> list[ClubTransferDTO]:
+        """Reassigned transfers of the booking without completed_at, oldest result version first."""
+        ...
+
     async def open_transfer_for_booking(self, *, booking_uid: str) -> ClubTransferDTO | None: ...
 
     async def insert_transfer(self, *, transfer: ClubTransferDTO) -> None:

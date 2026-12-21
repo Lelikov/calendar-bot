@@ -34,7 +34,7 @@ WEBHOOK = make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED, uid="b1")
 
 
 async def webhook_env(**settings: Any) -> tuple[TransferEnv, RealParts]:
-    env = TransferEnv(booking_service_user_id=SERVICE, **settings)
+    env = TransferEnv(**{"booking_service_user_id": SERVICE, **settings})
     env.person(1)
     env.person(2, unpaid=False)
     env.person(3, unpaid=False)
@@ -225,6 +225,8 @@ async def test_repeated_webhook_sends_nothing_new() -> None:
     env, parts = await webhook_env()
     await open_attempt(env)
     await webhook(parts)
+    assert new_hosts(env) == [(2, LINK)]  # the club path was taken ...
+    assert ordinary(parts) == []  # ... and the ordinary path was not
     sent = everything_sent(env, parts)
     calls = len(env.fork_calls())
 
@@ -441,16 +443,18 @@ async def test_booking_without_an_assignment_version_takes_the_ordinary_path() -
     env.meeting.reassign_organizer.assert_awaited_once()
 
 
-async def test_dry_mode_with_an_open_attempt_defers_and_never_calls_the_fork() -> None:
+async def test_dry_mode_webhook_completes_a_bot_hand_over_like_live_mode() -> None:
     env, parts = await webhook_env(club_access_dry_run=True)
+    warned = len(env.to_chat(1))
     await open_attempt(env)
-    sent = everything_sent(env, parts)
 
     await webhook(parts)
 
-    assert env.fork_calls() == []
-    assert await pending(env) == [4]
-    assert everything_sent(env, parts) == sent
+    assert [call.method for call in env.fork_calls()] == ["result"]
+    assert len(env.to_chat(1)) == warned + 1
+    assert new_hosts(env) == [(2, LINK)]
+    assert parts.registrants() == ["u2@example.test"]
+    assert ordinary(parts) == []
 
 
 async def test_dry_mode_without_an_open_attempt_takes_the_ordinary_path_and_never_calls_the_fork() -> None:
@@ -503,7 +507,12 @@ async def test_failing_completer_defers_and_nobody_is_notified_by_the_ordinary_p
 async def test_dead_club_state_without_knowledge_of_a_hand_over_falls_back_to_the_ordinary_path() -> None:
     env, parts = await webhook_env()
     await hand_over_by_hand(env)
-    for name in ("open_transfer_for_booking", "defer_reassign", "transfer_by_result", "unfinished_transfers"):
+    for name in (
+        "open_transfer_for_booking",
+        "defer_reassign",
+        "transfer_by_result",
+        "unfinished_transfers_for_booking",
+    ):
         setattr(env.state_db, name, AsyncMock(side_effect=RuntimeError("down")))
 
     await webhook(parts)
@@ -521,3 +530,44 @@ async def test_dead_club_state_with_a_known_open_attempt_does_nothing_at_all() -
     await webhook(parts)
 
     assert everything_sent(env, parts) == sent
+
+
+async def test_webhook_reads_only_the_transfers_of_its_booking() -> None:
+    env, parts = await webhook_env()
+    await unfinished_transfer_then_manual_change(env)
+    env.state_db.unfinished_transfers = AsyncMock(side_effect=AssertionError("full scan"))  # type: ignore[method-assign]
+
+    await webhook(parts)
+
+    assert parts.registrants() == ["u3@example.test"]
+    assert await pending(env) == []
+
+
+async def test_dead_club_state_with_the_service_user_as_the_changer_is_a_bot_hand_over() -> None:
+    env, parts = await webhook_env()
+    env.move("b1", to=2, version=4, by=SERVICE)  # the fork's mark of a hand-over by the bot
+    sent = everything_sent(env, parts)
+    for name in (
+        "open_transfer_for_booking",
+        "defer_reassign",
+        "transfer_by_result",
+        "unfinished_transfers_for_booking",
+    ):
+        setattr(env.state_db, name, AsyncMock(side_effect=RuntimeError("down")))
+
+    await webhook(parts)  # never raises
+
+    assert everything_sent(env, parts) == sent
+    assert parts.zoom_client.calls == []
+    assert env.to_chat(SERVICE) == []
+
+
+async def test_dead_club_state_without_a_service_user_does_not_mistake_an_empty_changer_for_the_bot() -> None:
+    env, parts = await webhook_env(booking_service_user_id=None)
+    env.move("b1", to=3, version=5, by=None)
+    for name in ("open_transfer_for_booking", "defer_reassign"):
+        setattr(env.state_db, name, AsyncMock(side_effect=RuntimeError("down")))
+
+    await webhook(parts)
+
+    assert [(user, event) for user, event, _link in ordinary(parts)] == [(3, TriggerEvent.BOOKING_CREATED)]

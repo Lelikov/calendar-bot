@@ -28,6 +28,7 @@ from app.controllers.club_access_messages import (
     warn_transfer_unpaid,
 )
 from app.controllers.club_access_rules import ClubTimings, first_decision, transfer_due, unpaid_reason
+from app.controllers.club_transfer import ALERT_KEY_PREFIX
 from app.dtos import (
     BookingDTO,
     ClubAccessDTO,
@@ -61,9 +62,10 @@ CLUB_RESULT_KEYS = ("club_windows", "club_warned", "club_transferred", "club_loc
 
 LOCK_KEY = "club:access_step"
 LOCK_TTL_SECONDS = 120
+# Reassigned rows examined per tick, in multiples of the recovery batch: their starts come from one query.
+EXAMINED_PER_BATCH = 5
 LAST_FRESH_SNAPSHOT_KEY = "club:last_fresh_snapshot"
 FIRST_RUN_KEY = "club:first_run"
-ALERT_KEY_PREFIX = "club:alert:"
 # One alert per episode; the key is also reset explicitly when the episode ends, the TTL only bounds a lost reset.
 ALERT_EPISODE_TTL_SECONDS = 24 * 60 * 60
 STALE_EPISODE = "stale_snapshot"
@@ -297,13 +299,13 @@ class ClubAccessController(IClubAccessController):
             await self._tick_steps(mode=mode, now=now, counts=counts)
         except Exception:
             # An ordinary failure of a step still lets the owed alerts out; a cancellation (a BaseException) does not.
-            await self._deliver_owed_alerts(mode=mode, now=now)
+            await self._deliver_owed_alerts(now=now)
             raise
-        await self._deliver_owed_alerts(mode=mode, now=now)
+        await self._deliver_owed_alerts(now=now)
 
-    async def _deliver_owed_alerts(self, *, mode: WorkMode, now: datetime) -> None:
+    async def _deliver_owed_alerts(self, *, now: datetime) -> None:
         try:
-            await self.alerts.deliver(dry=mode == "dry", now=now, keep_lock=self._keep_lock)
+            await self.alerts.deliver(now=now, keep_lock=self._keep_lock)
         except Exception as error:  # noqa: BLE001
             logger.error(f"Club access alerts of booking rows failed: {type(error).__name__}")  # noqa: TRY400
 
@@ -1253,25 +1255,31 @@ class ClubAccessController(IClubAccessController):
     async def _recover_transfers(self, *, mode: WorkMode, now: datetime) -> dict[str, int]:
         """Bring unfinished transfers to an end: open attempts first, then reassigned rows, then deferred changes.
 
-        Each group is bounded per tick on its own, so rows that cannot finish never starve the open attempts.
+        Dry mode stops new decisions, never the finishing of operations already started: this runs as in live mode,
+        and a dry tick that finishes something says so in one warning. With nothing in flight it reads and does
+        nothing else. Each group is bounded per tick on its own, so rows that cannot finish never starve the open
+        attempts.
         """
         counts = {"club_transferred": 0}
         batch = self.settings.club_access_recovery_batch
+        warned = False
         try:
             unfinished = await self.state_db.unfinished_transfers()
         except Exception as error:  # noqa: BLE001
             logger.error(f"Unfinished transfers were not read: {type(error).__name__}")  # noqa: TRY400
             unfinished = []
         attempts = [item for item in unfinished if item.status == "open"][:batch]
-        reassigned = (await self._upcoming_first(now=now, rows=[item for item in unfinished if item.status != "open"]))[
-            :batch
-        ]
-        for transfer in (*attempts, *reassigned):
+        reassigned = await self._upcoming_first(
+            now=now,
+            rows=[item for item in unfinished if item.status != "open"][: batch * EXAMINED_PER_BATCH],
+        )
+        for transfer in (*attempts, *reassigned[:batch]):
             if not await self._keep_lock():
                 return counts
+            warned = warned or self._warn_dry_recovery(mode=mode)
             counts["club_transferred"] += await self._safely(
                 booking_uid=transfer.booking_uid,
-                action=self._recover_one(mode=mode, now=now, transfer=transfer),
+                action=self._recover_one(now=now, transfer=transfer),
             )
         try:
             pending = (await self.state_db.pending_reassigns())[:batch]
@@ -1281,40 +1289,47 @@ class ClubAccessController(IClubAccessController):
         for row in pending:
             if not await self._keep_lock():
                 return counts
+            warned = warned or self._warn_dry_recovery(mode=mode)
             counts["club_transferred"] += await self._safely(
                 booking_uid=row.booking_uid,
-                action=self._recover_pending(mode=mode, row=row),
+                action=self._recover_pending(row=row),
             )
         return counts
+
+    @staticmethod
+    def _warn_dry_recovery(*, mode: WorkMode) -> bool:
+        """Log once per tick that dry mode finishes an operation that was already started; True once logged."""
+        if mode != "dry":
+            return False
+        logger.warning("Club access dry run: finishing a hand-over or a deferred reassignment already in flight")
+        return True
 
     async def _upcoming_first(self, *, now: datetime, rows: list[ClubTransferDTO]) -> list[ClubTransferDTO]:
         """Rows before their consultation go first, so rows past the start (waiting on an alert) cannot starve them.
 
-        The transfer row holds no start, so the booking is read (a few rows at most); a booking that cannot be read
-        counts as past, its row needs the give-up path anyway. Order inside each group stays as stored.
+        The transfer row holds no start, so the starts of all examined rows come from one query; a booking that is
+        missing or cannot be read counts as past, its row needs the give-up path anyway. Order inside each group
+        stays as stored.
         """
+        if not rows:
+            return []
+        try:
+            starts = await self.booking_db.get_booking_starts(booking_uids=[row.booking_uid for row in rows])
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"Starts of the bookings of transfers were not read: {type(error).__name__}")
+            starts = {}
         ahead: list[ClubTransferDTO] = []
         past: list[ClubTransferDTO] = []
         for row in rows:
-            try:
-                booking = await self.booking_db.get_booking(row.booking_uid)
-            except Exception as error:  # noqa: BLE001
-                logger.warning(
-                    f"Booking of a transfer was not read: {type(error).__name__}",
-                    booking_uid=row.booking_uid,
-                )
-                booking = None
-            started = booking is None or now >= booking.start_time
+            known = starts.get(row.booking_uid)
+            started = known is None or now >= known[0]
             (past if started else ahead).append(row)
         return [*ahead, *past]
 
-    async def _recover_one(self, *, mode: WorkMode, now: datetime, transfer: ClubTransferDTO) -> int:
+    async def _recover_one(self, *, now: datetime, transfer: ClubTransferDTO) -> int:
         uid = transfer.booking_uid
         self._recovered.add(uid)
         if transfer.status == "reassigned":
-            if mode == "dry":
-                logger.info(f"Club access dry run: would_complete transfer of booking {uid}")
-                return 1
             # A crash between recording the result and closing the row leaves the row open: close it idempotently.
             await self._close_booking_row(
                 booking_uid=uid,
@@ -1323,9 +1338,6 @@ class ClubAccessController(IClubAccessController):
                 now=now,
             )
             return int(await self.transfer_completer.complete_transfer(attempt_key=transfer.attempt_key))
-        if mode == "dry":
-            logger.info(f"Club access dry run: would_ask_result of the attempt for booking {uid}")
-            return 0
         try:
             outcome = await self.reassign_client.result(attempt_key=transfer.attempt_key)
         except BookingReassignError as error:
@@ -1347,16 +1359,13 @@ class ClubAccessController(IClubAccessController):
             return 0
         return await self._settle(now=now, transfer=transfer, outcome=answer, command=False)
 
-    async def _recover_pending(self, *, mode: WorkMode, row: PendingReassignDTO) -> int:
+    async def _recover_pending(self, *, row: PendingReassignDTO) -> int:
         """Handle a change of psychologist that was deferred because the club step was busy with the booking.
 
         The row is cleared only when the handling worked; when the Zoom step failed it stays for the next tick, and
         once the consultation has started it is cleared anyway, with one alert.
         """
         uid = row.booking_uid
-        if mode == "dry":
-            logger.info(f"Club access dry run: would_process_pending_reassign of booking {uid}")
-            return 0
         if await self.state_db.open_transfer_for_booking(booking_uid=uid) is not None:
             return 0
         booking = await self.booking_db.get_booking(uid)

@@ -646,6 +646,7 @@ class FakeBookingDb(IBookingDatabaseAdapter):
     def __init__(self) -> None:
         self.users: dict[int, ClubUserDTO] = {}
         self.bookings: list[BookingDTO] = []
+        self.get_booking_starts_calls: list[list[str]] = []
         self.get_club_users_calls: list[list[str]] = []
 
     def _sorted_users(self) -> list[ClubUserDTO]:
@@ -749,6 +750,12 @@ class FakeBookingDb(IBookingDatabaseAdapter):
     async def get_booking(self, booking_uid: str) -> BookingDTO | None:
         await asyncio.sleep(0)
         return next((self._read_booking(booking) for booking in self.bookings if booking.uid == booking_uid), None)
+
+    async def get_booking_starts(self, *, booking_uids: list[str]) -> dict[str, tuple[datetime, str]]:
+        await asyncio.sleep(0)
+        self.get_booking_starts_calls.append(list(booking_uids))
+        wanted = set(booking_uids)
+        return {item.uid: (item.start_time, item.status) for item in self.bookings if item.uid in wanted}
 
     async def get_bookings(self, start_time_from: datetime, start_time_to: datetime) -> list[BookingDTO]:
         await asyncio.sleep(0)
@@ -897,6 +904,15 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
             if row.status == "open" or (row.status == "reassigned" and row.completed_at is None)
         ]
         return sorted(rows, key=lambda row: (row.created_at, row.attempt_key))
+
+    async def unfinished_transfers_for_booking(self, *, booking_uid: str) -> list[ClubTransferDTO]:
+        await asyncio.sleep(0)
+        rows = [
+            row
+            for row in self.transfers.values()
+            if row.booking_uid == booking_uid and row.status == "reassigned" and row.completed_at is None
+        ]
+        return sorted(rows, key=lambda row: (row.result_version or 0, row.created_at, row.attempt_key))
 
     def _open_transfer(self, booking_uid: str) -> ClubTransferDTO | None:
         # Synchronous on purpose: a check-then-write must not yield in between, or two callers both pass.
