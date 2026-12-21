@@ -12,7 +12,12 @@ CREATE TABLE IF NOT EXISTS club_access_user
     user_id           integer   NOT NULL,
     state_version     text      NOT NULL,
     locked_by_us      boolean   NOT NULL DEFAULT false,
-    updated_at        timestamp NOT NULL
+    updated_at        timestamp NOT NULL,
+    -- The lock was started (locked_by_us is written first) and the write to the booking user is not confirmed yet.
+    lock_pending      boolean   NOT NULL DEFAULT false,
+    -- A message about the lock that is still owed, and since when.
+    lock_notice       text      NULL CHECK (lock_notice IN ('lock_unpaid', 'lock_freeze', 'unlock')),
+    lock_notice_since timestamp NULL
 );
 
 -- One row per booking and user the club decision was taken for; closed rows stay as history, so a decision
@@ -76,3 +81,11 @@ CREATE TABLE IF NOT EXISTS club_access_pending_reassign
 -- Environments that applied an earlier 004 (without closed_detail) get the column here.
 ALTER TABLE club_access_booking
     ADD COLUMN IF NOT EXISTS closed_detail text NULL;
+
+-- Environments that applied an earlier 004 (without the lock columns) get them here.
+ALTER TABLE club_access_user
+    ADD COLUMN IF NOT EXISTS lock_pending boolean NOT NULL DEFAULT false;
+ALTER TABLE club_access_user
+    ADD COLUMN IF NOT EXISTS lock_notice text NULL CHECK (lock_notice IN ('lock_unpaid', 'lock_freeze', 'unlock'));
+ALTER TABLE club_access_user
+    ADD COLUMN IF NOT EXISTS lock_notice_since timestamp NULL;

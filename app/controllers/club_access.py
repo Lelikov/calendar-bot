@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Literal
 from uuid import uuid4
 
 import structlog
@@ -24,10 +24,19 @@ from app.controllers.club_access_messages import (
     AlertKind,
     admin_alert,
     keep_notice,
+    locked_notice,
+    unlocked_notice,
     warn_transfer_freeze,
     warn_transfer_unpaid,
 )
-from app.controllers.club_access_rules import ClubTimings, first_decision, transfer_due, unpaid_reason
+from app.controllers.club_access_rules import (
+    ClubTimings,
+    first_decision,
+    may_lock,
+    transfer_due,
+    unpaid_now,
+    unpaid_reason,
+)
 from app.controllers.club_transfer import ALERT_KEY_PREFIX
 from app.dtos import (
     BookingDTO,
@@ -66,6 +75,8 @@ LAST_FRESH_SNAPSHOT_KEY = "club:last_fresh_snapshot"
 FIRST_RUN_KEY = "club:first_run"
 # One alert per episode; the key is also reset explicitly when the episode ends, the TTL only bounds a lost reset.
 ALERT_EPISODE_TTL_SECONDS = 24 * 60 * 60
+# A message about a lock that does not get through is retried this long, then the admins are told once.
+LOCK_NOTICE_GIVE_UP = timedelta(hours=24)
 STALE_EPISODE = "stale_snapshot"
 LIMIT_EPISODE = "limit_exceeded"
 TRANSFER_LIMIT_EPISODE = "limit_exceeded:transfers"
@@ -79,8 +90,7 @@ Mode = Literal["off", "dry", "live"]
 WorkMode = Literal["dry", "live"]
 
 
-# Task 10 replaces this with the dataclass of what it plans.
-PlannedLock = Any
+LockKind = Literal["lock", "unlock"]
 
 TransferKind = Literal["warn", "keep", "due", "late", "paid"]
 KeepCause = Literal["commercial", "late"]
@@ -105,6 +115,21 @@ class PlannedTransfer:
 
 
 @dataclass(frozen=True, slots=True)
+class PlannedLock:
+    """One lock or unlock of a psychologist; both count toward the change limit.
+
+    An unlock with `booking_write=False` only clears our flag: the booking user is not locked by the club any more
+    (somebody cleared it, or our lock was started and never reached the booking system).
+    """
+
+    kind: LockKind
+    user: ClubUserDTO
+    access: ClubAccessDTO
+    state: ClubUserStateDTO
+    booking_write: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class WindowWrite:
     user: ClubUserDTO
     access: ClubAccessDTO
@@ -122,7 +147,8 @@ class ClubPlan:
     `transfers` holds only the attempts to hand a booking over (counted toward the limit); `transfer_notes` holds the
     other transfer decisions (warnings, keep notices, closures), which are not counted.
     `due_total` counts every due hand-over of the tick before the per-tick cap and feeds the hand-over breaker.
-    `locks` is filled by task 10.
+    `locks` holds the locks and unlocks of the psychologists (counted toward the limit); the messages and the
+    confirmations a lock still owes are read from `state_rows` when applying and are not counted.
     """
 
     items: dict[str, ClubAccessDTO] = field(default_factory=dict)
@@ -214,6 +240,8 @@ class ClubAccessController(IClubAccessController):
         self._lock_token: str | None = None
         # Bookings whose attempts recovery handled in this tick: no new attempt for them before the next tick.
         self._recovered: set[str] = set()
+        # Organizer bookings read in this tick's planning, so a psychologist's bookings are read once.
+        self._organizer_bookings_read: dict[tuple[int, datetime], list[BookingDTO]] = {}
 
     async def run(self, *, now: datetime) -> dict[str, int]:
         counts = dict.fromkeys(CLUB_RESULT_KEYS, 0)
@@ -299,6 +327,7 @@ class ClubAccessController(IClubAccessController):
 
     async def _tick(self, *, mode: WorkMode, now: datetime, counts: dict[str, int]) -> None:
         self._recovered.clear()
+        self._organizer_bookings_read.clear()
         try:
             await self._tick_steps(mode=mode, now=now, counts=counts)
         except Exception:
@@ -614,7 +643,7 @@ class ClubAccessController(IClubAccessController):
         has_window = access.unpaid_from is not None or access.freeze_starts_at is not None
         if not has_window and not await self.state_db.open_booking_states(booking_user_uuid=user.uuid.lower()):
             return [], False
-        bookings = await self.booking_db.get_organizer_bookings(user_id=user.id, ends_after=now)
+        bookings = await self._organizer_bookings(user=user, now=now)
         stored = await self.state_db.booking_states(booking_uids=[booking.uid for booking in bookings])
         rows = {(row.booking_uid, row.booking_user_uuid.lower()): row for row in stored}
         planned: list[PlannedTransfer] = []
@@ -738,6 +767,16 @@ class ClubAccessController(IClubAccessController):
             reopen=reopen,
         )
 
+    async def _organizer_bookings(self, *, user: ClubUserDTO, now: datetime) -> list[BookingDTO]:
+        """Read the psychologist's bookings that end after `now`; transfers and locks share one read per tick."""
+        key = (user.id, now)
+        if key not in self._organizer_bookings_read:
+            self._organizer_bookings_read[key] = await self.booking_db.get_organizer_bookings(
+                user_id=user.id,
+                ends_after=now,
+            )
+        return self._organizer_bookings_read[key]
+
     async def _plan_locks(
         self,
         *,
@@ -747,9 +786,59 @@ class ClubAccessController(IClubAccessController):
         users: dict[str, ClubUserDTO],
         state_rows: dict[str, ClubUserStateDTO],
     ) -> list[PlannedLock]:
-        """Locks to set and clear this tick (task 10), called only when locks are on."""
-        del mode, now, items, users, state_rows
-        return []
+        """Locks to set and clear this tick; reads only, called only when locks are on.
+
+        Only a psychologist who has lost access now can need a lock, and only then are their bookings read.
+        A lock that is not ours (set by hand, or by an earlier crash before our state write) is never touched.
+        """
+        del mode
+        planned: list[PlannedLock] = []
+        for key in sorted(items):
+            user = users[key]
+            state = state_rows.get(key) or ClubUserStateDTO(
+                booking_user_uuid=key,
+                user_id=user.id,
+                state_version=items[key].state_version,
+                locked_by_us=False,
+                updated_at=now,
+            )
+            try:
+                found = await self._plan_user_lock(now=now, access=items[key], user=user, state=state)
+            except Exception as error:  # noqa: BLE001
+                logger.error(  # noqa: TRY400
+                    f"Lock of booking user {user.uuid} was not planned: {type(error).__name__}",
+                )
+                continue
+            if found is not None:
+                planned.append(found)
+        return planned
+
+    async def _plan_user_lock(
+        self,
+        *,
+        now: datetime,
+        access: ClubAccessDTO,
+        user: ClubUserDTO,
+        state: ClubUserStateDTO,
+    ) -> PlannedLock | None:
+        unpaid = unpaid_now(now=now, access=access)
+        lock = PlannedLock(kind="lock", user=user, access=access, state=state)
+        unlock = PlannedLock(kind="unlock", user=user, access=access, state=state, booking_write=user.locked_by_club)
+        if not state.locked_by_us:
+            if user.locked_by_club or not unpaid:
+                return None
+            bookings = await self._organizer_bookings(user=user, now=now)
+            return lock if may_lock(now=now, access=access, bookings=bookings) else None
+        if not unpaid:
+            return unlock
+        if not state.lock_pending:
+            # Ours and confirmed; the booking user shows no lock any more: somebody cleared it.
+            return None if user.locked_by_club else replace(unlock, booking_write=False)
+        if user.locked_by_club:
+            return None  # started and written: the confirmation is finished when applying
+        # Started but never written: finish it while it is still allowed, otherwise forget the intent.
+        bookings = await self._organizer_bookings(user=user, now=now)
+        return lock if may_lock(now=now, access=access, bookings=bookings) else replace(unlock, booking_write=False)
 
     # Applying.
 
@@ -868,12 +957,22 @@ class ClubAccessController(IClubAccessController):
     # (an attempt), or the mark comes after the action it records (a message), and the booking system decides
     # what an attempt did.
 
-    async def _safely(self, *, booking_uid: str, action: Awaitable[int]) -> int:
+    async def _safely(
+        self,
+        *,
+        action: Awaitable[int],
+        booking_uid: str | None = None,
+        booking_user_uuid: str | None = None,
+    ) -> int:
         """Run one item; whatever goes wrong with it is logged and the tick goes on with the next item."""
         try:
             return await action
         except Exception as error:  # noqa: BLE001
-            logger.error(f"Club access item failed: {type(error).__name__}", booking_uid=booking_uid)  # noqa: TRY400
+            ids = {"booking_uid": booking_uid, "booking_user_uuid": booking_user_uuid}
+            logger.error(  # noqa: TRY400
+                f"Club access item failed: {type(error).__name__}",
+                **{name: value for name, value in ids.items() if value is not None},
+            )
             return 0
 
     async def _booking_alert(
@@ -911,14 +1010,14 @@ class ClubAccessController(IClubAccessController):
             detail=detail,
         )
 
-    async def _send_to_user(self, *, user: ClubUserDTO, text: str, booking_uid: str) -> ChatSendOutcome:
+    async def _send_to_user(self, *, user: ClubUserDTO, text: str, booking_uid: str | None = None) -> ChatSendOutcome:
         try:
             return await self.notification_controller.send_to_chat(chat_id=user.telegram_chat_id, text=text)
         except Exception as error:  # noqa: BLE001
+            ids = {"booking_uid": booking_uid, "booking_user_uuid": user.uuid}
             logger.warning(
                 f"Message to a psychologist failed: {type(error).__name__}",
-                booking_uid=booking_uid,
-                booking_user_uuid=user.uuid,
+                **{name: value for name, value in ids.items() if value is not None},
             )
             return "failed"
 
@@ -1438,6 +1537,189 @@ class ClubAccessController(IClubAccessController):
         return 0
 
     async def _apply_locks(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> dict[str, int]:
-        """Step 8: apply `plan.locks`, setting and clearing the club lock reason (task 10)."""
-        del mode, now, plan
-        return {"club_locked": 0, "club_unlocked": 0}
+        """Step 8: carry out the planned locks and unlocks, then finish what earlier ticks left half done.
+
+        Every lock is written to the state row before it is written to the booking user, so the bot never holds a
+        lock it does not know it owns; the messages follow and are retried until they get through.
+        """
+        counts = {"club_locked": 0, "club_unlocked": 0}
+        handled: set[str] = set()
+        for item in plan.locks:
+            if not await self._keep_lock():
+                return counts
+            handled.add(item.user.uuid.lower())
+            if item.kind == "lock":
+                counts["club_locked"] += await self._safely(
+                    booking_user_uuid=item.user.uuid,
+                    action=self._lock(mode=mode, item=item),
+                )
+                continue
+            counts["club_unlocked"] += await self._safely(
+                booking_user_uuid=item.user.uuid,
+                action=self._unlock(mode=mode, now=now, item=item),
+            )
+        await self._finish_locks(mode=mode, now=now, plan=plan, handled=handled)
+        return counts
+
+    async def _lock(self, *, mode: WorkMode, item: PlannedLock) -> int:
+        """Lock one psychologist if the club and the bookings still agree; returns 1 for a lock written."""
+        user = item.user
+        if mode == "dry":
+            logger.info(f"Club access dry run: would_lock booking user {user.uuid}")
+            return 1
+        access = await self._point_check(user=user)
+        if access is None:
+            return 0
+        # The tick may have run for a while, and a consultation may have been booked or handed over since planning.
+        fresh = self.clock()
+        bookings = await self.booking_db.get_organizer_bookings(user_id=user.id, ends_after=fresh)
+        if not may_lock(now=fresh, access=access, bookings=bookings):
+            logger.info(f"Lock of booking user {user.uuid} is not allowed any more, it waits")
+            return 0
+        state = replace(item.state, locked_by_us=True, lock_pending=True, updated_at=fresh)
+        await self.state_db.upsert_user(state=state)
+        await self.booking_db.set_locked_by_club(user_id=user.id, value=True)
+        await self._confirm_lock(user=user, state=state, access=access, now=fresh)
+        return 1
+
+    async def _confirm_lock(
+        self,
+        *,
+        user: ClubUserDTO,
+        state: ClubUserStateDTO,
+        access: ClubAccessDTO,
+        now: datetime,
+    ) -> None:
+        """Record a lock that reached the booking user as ours for good, and owe the message about it."""
+        reason = unpaid_reason(start=now, access=access) or "unpaid"
+        confirmed = replace(
+            state,
+            lock_pending=False,
+            lock_notice=f"lock_{reason}",
+            lock_notice_since=now,
+            updated_at=now,
+        )
+        await self.state_db.upsert_user(state=confirmed)
+        await self._send_lock_notice(user=user, state=confirmed, now=now)
+
+    async def _unlock(self, *, mode: WorkMode, now: datetime, item: PlannedLock) -> int:
+        """Clear our lock reason; returns 1 for a lock cleared in the booking system (in dry: one that would be).
+
+        The message is recorded as owed before the booking write, so a crash after that write still sends it.
+        Nothing is said when the psychologist never learned of the lock, or when somebody else had cleared it.
+        """
+        user, state = item.user, item.state
+        if mode == "dry":
+            logger.info(f"Club access dry run: would_unlock booking user {user.uuid}")
+            return int(item.booking_write)
+        owed = state.lock_notice == "unlock"
+        announce = owed or (item.booking_write and state.lock_notice is None)
+        if announce and not owed:
+            state = replace(state, lock_notice="unlock", lock_notice_since=now, updated_at=now)
+            await self.state_db.upsert_user(state=state)
+        if item.booking_write:
+            await self.booking_db.set_locked_by_club(user_id=user.id, value=False)
+        state = replace(
+            state,
+            locked_by_us=False,
+            lock_pending=False,
+            lock_notice=state.lock_notice if announce else None,
+            lock_notice_since=state.lock_notice_since if announce else None,
+            updated_at=now,
+        )
+        await self.state_db.upsert_user(state=state)
+        if announce:
+            await self._send_lock_notice(user=user, state=state, now=now)
+        return int(item.booking_write)
+
+    async def _point_check(self, *, user: ClubUserDTO) -> ClubAccessDTO | None:
+        """Ask the club about one psychologist; None when it cannot answer or does not link them."""
+        try:
+            access = await self.club_client.check(booking_user_uuid=user.uuid)
+        except ClubAccessError as error:
+            logger.warning(
+                f"Club point check before a lock failed: {type(error).__name__}",
+                booking_user_uuid=user.uuid,
+            )
+            return None
+        if access is None:
+            logger.info("Club does not link the psychologist, the lock waits for cleanup", booking_user_uuid=user.uuid)
+            return None
+        return _normalised(access)
+
+    async def _finish_locks(self, *, mode: WorkMode, now: datetime, plan: ClubPlan, handled: set[str]) -> None:
+        """Confirm locks that were written but not recorded, and send the messages still owed (dry mode too).
+
+        These are the tail of what an earlier tick started, so they are not counted toward the limit.
+        """
+        for key in sorted(plan.items):
+            state = plan.state_rows.get(key)
+            user = plan.users[key]
+            if key in handled or state is None:
+                continue
+            confirm = state.locked_by_us and state.lock_pending and user.locked_by_club
+            if not confirm and state.lock_notice is None:
+                continue
+            if not await self._keep_lock():
+                return
+            await self._safely(
+                booking_user_uuid=user.uuid,
+                action=self._finish_lock(mode=mode, now=now, user=user, state=state, access=plan.items[key]),
+            )
+
+    async def _finish_lock(
+        self,
+        *,
+        mode: WorkMode,
+        now: datetime,
+        user: ClubUserDTO,
+        state: ClubUserStateDTO,
+        access: ClubAccessDTO,
+    ) -> int:
+        if state.locked_by_us and state.lock_pending:
+            await self._confirm_lock(user=user, state=state, access=access, now=now)
+            return 0
+        if state.lock_notice_since is not None and now - state.lock_notice_since > LOCK_NOTICE_GIVE_UP:
+            await self._give_up_lock_notice(mode=mode, now=now, user=user, state=state)
+            return 0
+        await self._send_lock_notice(user=user, state=state, now=now)
+        return 0
+
+    async def _send_lock_notice(self, *, user: ClubUserDTO, state: ClubUserStateDTO, now: datetime) -> None:
+        """Send the owed message; delivered or no chat ends it, a failure leaves it owed for the next tick."""
+        texts = {
+            "lock_unpaid": locked_notice(reason="unpaid"),
+            "lock_freeze": locked_notice(reason="freeze"),
+            "unlock": unlocked_notice(),
+        }
+        text = texts.get(state.lock_notice or "")
+        if text is None:
+            return
+        outcome = await self._send_to_user(user=user, text=text)
+        if outcome == "failed":
+            return
+        await self.state_db.upsert_user(
+            state=replace(state, lock_notice=None, lock_notice_since=None, updated_at=now),
+        )
+
+    async def _give_up_lock_notice(
+        self,
+        *,
+        mode: WorkMode,
+        now: datetime,
+        user: ClubUserDTO,
+        state: ClubUserStateDTO,
+    ) -> None:
+        """Tell the admins once about a message that did not get through for a day, and stop trying."""
+        since = state.lock_notice_since.isoformat() if state.lock_notice_since else ""
+        told = await self._alert_once(
+            mode=mode,
+            kind="undelivered",
+            episode_key=f"lock_notice:{user.uuid.lower()}:{since}",
+            booking_user_uuid=user.uuid,
+        )
+        if mode == "dry" or not told:
+            return
+        await self.state_db.upsert_user(
+            state=replace(state, lock_notice=None, lock_notice_since=None, updated_at=now),
+        )

@@ -446,6 +446,11 @@ class ClubUserStateDTO:
     state_version: str
     locked_by_us: bool
     updated_at: datetime
+    # The lock was started (`locked_by_us` is written first) and the booking write is not confirmed yet.
+    lock_pending: bool = False
+    # A message about the lock that is still owed: `lock_unpaid`, `lock_freeze` or `unlock`; since when it is owed.
+    lock_notice: str | None = None
+    lock_notice_since: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

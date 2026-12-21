@@ -81,13 +81,22 @@ def _booking(**overrides: object) -> ClubBookingStateDTO:
 async def test_users_maps_rows_to_utc() -> None:
     sql = FakeSqlExecutor(
         fetch_all_result=[
-            {"booking_user_uuid": "u1", "user_id": 5, "state_version": "v1", "locked_by_us": True, "updated_at": NAIVE},
+            {
+                "booking_user_uuid": "u1",
+                "user_id": 5,
+                "state_version": "v1",
+                "locked_by_us": True,
+                "updated_at": NAIVE,
+                "lock_pending": True,
+                "lock_notice": "lock_unpaid",
+                "lock_notice_since": NAIVE,
+            },
         ],
     )
 
     result = await ClubAccessStateDatabaseAdapter(sql).users()
 
-    assert result == [ClubUserStateDTO("u1", 5, "v1", True, NOW)]
+    assert result == [ClubUserStateDTO("u1", 5, "v1", True, NOW, True, "lock_unpaid", NOW)]
     assert "FROM club_access_user" in sql.fetch_all_calls[0][0]
 
 
@@ -96,7 +105,7 @@ async def test_upsert_user_writes_naive_utc() -> None:
     local = datetime(2026, 1, 1, 15, tzinfo=timezone(timedelta(hours=3)))
 
     await ClubAccessStateDatabaseAdapter(sql).upsert_user(
-        state=ClubUserStateDTO("u1", 5, "v1", False, local),
+        state=ClubUserStateDTO("u1", 5, "v1", False, local, True, "unlock", local),
     )
 
     query, values = sql.execute_calls[0]
@@ -107,6 +116,9 @@ async def test_upsert_user_writes_naive_utc() -> None:
         "state_version": "v1",
         "locked_by_us": False,
         "updated_at": NAIVE,
+        "lock_pending": True,
+        "lock_notice": "unlock",
+        "lock_notice_since": NAIVE,
     }
 
 

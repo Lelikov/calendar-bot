@@ -50,6 +50,18 @@ async def test_users_are_upserted_and_deleted() -> None:
     assert await db.users() == []
 
 
+async def test_the_lock_marks_of_a_user_row_are_stored_as_given() -> None:
+    db = FakeClubAccessStateDb()
+
+    await db.upsert_user(state=ClubUserStateDTO("u1", 1, "v1", True, T0, True, "lock_freeze", T1))
+
+    [row] = await db.users()
+    assert (row.lock_pending, row.lock_notice, row.lock_notice_since) == (True, "lock_freeze", T1)
+    await db.upsert_user(state=ClubUserStateDTO("u1", 1, "v1", True, T0))
+    [row] = await db.users()
+    assert (row.lock_pending, row.lock_notice, row.lock_notice_since) == (False, None, None)
+
+
 async def test_insert_user_if_absent_keeps_an_existing_row() -> None:
     db = FakeClubAccessStateDb()
 

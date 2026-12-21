@@ -12,7 +12,9 @@ from app.interfaces.club_access import (
 from app.interfaces.sql import ISqlExecutor
 
 
-_USER_COLUMNS = "booking_user_uuid, user_id, state_version, locked_by_us, updated_at"
+_USER_COLUMNS = (
+    "booking_user_uuid, user_id, state_version, locked_by_us, updated_at, lock_pending, lock_notice, lock_notice_since"
+)
 
 # Rows the alert pass looks at per tick: the open ones and those closed since the cut-off, newest touched first.
 RECENT_BOOKING_LIMIT = 200
@@ -90,48 +92,53 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 state_version=row["state_version"],
                 locked_by_us=row["locked_by_us"],
                 updated_at=_utc(row["updated_at"]),
+                lock_pending=row["lock_pending"],
+                lock_notice=row["lock_notice"],
+                lock_notice_since=_utc_or_none(row["lock_notice_since"]),
             )
             for row in rows
         ]
 
+    @staticmethod
+    def _user_params(state: ClubUserStateDTO) -> dict[str, object]:
+        return {
+            "booking_user_uuid": state.booking_user_uuid,
+            "user_id": state.user_id,
+            "state_version": state.state_version,
+            "locked_by_us": state.locked_by_us,
+            "updated_at": _to_db(state.updated_at),
+            "lock_pending": state.lock_pending,
+            "lock_notice": state.lock_notice,
+            "lock_notice_since": _to_db_or_none(state.lock_notice_since),
+        }
+
     async def upsert_user(self, *, state: ClubUserStateDTO) -> None:
         query = """
-                INSERT INTO club_access_user (booking_user_uuid, user_id, state_version, locked_by_us, updated_at)
-                VALUES (:booking_user_uuid, :user_id, :state_version, :locked_by_us, :updated_at)
+                INSERT INTO club_access_user (booking_user_uuid, user_id, state_version, locked_by_us, updated_at,
+                                              lock_pending, lock_notice, lock_notice_since)
+                VALUES (:booking_user_uuid, :user_id, :state_version, :locked_by_us, :updated_at,
+                        :lock_pending, :lock_notice, :lock_notice_since)
                 ON CONFLICT (booking_user_uuid) DO UPDATE
-                SET user_id       = EXCLUDED.user_id,
-                    state_version = EXCLUDED.state_version,
-                    locked_by_us  = EXCLUDED.locked_by_us,
-                    updated_at    = EXCLUDED.updated_at
+                SET user_id           = EXCLUDED.user_id,
+                    state_version     = EXCLUDED.state_version,
+                    locked_by_us      = EXCLUDED.locked_by_us,
+                    updated_at        = EXCLUDED.updated_at,
+                    lock_pending      = EXCLUDED.lock_pending,
+                    lock_notice       = EXCLUDED.lock_notice,
+                    lock_notice_since = EXCLUDED.lock_notice_since
                 """
-        await self.sql.execute(
-            query,
-            {
-                "booking_user_uuid": state.booking_user_uuid,
-                "user_id": state.user_id,
-                "state_version": state.state_version,
-                "locked_by_us": state.locked_by_us,
-                "updated_at": _to_db(state.updated_at),
-            },
-        )
+        await self.sql.execute(query, self._user_params(state))
 
     async def insert_user_if_absent(self, *, state: ClubUserStateDTO) -> bool:
         query = """
-                INSERT INTO club_access_user (booking_user_uuid, user_id, state_version, locked_by_us, updated_at)
-                VALUES (:booking_user_uuid, :user_id, :state_version, :locked_by_us, :updated_at)
+                INSERT INTO club_access_user (booking_user_uuid, user_id, state_version, locked_by_us, updated_at,
+                                              lock_pending, lock_notice, lock_notice_since)
+                VALUES (:booking_user_uuid, :user_id, :state_version, :locked_by_us, :updated_at,
+                        :lock_pending, :lock_notice, :lock_notice_since)
                 ON CONFLICT (booking_user_uuid) DO NOTHING
                 RETURNING booking_user_uuid
                 """
-        row = await self.sql.execute_returning(
-            query,
-            {
-                "booking_user_uuid": state.booking_user_uuid,
-                "user_id": state.user_id,
-                "state_version": state.state_version,
-                "locked_by_us": state.locked_by_us,
-                "updated_at": _to_db(state.updated_at),
-            },
-        )
+        row = await self.sql.execute_returning(query, self._user_params(state))
         return row is not None
 
     async def delete_user(self, *, booking_user_uuid: str) -> None:

@@ -168,8 +168,24 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - Reads the club snapshot (`club:last_fresh_snapshot`, `club:first_run`; stale or failed -> one `stale_snapshot`
     alert per episode, key `club:alert:<episode>` 24 h, reset by the next fresh snapshot), plans window writes and
     cleanup of users the club answers 404 for, checks `club_access_max_changes_per_tick` before the first write
-    (over the limit: nothing is written, one `limit_exceeded` alert), then writes windows. Locks are a private seam
-    (a planning one, counted in the limit, and an applying one) filled by a later task.
+    (over the limit: nothing is written, one `limit_exceeded` alert), then writes windows, then (after transfers) locks.
+  - Locks (`club_access_locks_enabled`): the bot writes only `users."lockedByClub"` (`set_locked_by_club`); `locked` is derived
+    by the fork and `lockedByAdmin` is never touched. Lock: the psychologist has lost access now (`unpaid_now`, a freeze counts),
+    `lockedByClub` is False and `may_lock` holds (no consultation unpaid or still running; their bookings are read once per tick,
+    shared with transfer planning); at applying the club is point-checked and `may_lock` runs again on fresh bookings and the
+    fresh clock. Unlock: the lock is ours (`club_access_user.locked_by_us`) and access is back. A lock that is not ours is
+    never cleared; a lock of ours that somebody cleared by hand is only forgotten (`locked_by_us=false`, no message, no booking
+    write; while still unpaid it is set again on the next tick). Every planned lock and unlock counts toward the change limit.
+    Write order of a lock: state row `locked_by_us=true, lock_pending=true` -> `lockedByClub=true` -> state row
+    `lock_pending=false, lock_notice=lock_unpaid|lock_freeze` -> message -> `lock_notice=null`. A crash anywhere resolves on the
+    next tick (a pending lock is finished while allowed, otherwise forgotten; a confirmed-but-unannounced one gets its message).
+    Order of an unlock: state row `lock_notice=unlock` -> `lockedByClub=false` -> state row `locked_by_us=false` -> message ->
+    `lock_notice=null`; nothing is said when the lock message never got through. A message is retried every tick until
+    `delivered` or `no_chat`; after 24 h the admins get one `undelivered` alert (cache key `club:alert:lock_notice:<uuid>:<since>`)
+    and it is dropped. Dry mode only logs `would_lock` / `would_unlock` (counted in `club_locked` / `club_unlocked`) but finishes
+    pending confirmations and messages of locks made earlier. Turning `club_access_locks_enabled` off unlocks nobody and sends
+    nothing more; to release locks enable it (paid psychologists are unlocked) or clear `"lockedByClub"` by hand and the
+    `club_access_user` flag will be reconciled.
   - Transfers (`club_access_transfers_enabled`, needs windows on): for each psychologist's unpaid or frozen
     consultation (organizer bookings read once per tick in planning) the first decision is warn / keep / wait; a
     warned booking is handed over through the booking system's reassign endpoint from `transfer_not_before` until 24 h
