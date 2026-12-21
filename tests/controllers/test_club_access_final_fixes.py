@@ -28,7 +28,7 @@ from tests.controllers.test_club_access_transfers import (
 from tests.controllers.test_club_access_windows import NOW, uid
 
 
-INCOMPLETE = "Передача консультации выполнена не полностью"
+INCOMPLETE = "Передача консультации не завершена"
 DEADLINE = hours(26)  # start in 50 hours, deadline 24 hours before it
 
 

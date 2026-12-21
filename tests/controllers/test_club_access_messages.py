@@ -82,7 +82,7 @@ def test_texts_show_no_client_name_or_email_only_the_info_link() -> None:
     for text in all_texts(name="Zinaida Unique"):
         assert "Zinaida" not in text
         assert CLIENT_EMAIL not in text
-        assert f'<a href="{HOST}/booking/uid-42">Информация o клиенте</a>' in text
+        assert f'<a href="{HOST}/booking/uid-42">Информация о клиенте</a>' in text
 
 
 def test_info_link_is_the_one_the_organizer_texts_use() -> None:
@@ -251,8 +251,15 @@ def test_the_switch_off_alert_speaks_about_hand_overs_not_about_the_club_step() 
 def test_the_limit_alert_names_what_is_paused_and_what_goes_on() -> None:
     text = admin_alert(kind="limit_exceeded", count="12", limit="10")
 
-    for paused in ("записи окон", "предупреждения", "передачи", "очистка отвязанных", "новые блокировки"):
+    for paused in (
+        "новые блокировки записи",
+        "предупреждения",
+        "передачи консультаций",
+        "обновление периодов без оплаты",
+        "очистка данных отвязанных психологов",
+    ):
         assert paused in text
-    assert "приостановлены" in text
-    assert "снятие блокировок и очистка окон продолжаются" in text
+    assert "Приостановлены" in text
+    assert "Снятие блокировок и очистка периодов без оплаты продолжаются" in text
+    assert "тик" not in text
     assert "count=12" in text

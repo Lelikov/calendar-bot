@@ -19,4 +19,4 @@ def time_zone_city(*, time_zone: str) -> str:
 
 
 def client_info_link(*, booking_host_url: str, booking_uid: str) -> str:
-    return f'👤 <a href="{booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>'
+    return f'👤 <a href="{booking_host_url}/booking/{booking_uid}">Информация о клиенте</a>'

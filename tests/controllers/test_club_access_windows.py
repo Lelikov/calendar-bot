@@ -292,7 +292,7 @@ async def test_old_snapshot_with_http_200_changes_nothing_and_alerts_once(env: E
 
     assert env.window_writes == []
     assert len(env.alerts()) == 1
-    assert "Клубные данные устарели" in env.alerts()[0]
+    assert "Данные клуба об оплате подписок устарели" in env.alerts()[0]
     assert env.notifications.sent[0].chat_id == ADMIN_CHAT
 
 
