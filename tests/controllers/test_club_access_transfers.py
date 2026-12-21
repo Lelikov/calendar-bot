@@ -1646,6 +1646,105 @@ async def test_at_most_three_attempts_per_tick_earliest_consultation_first(env: 
     assert first["club_transferred"] == second["club_transferred"] == 0
 
 
+async def _eleven_due(env: TransferEnv, count: int = 11) -> datetime:
+    for number in range(1, count + 1):
+        env.person(number)
+        env.book(f"w{number}", owner=number)
+    await env.tick()
+    return hours(20)
+
+
+def _limit_alerts(env: TransferEnv) -> list[str]:
+    return [text for text in env.admin_texts() if "count=" in text]
+
+
+async def test_more_due_hand_overs_than_the_limit_pause_all_of_them_and_the_rest_of_the_tick_goes_on() -> None:
+    env = TransferEnv(club_access_max_changes_per_tick=10)
+    due = await _eleven_due(env)
+    env.person(20, unpaid=False)
+    env.accesses[20] = replace(env.accesses[20], unpaid_from=UNPAID_FROM)  # a window write for him
+    env.book("n20", owner=20)
+
+    result = await env.tick(due)
+
+    assert env.fork_calls() == []
+    assert (result["club_windows"], result["club_warned"]) == (1, 1)
+    assert len(_limit_alerts(env)) == 1
+    assert "count=11" in _limit_alerts(env)[0]
+    assert "limit=10" in _limit_alerts(env)[0]
+
+    await env.tick(due + MINUTE)
+
+    assert env.fork_calls() == []
+    assert len(_limit_alerts(env)) == 1
+
+
+async def test_ten_due_hand_overs_run_three_per_tick() -> None:
+    env = TransferEnv(club_access_max_changes_per_tick=10)
+    due = await _eleven_due(env, count=10)
+    env.reassign.script_reassign(*[refused("no_candidate")] * 10)
+
+    await env.tick(due)
+
+    assert len(env.fork_calls("reassign")) == 3
+    assert _limit_alerts(env) == []
+
+
+async def test_bookings_in_no_candidate_backoff_are_not_counted() -> None:
+    env = TransferEnv(club_access_max_changes_per_tick=10, club_access_max_attempts_per_tick=20)
+    due = await _eleven_due(env)
+    env.reassign.script_reassign(refused("no_candidate"), *[refused("no_candidate")] * 20)
+    for number in range(1, 3):  # two of them were refused a minute ago
+        await env.state_db.insert_transfer(
+            transfer=ClubTransferDTO(
+                attempt_key=f"w{number}:old",
+                booking_uid=f"w{number}",
+                from_user_uuid=uid(number),
+                expected_version=3,
+                status="open",
+                created_at=due - MINUTE,
+            ),
+        )
+        await env.state_db.finish_transfer(
+            attempt_key=f"w{number}:old",
+            status="refused",
+            reason="no_candidate",
+            to_user_uuid=None,
+            result_version=None,
+            now=due - MINUTE,
+        )
+
+    await env.tick(due)
+
+    assert len(env.fork_calls("reassign")) == 9
+    assert _limit_alerts(env) == []
+
+
+async def test_paused_hand_overs_are_only_logged_in_dry_mode() -> None:
+    env = TransferEnv(club_access_max_changes_per_tick=10)
+    await _eleven_due(env)
+    env.settings.club_access_dry_run = True
+    sent_before = len(env.notifications.sent)
+
+    with capture_logs() as logs:
+        await env.tick(hours(20))
+
+    assert env.fork_calls() == []
+    assert len(env.notifications.sent) == sent_before
+    assert any("would_pause_transfers" in log["event"] for log in logs)
+
+
+async def test_a_paused_booking_that_reaches_the_deadline_is_closed() -> None:
+    env = TransferEnv(club_access_max_changes_per_tick=10)
+    due = await _eleven_due(env)
+    await env.tick(due)
+
+    await env.tick(hours(26) + timedelta(seconds=35))
+
+    assert env.fork_calls() == []
+    assert env.row("w1").closed_reason == "deadline_missed"
+
+
 async def test_a_psychologist_without_windows_or_open_rows_is_not_queried() -> None:
     env = TransferEnv()
     env.person(1, unpaid=False)

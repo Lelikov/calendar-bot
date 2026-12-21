@@ -68,6 +68,7 @@ ALERT_KEY_PREFIX = "club:alert:"
 ALERT_EPISODE_TTL_SECONDS = 24 * 60 * 60
 STALE_EPISODE = "stale_snapshot"
 LIMIT_EPISODE = "limit_exceeded"
+TRANSFER_LIMIT_EPISODE = "limit_exceeded:transfers"
 UNLINKED_REASON = "unlinked"
 # A booking row closed for one of these reasons is a decision that no longer holds: when the consultation is unpaid
 # again it is decided afresh. The other closing reasons are final.
@@ -122,7 +123,9 @@ class ClubPlan:
     existing `club_access_user` rows plus the new ones of `new_state_rows` (as they are after applying).
     `new_state_rows` is bookkeeping: created before a user's window write, not counted toward the limit.
     `transfers` holds only the attempts to hand a booking over (counted toward the limit); `transfer_notes` holds the
-    other transfer decisions (warnings, keep notices, closures), which are not counted. `locks` is filled by task 10.
+    other transfer decisions (warnings, keep notices, closures), which are not counted.
+    `due_total` counts every due hand-over of the tick before the per-tick cap and feeds the hand-over breaker.
+    `locks` is filled by task 10.
     """
 
     items: dict[str, ClubAccessDTO] = field(default_factory=dict)
@@ -133,6 +136,7 @@ class ClubPlan:
     cleanups: list[ClubUserStateDTO] = field(default_factory=list)
     transfers: list[PlannedTransfer] = field(default_factory=list)
     transfer_notes: list[PlannedTransfer] = field(default_factory=list)
+    due_total: int = 0
     locks: list[PlannedLock] = field(default_factory=list)
 
     @property
@@ -469,6 +473,7 @@ class ClubAccessController(IClubAccessController):
                 if _windows_differ(user=users[key], access=access)
             ]
         transfers: list[PlannedTransfer] = []
+        due_total = 0
         transfer_notes: list[PlannedTransfer] = []
         if transfers_enabled:
             planned = await self._plan_transfers(mode=mode, now=now, items=items, users=users, state_rows=all_rows)
@@ -476,6 +481,7 @@ class ClubAccessController(IClubAccessController):
             due = sorted((item for item in planned if item.kind == "due"), key=lambda item: item.booking.start_time)
             # The earliest consultations first; the rest is planned again on the next tick.
             transfers = due[: self.settings.club_access_max_attempts_per_tick]
+            due_total = len(due)
             transfer_notes = [item for item in planned if item.kind != "due"]
         locks: list[PlannedLock] = []
         if self.settings.club_access_locks_enabled:
@@ -489,6 +495,7 @@ class ClubAccessController(IClubAccessController):
             cleanups=cleanups,
             transfers=transfers,
             transfer_notes=transfer_notes,
+            due_total=due_total,
             locks=locks,
         )
 
@@ -923,6 +930,8 @@ class ClubAccessController(IClubAccessController):
                     booking_uid=note.booking.uid,
                     action=self._first_message(mode=mode, now=now, note=note),
                 )
+        if not await self._transfers_within_limit(mode=mode, plan=plan):
+            return counts
         if not plan.transfers:
             return counts
         if windows_incomplete:
@@ -930,6 +939,25 @@ class ClubAccessController(IClubAccessController):
             return counts
         counts["club_transferred"] += await self._run_attempts(mode=mode, notes=plan.transfers)
         return counts
+
+    async def _transfers_within_limit(self, *, mode: WorkMode, plan: ClubPlan) -> bool:
+        """Breaker for hand-overs: more due attempts than the change limit pause all of them for this tick."""
+        limit = self.settings.club_access_max_changes_per_tick
+        if plan.due_total <= limit:
+            await self._reset_episode(mode=mode, episode_key=TRANSFER_LIMIT_EPISODE)
+            return True
+        if mode == "dry":
+            logger.info(f"Club access dry run: would_pause_transfers, {plan.due_total} due, limit {limit}")
+            return False
+        logger.warning(f"Club access transfers paused: {plan.due_total} due hand-overs exceed the limit {limit}")
+        await self._alert_once(
+            mode=mode,
+            kind="limit_exceeded",
+            episode_key=TRANSFER_LIMIT_EPISODE,
+            count=str(plan.due_total),
+            limit=str(limit),
+        )
+        return False
 
     async def _run_attempts(self, *, mode: WorkMode, notes: list[PlannedTransfer]) -> int:
         transferred = 0
