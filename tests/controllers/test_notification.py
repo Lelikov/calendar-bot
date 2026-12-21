@@ -3,9 +3,16 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.methods import SendMessage
 from structlog.testing import capture_logs
 
+from app.clients.unisender_go_client.exceptions import (
+    UnisenderGoAuthenticationError,
+    UnisenderGoError,
+    UnisenderGoRateLimitError,
+    UnisenderGoValidationError,
+)
 from app.controllers.notification import NotificationController
 from app.dtos import CancellationRefund, ClubUserDTO, NewOrganizerDeliveryDTO, TriggerEvent
 from tests.factories import make_booking, make_settings, make_user
@@ -705,3 +712,71 @@ class TestNotifyOrganizerOutcomes:
         )
 
         assert delivery.telegram == "no_chat"
+
+
+class TestPermanentChannelFailures:
+    @staticmethod
+    def controller(*, bot: AsyncMock, email: AsyncMock | None = None) -> NotificationController:
+        db = AsyncMock()
+        db.get_organizer_chat_id.return_value = 5
+        return NotificationController(
+            db=db,
+            bot=bot,
+            settings=make_settings(),
+            email_controller=email or FakeEmailController(),
+        )
+
+    @pytest.mark.parametrize(
+        ("error", "outcome"),
+        [
+            (
+                TelegramForbiddenError(method=SendMessage(chat_id=5, text="x"), message="Forbidden: bot was blocked"),
+                "no_chat",
+            ),
+            (
+                TelegramBadRequest(method=SendMessage(chat_id=5, text="x"), message="Bad Request: chat not found"),
+                "no_chat",
+            ),
+            (
+                TelegramBadRequest(method=SendMessage(chat_id=5, text="x"), message="Bad Request: message is too long"),
+                "failed",
+            ),
+            (TelegramRetryAfter(method=SendMessage(chat_id=5, text="x"), message="Flood", retry_after=3), "failed"),
+            (RuntimeError("network"), "failed"),
+        ],
+    )
+    async def test_telegram_outcome_of_an_error(self, error: Exception, outcome: str) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = error
+
+        delivery = await self.controller(bot=bot).notify_organizer(
+            make_user(),
+            make_booking(),
+            TriggerEvent.BOOKING_CREATED,
+            email=False,
+        )
+
+        assert delivery.telegram == outcome
+
+    @pytest.mark.parametrize(
+        ("error", "outcome"),
+        [
+            (UnisenderGoValidationError("bad address"), "skipped"),
+            (UnisenderGoRateLimitError("slow down"), "failed"),
+            (UnisenderGoAuthenticationError("key"), "failed"),
+            (UnisenderGoError("server error"), "failed"),
+            (RuntimeError("network"), "failed"),
+        ],
+    )
+    async def test_email_outcome_of_an_error(self, error: Exception, outcome: str) -> None:
+        email = AsyncMock()
+        email.send_email.side_effect = error
+
+        delivery = await self.controller(bot=AsyncMock(), email=email).notify_organizer(
+            make_user(),
+            make_booking(),
+            TriggerEvent.BOOKING_CREATED,
+            telegram=False,
+        )
+
+        assert delivery.email == outcome

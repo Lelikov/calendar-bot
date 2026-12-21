@@ -41,6 +41,8 @@ BOOKING_REMINDER_NOTIFICATION_KEY = "booking_reminder_notified"
 BOOKING_REMINDER_TTL_SECONDS = 60 * 60 * 24
 REASSIGN_PREVIOUS_KEY = "reassign_prev"
 REASSIGN_NEW_KEY = "reassign_new"
+# How long a channel stays claimed while its message is being sent; the long mark comes after the delivery.
+CLAIM_IN_FLIGHT_SECONDS = 300
 
 
 # Prefix that calendar-pay puts into cancellationReason. That field is the only one
@@ -286,13 +288,26 @@ class BookingController:
         booking_uid = booking_event.payload.uid
         if await self._handle_club_transfer_reassignment(booking_uid=booking_uid):
             return
-        result = await self._reassign_for_current(booking_uid=booking_uid)
-        if not result.delivered and result.booking is not None and self.settings.club_access_enabled:
+        try:
+            result = await self._reassign_for_current(booking_uid=booking_uid)
+        except BaseException:
+            # Whatever broke, the tick takes the change up again; the error goes on as before.
+            await self._defer_manual_change(booking_uid=booking_uid, booking=None)
+            raise
+        if not result.delivered and result.booking is not None:
             # The message to a psychologist is not lost with a failed send: the tick takes the change up again.
-            try:
-                await self._defer(booking=result.booking)
-            except Exception as error:  # noqa: BLE001
-                logger.error(f"Reassignment could not be deferred: {type(error).__name__}", booking_uid=booking_uid)  # noqa: TRY400
+            await self._defer_manual_change(booking_uid=booking_uid, booking=result.booking)
+
+    async def _defer_manual_change(self, *, booking_uid: str, booking: BookingDTO | None) -> None:
+        """Queue an ordinary change of psychologist for the tick; only when the club step really works (not dry)."""
+        if not self.settings.club_access_enabled or self.settings.club_access_dry_run:
+            return
+        try:
+            booking = booking or await self.db.get_booking(booking_uid)
+            if booking is not None:
+                await self._defer(booking=booking)
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"Reassignment could not be deferred: {type(error).__name__}", booking_uid=booking_uid)  # noqa: TRY400
 
     async def _handle_club_transfer_reassignment(self, *, booking_uid: str) -> bool:
         """Handle the webhook of a hand-over made by the bot; True when it was fully handled here.
@@ -516,12 +531,14 @@ class BookingController:
     ) -> _OrganizerSend:
         """Send an organizer message on every channel not yet delivered under this key.
 
-        Each channel has its own claim, taken atomically BEFORE the send: two webhooks for one booking run one after
-        another under the booking lock, but the send happens after the lock, and a check-then-mark would let both
-        send. A channel whose send failed (or raised) gives its claim back, so the next try - a repeated webhook or
-        the deferred row on the next tick - delivers it, and a channel that already delivered is not sent to again.
-        A channel claimed by somebody else is theirs and counts as done here. The key carries the assignment
-        version and the user. No key (no version column in the database) means no dedupe, as before the club work.
+        A channel is marked done only after its delivery is confirmed (a long mark under `{key}:{channel}`). Before
+        the send it is claimed for a few minutes under `{key}:{channel}:sending`, atomically: two webhooks for one
+        booking run one after another under the booking lock, but the send happens after the lock, and a
+        check-then-mark would let both send. The short claim is given back when the send fails; if that fails
+        too, or the process dies, it simply runs out and the channel is tried again. A channel claimed by another
+        handler counts as NOT delivered yet (the result is incomplete, the retry looks again), and one that is
+        marked done counts as delivered. The key carries the assignment version and the user. No key (no version
+        column in the database) means no dedupe, as before the club work.
         """
         if key is None:
             delivery = await self.notification_controller.notify_organizer(
@@ -531,37 +548,63 @@ class BookingController:
                 meeting_url=meeting_url,
             )
             return _OrganizerSend(sent=_delivered_any(delivery), complete=_delivered_all(delivery))
-        channels = {"telegram": f"{key}:telegram", "email": f"{key}:email"}
-        won = {
-            channel: await self.notification_state_controller.claim_notification(
-                room=booking.uid,
-                ttl_seconds=meeting_link_ttl_seconds(booking),
-                key=channel_key,
-            )
-            for channel, channel_key in channels.items()
-        }
-        if not any(won.values()):
-            logger.info(f"Reassignment message {key} was already sent")
-            return _OrganizerSend(sent=False, complete=True)
+        state = self.notification_state_controller
+        room = booking.uid
+        owned: list[str] = []
+        busy = False
+        for channel in ("telegram", "email"):
+            done_key = f"{key}:{channel}"
+            if await state.was_notified(room, done_key):
+                continue
+            if not await state.claim_notification(
+                room=room,
+                ttl_seconds=CLAIM_IN_FLIGHT_SECONDS,
+                key=f"{done_key}:sending",
+            ):
+                busy = True
+                continue
+            if await state.was_notified(room, done_key):
+                # Delivered by another handler between the first look and the claim.
+                await self._release_claims(booking=booking, keys=[f"{done_key}:sending"])
+                continue
+            owned.append(channel)
+        if not owned:
+            if busy:
+                logger.info(f"Reassignment message {key} is being sent by another handler, it is not done yet")
+            else:
+                logger.info(f"Reassignment message {key} was already sent")
+            return _OrganizerSend(sent=False, complete=not busy)
         try:
             delivery = await self.notification_controller.notify_organizer(
                 user=user,
                 booking=booking,
                 trigger_event=trigger_event,
                 meeting_url=meeting_url,
-                telegram=won["telegram"],
-                email=won["email"],
+                telegram="telegram" in owned,
+                email="email" in owned,
             )
-        except BaseException:
-            await self._release_claims(booking=booking, keys=[channels[name] for name, owned in won.items() if owned])
-            raise
-        failed = [channels[name] for name, owned in won.items() if owned and _channel_failed(delivery, name)]
-        await self._release_claims(booking=booking, keys=failed)
-        return _OrganizerSend(sent=_delivered_any(delivery), complete=not failed)
+            confirmed = [channel for channel in owned if not _channel_failed(delivery, channel)]
+            for channel in confirmed:
+                try:
+                    await state.mark_notified(
+                        room=room,
+                        ttl_seconds=meeting_link_ttl_seconds(booking),
+                        key=f"{key}:{channel}",
+                    )
+                except Exception as error:  # noqa: BLE001
+                    # Delivered: do not fail the handling over the mark, a repeat may at worst send once more.
+                    logger.warning(f"Delivery mark was not written: {type(error).__name__}", booking_uid=booking.uid)
+        finally:
+            await self._release_claims(booking=booking, keys=[f"{key}:{channel}:sending" for channel in owned])
+        return _OrganizerSend(sent=_delivered_any(delivery), complete=len(confirmed) == len(owned) and not busy)
 
     async def _release_claims(self, *, booking: BookingDTO, keys: list[str]) -> None:
-        for channel_key in keys:
-            await self.notification_state_controller.release_claim(room=booking.uid, key=channel_key)
+        """Give short claims back; a failure is logged only, the claim runs out by itself within minutes."""
+        for claim_key in keys:
+            try:
+                await self.notification_state_controller.release_claim(room=booking.uid, key=claim_key)
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"Message claim was not released: {type(error).__name__}", booking_uid=booking.uid)
 
     async def _handle_cancelled(self, booking_event: BookingEventDTO) -> None:
         booking = await self.db.get_booking(booking_event.payload.uid)

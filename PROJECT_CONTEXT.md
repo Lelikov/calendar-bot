@@ -103,7 +103,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - Reassignment acts on the organizer read under the booking lock (`reassign_organizer` takes the lock once and
     re-reads; `reassign_organizer_locked` is the same work for a caller that already holds it; `published_link_locked`
     says whether the current psychologist has a link). `BookingController.handle_reassigned_for_current` never
-    messages `booking_service_user_id` and sends each message once per `reassign_prev|reassign_new:{version}:{user}` and channel (`:telegram`, `:email`): `notify_organizer` returns the outcome per channel, a failed channel gives its claim back, and the handler reports the change as unfinished (`handle_reassigned_for_current` is False; the webhook defers it when the club step is on), so the next tick or webhook repeats only the channel that did not get through.
+    messages `booking_service_user_id` and sends each message once per `reassign_prev|reassign_new:{version}:{user}` and channel (`:telegram`, `:email`): `notify_organizer` returns the outcome per channel, a channel is marked delivered only after the delivery is confirmed (a short `:sending` claim covers the send and runs out on its own after a failure or a crash, and a claim held by another handler counts as not delivered yet), Telegram's "bot blocked" and "chat not found" and a 400/422 of the mail service are final outcomes (like no chat), and the handler reports the change as unfinished (`handle_reassigned_for_current` is False; the webhook, also when it raises, defers it when the club step is on and not in dry mode), so the next tick or webhook repeats only the channel that did not get through.
   - Reassignment webhook (`_handle_reassigned`), club branches only when `club_access_enabled` is on and the booking has
     an `assignment_version` (otherwise: no club table read, no fork call, the ordinary path). The controller gets the
     club state db, the reassign client and `IClubTransferCompleter` (never the club controller: it depends on this one).
@@ -191,6 +191,12 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     `GET <BOOKING_SERVICE_URL>/api/club-access/reassign/<any URL-safe key>` with the bearer token; the expected answer is HTTP 200
     with outcome `unknown` for an unknown attempt key; 401 means the token is wrong OR the fork's `CLUB_ACCESS_SERVICE_TOKEN` is unset or blank; 404 a wrong URL; a key longer than 200 characters answers 400), then switch on. 4) Locks on: raise the limit for the first locking tick, then restore it. Locks are set whether
     or not the psychologist has a Telegram chat (without one the lock still happens and nobody is messaged).
+  - Deploy notes. Migration `004_club_access.sql` was extended after it may have been applied somewhere (`last_checked_at` on
+    `club_access_transfer` and `club_access_pending_reassign`, the ordering column of recovery): APPLY IT AGAIN, it is safe to
+    repeat (`IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`); without the columns recovery fails to read its rows. The dedupe keys of a
+    manual change of psychologist changed format: `reassign_prev|reassign_new:{version}:{user}` became one key per channel,
+    `...:{channel}` (delivered, long) and `...:{channel}:sending` (in flight, 5 minutes). Marks of the old format are not read: a
+    message that was sent before the deploy and whose webhook arrives again after it may be sent once more.
   - Rollback, in this order and never the reverse: 1) locks off, 2) transfers off, 3) windows off. While `CLUB_ACCESS_ENABLED`
     is true and the mode is live, turning a switch off stops only NEW things: no new lock (a lock of ours is still released
     when the psychologist is paid again, and told once), no new or changed non-null window (the windows of a psychologist who

@@ -5,8 +5,10 @@ import pytz
 import structlog
 from aiogram import Bot
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import LinkPreviewOptions
 
+from app.clients.exceptions import BaseValidationError
 from app.controllers.notification_format import (
     TIME_FORMAT,  # noqa: F401 - kept importable from here
     client_info_link,
@@ -26,6 +28,13 @@ from app.interfaces import INotificationController
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.mail import IEmailController
 from app.settings import Settings
+
+
+def _is_permanent_telegram_refusal(error: Exception) -> bool:
+    """Tell whether Telegram will never take a message for this chat: the bot is blocked or the chat is gone."""
+    if isinstance(error, TelegramForbiddenError):
+        return True
+    return isinstance(error, TelegramBadRequest) and "chat not found" in str(error).lower()
 
 
 logger = structlog.get_logger(__name__)
@@ -314,7 +323,15 @@ class NotificationController(INotificationController):
                 text=notification_text,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
-        except Exception:
+        except Exception as error:
+            if _is_permanent_telegram_refusal(error):
+                # The bot is blocked or the chat is gone: no retry can change that, the same as no chat at all.
+                logger.warning(
+                    f"Telegram refuses the organizer for good: {type(error).__name__}",
+                    email=user.email,
+                    trigger_event=trigger_event,
+                )
+                return "no_chat"
             logger.exception("Error sending telegram notification", email=user.email, trigger_event=trigger_event)
             return "failed"
         return "delivered"
@@ -417,6 +434,10 @@ class NotificationController(INotificationController):
                 booking_uid=booking_uid,
                 template_id=template_id,
             )
+        except BaseValidationError:
+            # The mail service rejects this very request (400/422): the same request fails again, so it is final.
+            logger.exception(f"Email to {role} is rejected for good")
+            return "skipped"
         except Exception:
             logger.exception(f"Error sending email to {role}")
             return "failed"

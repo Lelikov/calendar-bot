@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytz
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import SendMessage
 from structlog.testing import capture_logs
 
 from app.controllers.booking import BookingController
@@ -1942,35 +1944,19 @@ async def test_pending_row_is_kept_while_the_zoom_step_fails_and_cleared_after_s
     assert await env.state_db.pending_reassigns() == []
 
 
-async def test_pending_row_after_the_start_alerts_once_without_touching_zoom(env: TransferEnv) -> None:
+async def test_pending_manual_change_after_the_start_is_closed_without_an_alert_or_touching_zoom(
+    env: TransferEnv,
+) -> None:
     env.book(owner=2, version=5)
     await env.state_db.defer_reassign(booking_uid="b1", assignment_version=5, now=NOW)
 
-    await env.tick(hours(50) + MINUTE)
+    with capture_logs() as logs:
+        await env.tick(hours(50) + MINUTE)
     await env.tick(hours(50) + 2 * MINUTE)
 
     assert await env.state_db.pending_reassigns() == []
-    texts = env.admin_texts()
-    assert len(texts) == 1
-    assert "check" in texts[0].lower() or "Необходимо проверить" in texts[0]
-    assert "booking_uid=b1" in texts[0]
-    assert "start=" in texts[0]
-    env.booking_controller.handle_reassigned_for_current.assert_not_awaited()
-
-
-async def test_pending_row_after_the_start_stays_while_the_alert_is_not_delivered(env: TransferEnv) -> None:
-    env.book(owner=2, version=5)
-    await env.state_db.defer_reassign(booking_uid="b1", assignment_version=5, now=NOW)
-    env.notifications.script_send_to_chat("failed")
-
-    await env.tick(hours(50) + MINUTE)
-    assert len(await env.state_db.pending_reassigns()) == 1
-
-    await env.tick(hours(50) + 2 * MINUTE)
-    await env.tick(hours(50) + 3 * MINUTE)
-
-    assert await env.state_db.pending_reassigns() == []
-    assert len(env.admin_texts()) == 2  # the failed delivery and the one that arrived
+    assert env.admin_texts() == []
+    assert any(log["log_level"] == "warning" and "started" in log["event"] for log in logs)
     env.booking_controller.handle_reassigned_for_current.assert_not_awaited()
 
 
@@ -2707,6 +2693,22 @@ async def test_manual_change_with_one_channel_down_repeats_only_that_channel() -
     assert email.delivered.count("u3@example.test") == 1
 
 
+async def test_manual_change_to_a_host_who_blocked_the_bot_is_finished_by_email_without_retries() -> None:
+    env, bot, email = await manual_change_env()
+    bot.send_message.side_effect = TelegramForbiddenError(
+        method=SendMessage(chat_id=30, text="x"),
+        message="Forbidden: bot was blocked by the user",
+    )
+
+    await env.tick(NOW + MINUTE)
+    await env.tick(NOW + 2 * MINUTE)
+
+    assert await env.state_db.pending_reassigns() == []
+    assert email.delivered.count("u3@example.test") == 1
+    assert len(to_new_host(bot)) == 1  # one try, the answer is final
+    assert env.admin_texts() == []
+
+
 async def test_manual_change_webhook_with_both_transports_down_is_repeatable_and_deferred() -> None:
     env, bot, email = await manual_change_env()
     await env.state_db.clear_pending_reassign(booking_uid="b1", processed_version=5)
@@ -2724,3 +2726,43 @@ async def test_manual_change_webhook_with_both_transports_down_is_repeatable_and
 
     assert len(to_new_host(bot)) == 2
     assert email.delivered.count("u3@example.test") == 1
+
+
+async def test_manual_change_webhook_that_raises_is_deferred_and_still_logged() -> None:
+    env, bot, _email = await manual_change_env()
+    await env.state_db.clear_pending_reassign(booking_uid="b1", processed_version=5)
+    env.booking_controller.notification_controller.notify_organizer = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("boom"),
+    )
+
+    with capture_logs() as logs:
+        await env.booking_controller.handle_booking(make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED, uid="b1"))
+
+    assert [row.booking_uid for row in await env.state_db.pending_reassigns()] == ["b1"]
+    assert any(log["log_level"] == "error" for log in logs)
+    assert bot.send_message.await_count == 0
+
+
+async def test_manual_change_webhook_in_dry_mode_does_not_write_the_deferred_row() -> None:
+    env, bot, email = await manual_change_env()
+    await env.state_db.clear_pending_reassign(booking_uid="b1", processed_version=5)
+    env.settings.club_access_dry_run = True
+    bot.send_message.side_effect = RuntimeError("telegram down")
+    email.down = True
+
+    await env.booking_controller.handle_booking(make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED, uid="b1"))
+
+    assert await env.state_db.pending_reassigns() == []
+
+
+async def test_manual_change_webhook_that_raises_in_dry_mode_does_not_write_the_deferred_row() -> None:
+    env, _bot, _email = await manual_change_env()
+    await env.state_db.clear_pending_reassign(booking_uid="b1", processed_version=5)
+    env.settings.club_access_dry_run = True
+    env.booking_controller.notification_controller.notify_organizer = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("boom"),
+    )
+
+    await env.booking_controller.handle_booking(make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED, uid="b1"))
+
+    assert await env.state_db.pending_reassigns() == []

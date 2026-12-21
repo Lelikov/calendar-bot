@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.controllers.booking import CALENDAR_PAY_CANCELLATION_PREFIX, BookingController
+from app.controllers.booking import CALENDAR_PAY_CANCELLATION_PREFIX, CLAIM_IN_FLIGHT_SECONDS, BookingController
 from app.controllers.meet_notification_state import (
     MEETING_LINK_PENDING_KEY,
     MEETING_LINK_SENT_KEY,
@@ -219,10 +219,10 @@ async def test_reassign_dedupe_keys_name_the_version_and_the_user(env: Env) -> N
     await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
 
     assert claimed_keys(env) == [
-        "reassign_prev:0:7:telegram",
-        "reassign_prev:0:7:email",
-        "reassign_new:0:1:telegram",
-        "reassign_new:0:1:email",
+        "reassign_prev:0:7:telegram:sending",
+        "reassign_prev:0:7:email:sending",
+        "reassign_new:0:1:telegram:sending",
+        "reassign_new:0:1:email:sending",
     ]
     rooms = {call.kwargs["room"] for call in env.state.claim_notification.await_args_list}
     assert rooms == {"booking-uid"}
@@ -368,3 +368,97 @@ async def test_reassign_does_not_tell_the_current_organizer_they_lost_the_bookin
 
     triggers = [call.kwargs["trigger_event"] for call in env.notifications.notify_organizer.await_args_list]
     assert triggers == [TriggerEvent.BOOKING_CREATED]
+
+
+# A message to a psychologist: a short claim while it is in flight, the long mark only once it is delivered
+
+
+class Crash(BaseException):
+    """Stands for a process that died: it is not an Exception."""
+
+
+def real_state(env: Env, *, now: list[float]) -> FakeCache:
+    cache = FakeCache(clock=lambda: now[0])
+    env.controller.notification_state_controller = NotificationStateController(cache_controller=cache)
+    return cache
+
+
+def ttl_of(cache: FakeCache, key: str, *, now: list[float]) -> float | None:
+    entry = cache.store.get(key)
+    return None if entry is None or entry[1] is None else entry[1] - now[0]
+
+
+async def test_the_claim_is_short_while_sending_and_the_long_mark_comes_after_delivery(env: Env) -> None:
+    now = [1000.0]
+    cache = real_state(env, now=now)
+    seen: dict[str, float | None] = {}
+
+    async def deliver(**kwargs: object) -> NewOrganizerDeliveryDTO:
+        if kwargs["trigger_event"] == TriggerEvent.BOOKING_CREATED:
+            seen["sending"] = ttl_of(cache, "reassign_new:0:1:telegram:sending:booking-uid", now=now)
+            seen["done"] = ttl_of(cache, "reassign_new:0:1:telegram:booking-uid", now=now)
+        return DELIVERED
+
+    env.notifications.notify_organizer.side_effect = deliver
+
+    assert await env.controller.handle_reassigned_for_current(booking_uid="booking-uid") is True
+
+    assert seen["done"] is None
+    assert seen["sending"] is not None
+    assert seen["sending"] <= CLAIM_IN_FLIGHT_SECONDS
+    assert ttl_of(cache, "reassign_new:0:1:telegram:booking-uid", now=now) > CLAIM_IN_FLIGHT_SECONDS
+    assert ttl_of(cache, "reassign_new:0:1:telegram:sending:booking-uid", now=now) is None
+
+
+async def test_a_process_that_died_after_the_claim_does_not_lose_the_message(env: Env) -> None:
+    now = [1000.0]
+    cache = real_state(env, now=now)
+    env.notifications.notify_organizer.side_effect = Crash
+
+    with pytest.raises(Crash):
+        await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
+    # The in-flight claims stay as the dead process left them (the release was never reached in a real crash).
+    cache.store["reassign_new:0:1:telegram:sending:booking-uid"] = (1, now[0] + CLAIM_IN_FLIGHT_SECONDS)
+    cache.store["reassign_new:0:1:email:sending:booking-uid"] = (1, now[0] + CLAIM_IN_FLIGHT_SECONDS)
+    env.notifications.notify_organizer.side_effect = None
+    env.notifications.notify_organizer.reset_mock()
+
+    # Another handler meets the claim: the message is not delivered yet, and it says so.
+    assert await env.controller.handle_reassigned_for_current(booking_uid="booking-uid") is False
+    new_user_calls = [
+        call
+        for call in env.notifications.notify_organizer.await_args_list
+        if call.kwargs["trigger_event"] == TriggerEvent.BOOKING_CREATED
+    ]
+    assert new_user_calls == []
+
+    now[0] += CLAIM_IN_FLIGHT_SECONDS + 1
+
+    assert await env.controller.handle_reassigned_for_current(booking_uid="booking-uid") is True
+    assert TriggerEvent.BOOKING_CREATED in triggers_sent(env)
+
+
+async def test_a_failed_release_of_the_claim_only_delays_the_retry(env: Env) -> None:
+    now = [1000.0]
+    cache = real_state(env, now=now)
+    env.notifications.notify_organizer.side_effect = lambda **kwargs: (
+        BOTH_DOWN if kwargs["trigger_event"] == TriggerEvent.BOOKING_CREATED else DELIVERED
+    )
+    original_delete = cache.delete
+
+    async def broken_delete(key: str) -> None:
+        if "reassign_new" in key:
+            msg = "cache is down"
+            raise RuntimeError(msg)
+        await original_delete(key)
+
+    cache.delete = broken_delete  # type: ignore[method-assign]
+
+    assert await env.controller.handle_reassigned_for_current(booking_uid="booking-uid") is False
+
+    env.notifications.notify_organizer.side_effect = None
+    env.notifications.notify_organizer.return_value = DELIVERED
+    now[0] += CLAIM_IN_FLIGHT_SECONDS + 1
+
+    assert await env.controller.handle_reassigned_for_current(booking_uid="booking-uid") is True
+    assert triggers_sent(env).count(TriggerEvent.BOOKING_CREATED) == 2

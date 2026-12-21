@@ -1819,8 +1819,8 @@ class ClubAccessController(IClubAccessController):
     async def _recover_pending(self, *, row: PendingReassignDTO) -> int:
         """Handle a change of psychologist that was deferred because the club step was busy with the booking.
 
-        The row is cleared only when the handling worked; when the Zoom step failed it stays for the next tick, and
-        once the consultation has started it is cleared anyway, with one alert.
+        The row is cleared only when the handling worked; when the Zoom step failed or a message was not delivered it
+        stays for the next tick, and once the consultation has started it is cleared anyway, with a note in the log.
         """
         uid = row.booking_uid
         if await self.state_db.open_transfer_for_booking(booking_uid=uid) is not None:
@@ -1840,17 +1840,12 @@ class ClubAccessController(IClubAccessController):
             await self.state_db.clear_pending_reassign(booking_uid=uid, processed_version=version)
             return completed
         if self.clock() >= booking.start_time:
-            # Zoom is not touched once the consultation has started: the admins are told to check by hand, and the
-            # row is cleared only after they were (a failed delivery leaves it for the next tick).
-            told = await self._alert_once(
-                mode="live",
-                kind="transfer_incomplete",
-                episode_key=f"pending:{uid}",
+            # Zoom is not touched once the consultation has started, and nobody is alerted: a manual change is the
+            # admins' own doing. The row is closed with a note in the log.
+            logger.warning(
+                "Consultation of a deferred manual reassignment has started, the row is closed",
                 booking_uid=uid,
-                start=booking.start_time.isoformat(),
             )
-            if not told:
-                return 0
         elif not await self.booking_controller.handle_reassigned_for_current(booking_uid=uid):
             logger.warning("Zoom step of a deferred reassignment failed, it is retried", booking_uid=uid)
             return 0
