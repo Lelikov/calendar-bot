@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Any
@@ -122,11 +123,12 @@ class ClubAccessClient(IClubAccessClient):
             logger.warning("Club access answered HTTP 404 that is not a missing link")
             msg = "Club access answered HTTP 404 that is not a missing link"
             raise ClubAccessError(msg)
-        _parse_datetime(_require(data, field="generated_at"), field="generated_at")
+        generated_at = _parse_datetime(_require(data, field="generated_at"), field="generated_at")
         item = _parse_item(_require(data, field="item"))
         if item.booking_user_uuid != requested:
             raise _malformed(field="booking_user_uuid", reason="answer is about another user")
-        return item
+        # The caller judges the age: it knows the clock and the snapshot the action was decided on.
+        return replace(item, generated_at=generated_at)
 
     async def _get(self, *, path: str, not_found_ok: bool = False) -> httpx.Response:
         secret = self.settings.club_access_token

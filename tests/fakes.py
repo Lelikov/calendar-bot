@@ -1184,6 +1184,9 @@ class FakeClubAccessClient(IClubAccessClient):
         answer = self._checks[key]
         if isinstance(answer, Exception):
             raise answer
+        if answer is not None and answer.generated_at is None and isinstance(self._snapshot, ClubSnapshotDTO):
+            # Like the real client, every answer has a time; unless the test chose one it is that of the snapshot.
+            return replace(answer, generated_at=self._snapshot.generated_at)
         return answer
 
 

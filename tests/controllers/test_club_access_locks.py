@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
+import pytest
 from structlog.testing import capture_logs
 
 from app.controllers.club_access_messages import admin_alert, locked_notice, unlocked_notice
@@ -209,6 +210,41 @@ async def test_failed_point_check_prevents_lock() -> None:
     assert env.lock_writes == []
     assert env.lock_row().locked_by_us is False
     assert env.chat() == []
+
+
+UNTRUSTED_ANSWER_TIMES = {
+    "http_200_from_2001": datetime.fromisoformat("2001-01-01T00:00:00+00:00"),
+    "http_200_from_the_future": NOW + timedelta(days=1),
+    # younger than the 30 minute threshold, but made before the snapshot the lock was decided on
+    "older_than_the_snapshot": NOW - timedelta(minutes=10),
+}
+
+
+@pytest.mark.parametrize("generated_at", UNTRUSTED_ANSWER_TIMES.values(), ids=UNTRUSTED_ANSWER_TIMES.keys())
+async def test_point_check_answer_that_is_stale_or_older_than_the_snapshot_prevents_lock(
+    generated_at: datetime,
+) -> None:
+    env = LockEnv()
+    env.person(1)
+    env.checks[1] = replace(env.accesses[1], generated_at=generated_at)
+
+    assert await env.tick() == ZEROS
+
+    assert env.club.check_calls == [uid(1)]
+    assert env.lock_writes == []
+    assert env.lock_row().locked_by_us is False
+    assert env.lock_row().lock_pending is False
+    assert env.chat() == []
+
+
+async def test_point_check_answer_made_after_the_snapshot_still_locks() -> None:
+    env = LockEnv()
+    env.person(1)
+    env.checks[1] = replace(env.accesses[1], generated_at=NOW + timedelta(seconds=30))
+
+    assert await env.tick() == {**ZEROS, "club_locked": 1}
+
+    assert env.lock_writes == [(1, True)]
 
 
 async def test_payment_unlocks_only_our_reason() -> None:

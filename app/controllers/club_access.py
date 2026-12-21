@@ -224,6 +224,21 @@ def _seconds(delta: timedelta) -> str:
     return str(int(delta.total_seconds()))
 
 
+def _time_problem(
+    *,
+    generated_at: datetime,
+    now: datetime,
+    skew: timedelta,
+    threshold: timedelta,
+) -> Literal["future", "stale"] | None:
+    """Judge the time of a club answer, a snapshot or a point check alike: one threshold, one clock skew."""
+    if generated_at - now > skew:
+        return "future"
+    if now - generated_at > threshold:
+        return "stale"
+    return None
+
+
 class ClubAccessController(IClubAccessController):
     def __init__(
         self,
@@ -260,6 +275,8 @@ class ClubAccessController(IClubAccessController):
             settings=settings,
         )
         self._lock_token: str | None = None
+        # The time of this tick's accepted snapshot: a point check answer made before it is not used.
+        self._snapshot_generated_at: datetime | None = None
         # Bookings whose attempts recovery handled in this tick: no new attempt for them before the next tick.
         self._recovered: set[str] = set()
         # Organizer bookings read in this tick's planning, so a psychologist's bookings are read once.
@@ -365,6 +382,7 @@ class ClubAccessController(IClubAccessController):
         self._recovered.clear()
         self._organizer_bookings_read.clear()
         self._open_rows_read.clear()
+        self._snapshot_generated_at = None
         try:
             await self._tick_steps(mode=mode, now=now, counts=counts)
         except Exception:
@@ -465,13 +483,18 @@ class ClubAccessController(IClubAccessController):
             logger.warning(f"Club access snapshot is unavailable: {type(error).__name__}")
             await self._on_club_unavailable(mode=mode, now=now, threshold=threshold)
             return None
-        skew = timedelta(seconds=self.settings.club_access_max_clock_skew_seconds)
-        if snapshot.generated_at - now > skew:
+        problem = _time_problem(
+            generated_at=snapshot.generated_at,
+            now=now,
+            skew=self._max_clock_skew(),
+            threshold=threshold,
+        )
+        if problem == "future":
             logger.warning("Club access snapshot comes from the future, it is not trusted")
             await self._on_club_unavailable(mode=mode, now=now, threshold=threshold)
             return None
         age = now - snapshot.generated_at
-        if age > threshold:
+        if problem == "stale":
             logger.warning(f"Club access snapshot is stale: generated {_seconds(age)} seconds ago")
             await self._alert_once(
                 mode=mode,
@@ -480,10 +503,44 @@ class ClubAccessController(IClubAccessController):
                 age_seconds=_seconds(age),
             )
             return None
+        self._snapshot_generated_at = snapshot.generated_at
         if mode == "live":
             await self.cache.set(LAST_FRESH_SNAPSHOT_KEY, now.isoformat())
             await self._reset_episode(mode=mode, episode_key=STALE_EPISODE)
         return snapshot
+
+    def _max_clock_skew(self) -> timedelta:
+        return timedelta(seconds=self.settings.club_access_max_clock_skew_seconds)
+
+    async def _point_check_of(self, *, booking_user_uuid: str) -> ClubAccessDTO | None:
+        """Ask the club about one user and trust the answer only as far as the snapshot is trusted.
+
+        The answer must pass the age and clock skew checks of the snapshot, and must not be older than the snapshot
+        the action was decided on; otherwise ClubAccessError, the same as for a club that cannot answer.
+        """
+        access = await self.club_client.check(booking_user_uuid=booking_user_uuid)
+        if access is None:
+            return None
+        generated_at = access.generated_at
+        if generated_at is None:
+            logger.warning("Club point check answer has no time, it is not trusted")
+            msg = "Club point check answer has no time"
+            raise ClubAccessError(msg)
+        problem = _time_problem(
+            generated_at=generated_at,
+            now=self.clock(),
+            skew=self._max_clock_skew(),
+            threshold=timedelta(minutes=self.settings.club_access_snapshot_max_age_minutes),
+        )
+        if problem is not None:
+            logger.warning(f"Club point check answer is {problem}, it is not trusted")
+            msg = f"Club point check answer is {problem}"
+            raise ClubAccessError(msg)
+        if self._snapshot_generated_at is not None and generated_at < self._snapshot_generated_at:
+            logger.warning("Club point check answer is older than the snapshot of this tick, it is not trusted")
+            msg = "Club point check answer is older than the snapshot"
+            raise ClubAccessError(msg)
+        return access
 
     async def _on_club_unavailable(self, *, mode: WorkMode, now: datetime, threshold: timedelta) -> None:
         reference = await self._read_instant(LAST_FRESH_SNAPSHOT_KEY)
@@ -663,7 +720,7 @@ class ClubAccessController(IClubAccessController):
                 unchecked += 1
                 continue
             try:
-                access = await self.club_client.check(booking_user_uuid=row.booking_user_uuid)
+                access = await self._point_check_of(booking_user_uuid=row.booking_user_uuid)
             except ClubAccessError as error:
                 logger.warning(
                     f"Club point check of booking user {row.booking_user_uuid} failed: {type(error).__name__}",
@@ -1469,7 +1526,7 @@ class ClubAccessController(IClubAccessController):
         """Point-check the club just before an attempt; anything but "still unpaid" skips this booking this tick."""
         booking, user = note.booking, note.user
         try:
-            access = await self.club_client.check(booking_user_uuid=user.uuid)
+            access = await self._point_check_of(booking_user_uuid=user.uuid)
         except ClubAccessError as error:
             logger.warning(
                 f"Club point check before a transfer failed: {type(error).__name__}",
@@ -1931,7 +1988,7 @@ class ClubAccessController(IClubAccessController):
     async def _point_check(self, *, user: ClubUserDTO) -> ClubAccessDTO | None:
         """Ask the club about one psychologist; None when it cannot answer or does not link them."""
         try:
-            access = await self.club_client.check(booking_user_uuid=user.uuid)
+            access = await self._point_check_of(booking_user_uuid=user.uuid)
         except ClubAccessError as error:
             logger.warning(
                 f"Club point check before a lock failed: {type(error).__name__}",

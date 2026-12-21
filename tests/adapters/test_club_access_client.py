@@ -362,3 +362,12 @@ async def test_whitespace_only_token_raises_without_a_request() -> None:
     with pytest.raises(ClubAccessError):
         await _client(handler, club_access_token="   ").snapshot()  # noqa: S106
     assert calls == []
+
+
+async def test_check_returns_the_time_the_club_made_the_answer() -> None:
+    client = _check_client({"generated_at": "2001-01-01T00:00:00Z", "item": _item()})
+
+    item = await client.check(booking_user_uuid=UUID)
+
+    assert item is not None
+    assert item.generated_at == datetime(2001, 1, 1, tzinfo=UTC)

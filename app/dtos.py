@@ -437,6 +437,9 @@ class ClubAccessDTO:
     freeze_starts_at: datetime | None
     freeze_ends_at: datetime | None
     state_version: str
+    # When the club made this answer: set by a point check, None in a snapshot item (the snapshot has its own time).
+    # Not part of equality: two answers with the same access data are the same access.
+    generated_at: datetime | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

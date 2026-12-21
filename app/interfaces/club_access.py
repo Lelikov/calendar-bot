@@ -43,7 +43,10 @@ class IClubAccessClient(Protocol):
         ...
 
     async def check(self, *, booking_user_uuid: str) -> ClubAccessDTO | None:
-        """Return access data of one user, None only when the club answers 404; raise ClubAccessError otherwise."""
+        """Return access data of one user, None only when the club answers 404; raise ClubAccessError otherwise.
+
+        The answer carries `generated_at`; the client does not judge it, the caller checks its age.
+        """
         ...
 
 

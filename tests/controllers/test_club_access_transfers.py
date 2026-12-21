@@ -534,6 +534,46 @@ async def test_failed_point_check_skips_the_attempt(env: TransferEnv) -> None:
     assert len(env.fork_calls("reassign")) == 1
 
 
+UNTRUSTED_ANSWER_TIMES = {
+    "http_200_from_2001": datetime.fromisoformat("2001-01-01T00:00:00+00:00"),
+    "http_200_from_the_future": NOW + timedelta(days=30),
+    # younger than the 30 minute threshold, but made before the snapshot the attempt was decided on
+    "older_than_the_snapshot": NOW + timedelta(hours=19, minutes=40),
+}
+
+
+@pytest.mark.parametrize("generated_at", UNTRUSTED_ANSWER_TIMES.values(), ids=UNTRUSTED_ANSWER_TIMES.keys())
+async def test_point_check_answer_that_is_stale_or_older_than_the_snapshot_skips_the_attempt(
+    env: TransferEnv,
+    generated_at: datetime,
+) -> None:
+    due = await warn_and_get_due(env)
+    env.checks[1] = replace(env.accesses[1], generated_at=generated_at)
+
+    await env.tick(due)
+
+    assert env.club.check_calls == [uid(1)]
+    assert env.fork_calls() == []
+    assert env.state_db.transfers == {}
+    assert env.row().closed_at is None
+    env.checks.pop(1)
+    env.hand_over()
+
+    await env.tick(due + MINUTE)
+
+    assert len(env.fork_calls("reassign")) == 1
+
+
+async def test_point_check_answer_made_after_the_snapshot_still_transfers(env: TransferEnv) -> None:
+    due = await warn_and_get_due(env)
+    env.checks[1] = replace(env.accesses[1], generated_at=due + timedelta(seconds=30))
+    env.hand_over()
+
+    await env.tick(due)
+
+    assert len(env.fork_calls("reassign")) == 1
+
+
 async def test_unlinked_user_at_the_point_check_skips_the_attempt(env: TransferEnv) -> None:
     due = await warn_and_get_due(env)
     env.checks[1] = None
