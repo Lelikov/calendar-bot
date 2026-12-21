@@ -1093,7 +1093,7 @@ class ClubAccessController(IClubAccessController):
         logger.warning(f"Club access transfers paused: {plan.due_total} due hand-overs exceed the limit {limit}")
         await self._alert_once(
             mode=mode,
-            kind="limit_exceeded",
+            kind="transfer_limit_exceeded",
             episode_key=TRANSFER_LIMIT_EPISODE,
             count=str(plan.due_total),
             limit=str(limit),

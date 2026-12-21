@@ -1007,3 +1007,18 @@ async def test_a_late_unlock_gets_its_full_retry_period() -> None:
 
     assert env.chat() == [UNLOCKED, UNLOCKED]
     assert env.admin_texts() == []
+
+
+async def test_a_completed_unlock_of_a_psychologist_unpaid_again_is_announced_once_with_locks_on() -> None:
+    env = LockEnv()
+    env.person(1)  # unpaid, B=F: the unlock went through, its state write did not
+    await env.own(1, lock_notice="unlock", lock_notice_since=NOW - MINUTE)
+
+    await env.tick(NOW)
+    assert env.chat() == [UNLOCKED]
+    assert env.lock_writes == []
+    await env.tick(minutes(1))
+
+    assert env.chat()[0] == UNLOCKED
+    assert env.chat().count(UNLOCKED) == 1
+    assert env.chat()[1:] == [LOCKED]  # the re-lock follows its normal path

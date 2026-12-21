@@ -16,7 +16,7 @@ from structlog.testing import capture_logs
 
 from app.controllers.booking import BookingController
 from app.controllers.club_access import ClubAccessController
-from app.controllers.club_access_messages import keep_notice
+from app.controllers.club_access_messages import admin_alert, keep_notice
 from app.controllers.club_transfer import ClubTransferCompleter
 from app.controllers.meet_notification_state import NotificationStateController
 from app.controllers.meeting import MeetingController, meeting_window
@@ -584,7 +584,7 @@ async def test_due_attempts_count_toward_the_limit_and_warnings_do_not() -> None
 
     assert result == ZEROS
     assert env.fork_calls() == []
-    assert any("count=3" in text for text in env.admin_texts())
+    assert admin_alert(kind="limit_exceeded", count="3", limit="2") in env.admin_texts()
 
 
 async def test_attempts_within_the_limit_all_run() -> None:
@@ -2033,6 +2033,7 @@ async def test_more_due_hand_overs_than_the_limit_pause_all_of_them_and_the_rest
     assert len(_limit_alerts(env)) == 1
     assert "count=11" in _limit_alerts(env)[0]
     assert "limit=10" in _limit_alerts(env)[0]
+    assert _limit_alerts(env)[0] == admin_alert(kind="transfer_limit_exceeded", count="11", limit="10")
 
     await env.tick(due + MINUTE)
 

@@ -180,6 +180,7 @@ ALL_KINDS = [
     "switch_off",
     "stale_snapshot",
     "limit_exceeded",
+    "transfer_limit_exceeded",
 ]
 
 
