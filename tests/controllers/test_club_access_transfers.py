@@ -3208,3 +3208,72 @@ async def test_a_hanging_booking_system_is_asked_once_per_tick_but_the_other_ste
     await env.tick(NOW + 11 * MINUTE)
 
     assert len(env.fork_calls("complete")) == 2  # asked again on the next tick
+
+
+async def test_a_row_not_asked_because_of_a_failure_earlier_in_the_tick_is_neither_alerted_nor_marked() -> None:
+    env = TransferEnv()
+    env.person(1)
+    env.person(2, unpaid=False)
+    for number in (1, 2):
+        env.book(f"b{number}", owner=2, version=4)
+        await env.seed_transfer(
+            f"b{number}:k",
+            booking_uid=f"b{number}",
+            status="reassigned",
+            to_user_uuid=uid(2),
+            result_version=4,
+            created_at=NOW + number * MINUTE,
+            **ALL_BOT_STEPS_DONE,
+        )
+    env.reassign.set_complete("b1:k", BookingReassignError("timeout"))
+    env.reassign.set_complete("b2:k", completed("done"))
+    started = hours(50) + MINUTE
+
+    await env.tick(started)
+
+    assert [call.arguments["attempt_key"] for call in env.fork_calls("complete")] == ["b1:k"]
+    assert env.state_db.transfers["b2:k"].fork_done_at is None
+    alerted = [text for text in calendar_alerts(env) if "booking_uid=b2" in text]
+    assert alerted == []
+
+    await env.tick(started + MINUTE)
+
+    assert env.state_db.transfers["b2:k"].fork_done_at is not None
+    assert [text for text in calendar_alerts(env) if "booking_uid=b2" in text] == []
+
+
+async def test_the_failure_flag_is_neither_set_nor_read_outside_a_tick(env: TransferEnv) -> None:
+    key = await seed_changed(env)
+    env.reassign.set_complete(key, BookingReassignError("timeout"), completed("done"))
+
+    await env.completer.complete_transfer(attempt_key=key)  # a webhook: the error does not set the flag
+    assert env.completer._fork_unreachable is False  # noqa: SLF001
+    await env.completer.complete_transfer(attempt_key=key)  # and nothing keeps the next call from asking
+
+    assert len(env.fork_calls("complete")) == 2
+    assert env.state_db.transfers[key].fork_done_at is not None
+
+
+async def test_logs_carry_the_error_text_the_outcome_and_the_reason_of_an_escalation(env: TransferEnv) -> None:
+    key = await seed_changed(env)
+    env.reassign.set_complete(key, BookingReassignError("Booking reassign answered HTTP 404"))
+
+    with capture_logs() as logs:
+        await env.tick(hours(6) + MINUTE)
+
+    events = " | ".join(str(log) for log in logs)
+    assert "Booking reassign answered HTTP 404" in events
+    escalation = [log for log in logs if "gave up" in str(log["event"])]
+    assert len(escalation) == 1
+    assert escalation[0]["attempt_key"] == key
+    assert "6 hours" in escalation[0]["reason"]
+
+
+async def test_the_log_of_an_invalid_answer_names_the_outcome(env: TransferEnv) -> None:
+    key = await seed_changed(env)
+    env.reassign.set_complete(key, outcome("refused"))
+
+    with capture_logs() as logs:
+        await env.tick()
+
+    assert any(log.get("outcome") == "refused" for log in logs)

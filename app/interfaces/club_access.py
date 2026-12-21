@@ -245,8 +245,11 @@ class IClubTransferCompleter(Protocol):
         """Close the club row of a booking and end its episodic alerts; the one place that does it, idempotent."""
         ...
 
-    def reset_fork_health(self) -> None:
-        """Forget that the booking system was unreachable; called at the start and the end of every club tick."""
+    def reset_fork_health(self, *, in_tick: bool = False) -> None:
+        """Forget that the booking system was unreachable; called at the start (in_tick) and the end of a club tick.
+
+        Outside a tick the failure is neither remembered nor honoured.
+        """
         ...
 
 

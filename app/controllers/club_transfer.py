@@ -69,10 +69,14 @@ class ClubTransferCompleter(IClubTransferCompleter):
         self.clock = clock
         # Set by the first transport failure of `complete` in a tick: the other rows of the tick do not ask again.
         self._fork_unreachable = False
+        # The flag is only used while a tick runs: a webhook (possibly on a replica whose tick takes no lock) neither
+        # sets nor reads it.
+        self._in_tick = False
 
-    def reset_fork_health(self) -> None:
-        """Forget a failure of `complete`; the club step calls it at the start and at the end of every tick."""
+    def reset_fork_health(self, *, in_tick: bool = False) -> None:
+        """Forget a failure of `complete`; the club step calls it at the start (in_tick) and at the end of a tick."""
         self._fork_unreachable = False
+        self._in_tick = in_tick
 
     async def complete_transfer(self, *, attempt_key: str) -> bool:
         transfer = await self.state_db.transfer_by_key(attempt_key=attempt_key)
@@ -125,7 +129,7 @@ class ClubTransferCompleter(IClubTransferCompleter):
                 transfer=transfer,
                 booking_uid=booking_uid,
                 start=None,
-                escalate=False,
+                reason=None,
             )
             if transfer.fork_done_at is None:
                 logger.warning(
@@ -154,7 +158,7 @@ class ClubTransferCompleter(IClubTransferCompleter):
             transfer=transfer,
             booking_uid=booking_uid,
             start=booking.start_time,
-            escalate=give_up or self._fork_is_overdue(transfer),
+            reason=self._fork_patience_reason(transfer=transfer, give_up=give_up),
         )
         if version < transfer.result_version:
             logger.error("Booking is older than the transfer result, transfer is left", booking_uid=booking_uid)
@@ -215,8 +219,13 @@ class ClubTransferCompleter(IClubTransferCompleter):
                 transfer = await self._mark(transfer=transfer, field=field)
         return await self._skip_gone(transfer=transfer)
 
-    def _fork_is_overdue(self, transfer: ClubTransferDTO) -> bool:
-        return self.clock() - (transfer.finished_at or transfer.created_at) >= FORK_COMPLETE_PATIENCE
+    def _fork_patience_reason(self, *, transfer: ClubTransferDTO, give_up: bool) -> str | None:
+        """Why the booking system is no longer waited for, or None while it still is."""
+        if give_up:
+            return "the consultation has started or the booking is not accepted"
+        if self.clock() - (transfer.finished_at or transfer.created_at) >= FORK_COMPLETE_PATIENCE:
+            return "6 hours have passed since the hand-over"
+        return None
 
     async def _complete_fork(
         self,
@@ -224,48 +233,48 @@ class ClubTransferCompleter(IClubTransferCompleter):
         transfer: ClubTransferDTO,
         booking_uid: str,
         start: datetime | None,
-        escalate: bool,
+        reason: str | None,
     ) -> ClubTransferDTO:
         """Ask the booking system to continue its own work after the change; mark it once it is over.
 
         `done`, `superseded` and a missing `completion` (an answer that names none) end it. `pending` leaves it for the
         next tick. `failed` means the booking system gave up: the admins are told once, and the mark follows only
         after they were told. No usable answer (HTTP 404, `unknown`, `refused`/`cancelled`, a malformed answer, an
-        error of the transport) is repeated, but once `escalate` is true (the consultation has started or the
+        error of the transport) is repeated, but once `reason` is set (the consultation has started or the
         transfer is old) it is treated like `failed`: one alert, then the mark. After the first transport error of a
         tick the other rows of the tick are not asked (a hanging booking system would slow the tick down).
         Dry mode calls it too: the change is already recorded, this finishes it.
         """
         if transfer.fork_done_at is not None:
             return transfer
-        if self._fork_unreachable:
-            return await self._fork_without_answer(
-                transfer=transfer,
-                booking_uid=booking_uid,
-                start=start,
-                escalate=escalate,
-            )
+        if self._in_tick and self._fork_unreachable:
+            # Not asked in this tick: nothing is known about this row, so it is neither alerted nor marked.
+            return transfer
         try:
             answer = await self.reassign_client.complete(attempt_key=transfer.attempt_key)
         except BookingReassignError as error:
-            self._fork_unreachable = True
+            self._fork_unreachable = self._in_tick
             logger.warning(
-                f"Completion of the booking system is not available: {type(error).__name__}",
+                f"Completion of the booking system is not available: {type(error).__name__}: {error}",
                 booking_uid=booking_uid,
             )
             return await self._fork_without_answer(
                 transfer=transfer,
                 booking_uid=booking_uid,
                 start=start,
-                escalate=escalate,
+                reason=reason,
             )
         if answer.outcome != "reassigned":
-            logger.error("Booking system did not answer a completion with the recorded change", booking_uid=booking_uid)
+            logger.error(
+                "Booking system did not answer a completion with the recorded change",
+                booking_uid=booking_uid,
+                outcome=answer.outcome,
+            )
             return await self._fork_without_answer(
                 transfer=transfer,
                 booking_uid=booking_uid,
                 start=start,
-                escalate=escalate,
+                reason=reason,
             )
         if answer.completion == "pending":
             return transfer
@@ -279,10 +288,16 @@ class ClubTransferCompleter(IClubTransferCompleter):
         transfer: ClubTransferDTO,
         booking_uid: str,
         start: datetime | None,
-        escalate: bool,
+        reason: str | None,
     ) -> ClubTransferDTO:
-        if not escalate:
+        if reason is None:
             return transfer
+        logger.warning(
+            "Booking system gave up on completion is assumed, the admins are told",
+            booking_uid=booking_uid,
+            attempt_key=transfer.attempt_key,
+            reason=reason,
+        )
         return await self._fork_gave_up(transfer=transfer, booking_uid=booking_uid, start=start)
 
     async def _fork_gave_up(

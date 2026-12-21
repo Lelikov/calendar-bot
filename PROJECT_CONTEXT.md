@@ -305,7 +305,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     is repeated every tick until the consultation has started (or the booking is not accepted) or `FORK_COMPLETE_PATIENCE` (6 hours
     since the hand-over was recorded) has passed; from then on it follows the `failed` rule (one alert, mark after delivery), so a
     permanently refusing booking system never holds a transfer open silently. After the first error of `complete` in a tick the other
-    rows of that tick do not call it (the club step resets this at the start and the end of every tick; the other steps of those rows
+    rows of that tick do not call it and are neither alerted nor marked for it (not asked, wait for the next tick; the flag lives only inside a tick, the webhook path neither sets nor reads it) (the club step resets this at the start and the end of every tick; the other steps of those rows
     go on). A transfer whose booking is gone calls `complete` once (the fork answers `superseded`); if that fails it is closed anyway,
     with a log line. `completed_at`
     and the give-up of a started consultation require `fork_done_at`. Dry mode calls `complete` too, for a hand-over

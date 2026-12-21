@@ -383,7 +383,7 @@ class ClubAccessController(IClubAccessController):
         self._organizer_bookings_read.clear()
         self._open_rows_read.clear()
         self._snapshot_generated_at = None
-        self.transfer_completer.reset_fork_health()
+        self.transfer_completer.reset_fork_health(in_tick=True)
         try:
             try:
                 await self._tick_steps(mode=mode, now=now, counts=counts)
