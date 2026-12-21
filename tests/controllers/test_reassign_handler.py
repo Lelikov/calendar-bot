@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 from app.controllers.booking import BookingController
 from app.controllers.meet_notification_state import NotificationStateController
-from app.dtos import BookingDTO, BookingEventDTO, TriggerEvent, UserDTO
+from app.dtos import BookingDTO, BookingEventDTO, NewOrganizerDeliveryDTO, TriggerEvent, UserDTO
 from tests.controllers.test_booking import make_event
 from tests.controllers.test_meeting import ORGANIZER, add_links, make_row
 from tests.controllers.test_meeting import Env as MeetingEnv
@@ -35,6 +35,7 @@ class Harness:
         self.pending_state: BookingDTO | None = None
         self.reads_before_move = 0
         self.notifications = AsyncMock()
+        self.notifications.notify_organizer.return_value = NewOrganizerDeliveryDTO(telegram="delivered", email="sent")
         self.db = self.meeting_env.booking_db
         self.db.get_booking.side_effect = self._get_booking
         self.db.get_user_by_id.side_effect = lambda user_id: USERS.get(user_id)

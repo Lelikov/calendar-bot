@@ -31,10 +31,12 @@ from app.dtos import (
     NewOrganizerDeliveryDTO,
     PublishedLinkDTO,
     ReassignOutcomeDTO,
+    TriggerEvent,
     UserDTO,
     ZoomRegistrantDTO,
 )
 from app.interfaces.club_access import BookingReassignError, ClubAccessError
+from tests.controllers.test_booking import make_event
 from tests.controllers.test_club_access_windows import (
     ADMIN_CHAT,
     NOW,
@@ -2337,6 +2339,10 @@ class RealParts:
         )
         self.meeting_notifications = AsyncMock()
         self.booking_notifications = AsyncMock()
+        self.booking_notifications.notify_organizer.return_value = NewOrganizerDeliveryDTO(
+            telegram="delivered",
+            email="sent",
+        )
         self.meeting = MeetingController(
             booking_db=env.booking_db,
             zoom_db=self.zoom_db,
@@ -2613,3 +2619,108 @@ async def dry_in_flight_env() -> tuple[TransferEnv, RealParts]:
 
 def new_organizer_links(env: TransferEnv) -> list[str | None]:
     return [call.meeting_url for call in env.notifications.new_organizer_calls]
+
+
+# The ordinary (manual) change of psychologist: its messages are kept until a channel confirms them
+
+
+class SwitchableEmail(FakeEmailController):
+    """The mail transport that can be down: the failed call is recorded but delivers nothing."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.down = False
+        self.delivered: list[str] = []
+
+    async def send_email(self, to_email: str, **kwargs: Any) -> None:  # type: ignore[override]
+        await super().send_email(to_email, **kwargs)
+        if self.down:
+            msg = "mail is down"
+            raise RuntimeError(msg)
+        self.delivered.append(to_email)
+
+
+async def manual_change_env() -> tuple[TransferEnv, AsyncMock, SwitchableEmail]:
+    """Build a manual A -> C change deferred to the tick, the link ready, the real messages on switchable transports."""
+    env, parts = await real_env()
+    env.move("b1", to=3, version=5, by=2)
+    await env.state_db.defer_reassign(booking_uid="b1", assignment_version=5, now=NOW)
+    bot = AsyncMock()
+    email = SwitchableEmail()
+    notifications = NotificationController(
+        db=env.booking_db,
+        bot=bot,
+        settings=env.settings,
+        email_controller=email,  # type: ignore[arg-type]
+    )
+    booking_controller = BookingController(
+        db=env.booking_db,
+        meeting_controller=parts.meeting,
+        notification_controller=notifications,
+        notification_state_controller=NotificationStateController(cache_controller=env.cache),
+        booking_constraints_analyzer=AsyncMock(),
+        settings=env.settings,
+        club_state_db=env.state_db,
+        reassign_client=env.reassign,
+        transfer_completer=parts.completer,
+    )
+    env.rewire(meeting=parts.meeting, booking_controller=booking_controller, completer=parts.completer)
+    return env, bot, email
+
+
+def to_new_host(bot: AsyncMock) -> list[Any]:
+    return [call for call in bot.send_message.await_args_list if call.kwargs["chat_id"] == 30]
+
+
+async def test_manual_change_is_delivered_once_after_both_transports_were_down() -> None:
+    env, bot, email = await manual_change_env()
+    bot.send_message.side_effect = RuntimeError("telegram down")
+    email.down = True
+
+    await env.tick(NOW + MINUTE)
+
+    assert [row.booking_uid for row in await env.state_db.pending_reassigns()] == ["b1"]
+    bot.send_message.side_effect = None
+    email.down = False
+
+    await env.tick(NOW + 2 * MINUTE)
+    await env.tick(NOW + 3 * MINUTE)
+
+    assert await env.state_db.pending_reassigns() == []
+    assert len(to_new_host(bot)) == 2  # one failed attempt, one delivery
+    assert email.delivered.count("u3@example.test") == 1
+    assert email.delivered.count("u2@example.test") == 1  # the previous psychologist, once as well
+
+
+async def test_manual_change_with_one_channel_down_repeats_only_that_channel() -> None:
+    env, bot, email = await manual_change_env()
+    email.down = True
+
+    await env.tick(NOW + MINUTE)
+    assert [row.booking_uid for row in await env.state_db.pending_reassigns()] == ["b1"]
+    email.down = False
+    await env.tick(NOW + 2 * MINUTE)
+    await env.tick(NOW + 3 * MINUTE)
+
+    assert await env.state_db.pending_reassigns() == []
+    assert len(to_new_host(bot)) == 1  # Telegram got through the first time and is not sent again
+    assert email.delivered.count("u3@example.test") == 1
+
+
+async def test_manual_change_webhook_with_both_transports_down_is_repeatable_and_deferred() -> None:
+    env, bot, email = await manual_change_env()
+    await env.state_db.clear_pending_reassign(booking_uid="b1", processed_version=5)
+    bot.send_message.side_effect = RuntimeError("telegram down")
+    email.down = True
+    event = make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED, uid="b1")
+
+    await env.booking_controller.handle_booking(event)
+
+    assert [row.booking_uid for row in await env.state_db.pending_reassigns()] == ["b1"]
+    bot.send_message.side_effect = None
+    email.down = False
+
+    await env.booking_controller.handle_booking(event)
+
+    assert len(to_new_host(bot)) == 2
+    assert email.delivered.count("u3@example.test") == 1

@@ -646,3 +646,62 @@ class TestNewOrganizerIsolation:
 
         sending = next(entry for entry in logs if "Sending email" in entry["event"])
         assert sending["email"] == "psychologist@example.test"
+
+
+class TestNotifyOrganizerOutcomes:
+    def controller(
+        self,
+        *,
+        bot: AsyncMock,
+        email: FakeEmailController,
+        chat_id: int | None = 5,
+    ) -> NotificationController:
+        db = AsyncMock()
+        db.get_organizer_chat_id.return_value = chat_id
+        return NotificationController(db=db, bot=bot, settings=make_settings(), email_controller=email)
+
+    async def test_both_channels_report_delivered(self) -> None:
+        delivery = await self.controller(bot=AsyncMock(), email=FakeEmailController()).notify_organizer(
+            make_user(),
+            make_booking(),
+            TriggerEvent.BOOKING_CREATED,
+        )
+
+        assert (delivery.telegram, delivery.email) == ("delivered", "sent")
+
+    async def test_a_transport_error_is_an_outcome_and_does_not_stop_the_other_channel(self) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = RuntimeError("telegram down")
+        email = FakeEmailController()
+
+        delivery = await self.controller(bot=bot, email=email).notify_organizer(
+            make_user(),
+            make_booking(),
+            TriggerEvent.BOOKING_CREATED,
+        )
+
+        assert (delivery.telegram, delivery.email) == ("failed", "sent")
+        assert len(email.calls) == 1
+
+    async def test_a_channel_not_asked_for_is_skipped_and_not_sent(self) -> None:
+        bot = AsyncMock()
+        email = FakeEmailController()
+
+        delivery = await self.controller(bot=bot, email=email).notify_organizer(
+            make_user(),
+            make_booking(),
+            TriggerEvent.BOOKING_CREATED,
+            telegram=False,
+        )
+
+        assert (delivery.telegram, delivery.email) == ("skipped", "sent")
+        bot.send_message.assert_not_awaited()
+
+    async def test_no_chat_is_its_own_outcome(self) -> None:
+        delivery = await self.controller(bot=AsyncMock(), email=FakeEmailController(), chat_id=None).notify_organizer(
+            make_user(),
+            make_booking(),
+            TriggerEvent.BOOKING_CREATED,
+        )
+
+        assert delivery.telegram == "no_chat"

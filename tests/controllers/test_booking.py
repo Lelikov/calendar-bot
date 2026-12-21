@@ -15,10 +15,15 @@ from app.dtos import (
     BookingEventOrganizerDTO,
     BookingEventPayloadDTO,
     MeetingLinksDTO,
+    NewOrganizerDeliveryDTO,
     TriggerEvent,
 )
 from tests.factories import make_booking, make_settings, make_user
 from tests.fakes import FakeBookingReassignClient, FakeCache, FakeClubAccessStateDb
+
+
+DELIVERED = NewOrganizerDeliveryDTO(telegram="delivered", email="sent")
+BOTH_DOWN = NewOrganizerDeliveryDTO(telegram="failed", email="failed")
 
 
 def make_event(trigger_event: TriggerEvent, **payload_overrides: object) -> BookingEventDTO:
@@ -45,6 +50,7 @@ class Env:
         self.meeting.reschedule_meeting.return_value = MeetingLinksDTO("o", "c")
         self.meeting.reassign_organizer.return_value = ("o", booking)
         self.notifications = AsyncMock()
+        self.notifications.notify_organizer.return_value = DELIVERED
         self.state = AsyncMock()
         self.state.was_notified.return_value = False
         self.state.claim_notification.return_value = True
@@ -212,7 +218,12 @@ def triggers_sent(env: Env) -> list[TriggerEvent]:
 async def test_reassign_dedupe_keys_name_the_version_and_the_user(env: Env) -> None:
     await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
 
-    assert claimed_keys(env) == ["reassign_prev:0:7", "reassign_new:0:1"]
+    assert claimed_keys(env) == [
+        "reassign_prev:0:7:telegram",
+        "reassign_prev:0:7:email",
+        "reassign_new:0:1:telegram",
+        "reassign_new:0:1:email",
+    ]
     rooms = {call.kwargs["room"] for call in env.state.claim_notification.await_args_list}
     assert rooms == {"booking-uid"}
 
@@ -221,16 +232,18 @@ async def test_reassign_notification_that_failed_to_send_gives_the_claim_back_an
     cache = use_real_state(env)
     failures = [RuntimeError("telegram is down")]
 
-    async def deliver(**kwargs: object) -> None:
+    async def deliver(**kwargs: object) -> NewOrganizerDeliveryDTO:
         if kwargs["trigger_event"] == TriggerEvent.BOOKING_CREATED and failures:
             raise failures.pop()
+        return DELIVERED
 
     env.notifications.notify_organizer.side_effect = deliver
 
     with pytest.raises(RuntimeError):
         await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
-    assert "reassign_new:0:1:booking-uid" not in cache.store
-    assert "reassign_prev:0:7:booking-uid" in cache.store
+    assert "reassign_new:0:1:telegram:booking-uid" not in cache.store
+    assert "reassign_new:0:1:email:booking-uid" not in cache.store
+    assert "reassign_prev:0:7:telegram:booking-uid" in cache.store
 
     await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
 
@@ -239,7 +252,8 @@ async def test_reassign_notification_that_failed_to_send_gives_the_claim_back_an
         TriggerEvent.BOOKING_CREATED,
         TriggerEvent.BOOKING_CREATED,
     ]
-    assert "reassign_new:0:1:booking-uid" in cache.store
+    assert "reassign_new:0:1:telegram:booking-uid" in cache.store
+    assert "reassign_new:0:1:email:booking-uid" in cache.store
 
 
 async def test_two_concurrent_handlers_send_each_message_once(env: Env) -> None:
@@ -247,9 +261,10 @@ async def test_two_concurrent_handlers_send_each_message_once(env: Env) -> None:
     release = asyncio.Event()
     started = asyncio.Event()
 
-    async def slow_send(**_: object) -> None:
+    async def slow_send(**_: object) -> NewOrganizerDeliveryDTO:
         started.set()
         await release.wait()
+        return DELIVERED
 
     env.notifications.notify_organizer.side_effect = slow_send
 
@@ -268,8 +283,9 @@ async def test_concurrent_notify_once_for_one_key_sends_once(env: Env, booking: 
     use_real_state(env)
     release = asyncio.Event()
 
-    async def slow_send(**_: object) -> None:
+    async def slow_send(**_: object) -> NewOrganizerDeliveryDTO:
         await release.wait()
+        return DELIVERED
 
     env.notifications.notify_organizer.side_effect = slow_send
     arguments = {
@@ -286,7 +302,7 @@ async def test_concurrent_notify_once_for_one_key_sends_once(env: Env, booking: 
     release.set()
     results = await asyncio.gather(*tasks)
 
-    assert sorted(results) == [False, True]
+    assert sorted(result.sent for result in results) == [False, True]
     assert env.notifications.notify_organizer.await_count == 1
 
 
@@ -306,7 +322,7 @@ async def test_notify_once_gives_the_claim_back_when_the_send_is_cancelled(env: 
 
     assert cache.store == {}
     env.notifications.notify_organizer.side_effect = None
-    assert await env.controller._notify_once(**arguments) is True  # noqa: SLF001
+    assert (await env.controller._notify_once(**arguments)).sent is True  # noqa: SLF001
 
 
 async def test_without_an_assignment_version_every_webhook_notifies_again_as_before(env: Env) -> None:

@@ -1255,7 +1255,10 @@ class FakeNotificationController(INotificationController):
         booking: BookingDTO,
         trigger_event: TriggerEvent,
         meeting_url: str | None = None,
-    ) -> None:
+        *,
+        telegram: bool = True,
+        email: bool = True,
+    ) -> NewOrganizerDeliveryDTO:
         raise NotImplementedError
 
     async def notify_organizer_telegram(

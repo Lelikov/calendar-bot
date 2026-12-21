@@ -13,7 +13,15 @@ from app.controllers.meet_notification_state import (
     meeting_link_ttl_seconds,
 )
 from app.controllers.meeting import ACCEPTED_BOOKING_STATUS
-from app.dtos import BookingDTO, BookingEventDTO, ClubTransferDTO, MeetingLinksDTO, TriggerEvent, UserDTO
+from app.dtos import (
+    BookingDTO,
+    BookingEventDTO,
+    ClubTransferDTO,
+    MeetingLinksDTO,
+    NewOrganizerDeliveryDTO,
+    TriggerEvent,
+    UserDTO,
+)
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
 from app.interfaces.club_access import (
@@ -48,6 +56,39 @@ class _ClubWebhookProgress:
 
     booking: BookingDTO | None = None
     bot_handover: bool = False
+
+
+def _channel_failed(delivery: NewOrganizerDeliveryDTO, channel: str) -> bool:
+    return (delivery.telegram if channel == "telegram" else delivery.email) == "failed"
+
+
+def _delivered_any(delivery: NewOrganizerDeliveryDTO) -> bool:
+    return delivery.telegram == "delivered" or delivery.email == "sent"
+
+
+def _delivered_all(delivery: NewOrganizerDeliveryDTO) -> bool:
+    return "failed" not in (delivery.telegram, delivery.email)
+
+
+@dataclass(frozen=True, slots=True)
+class _OrganizerSend:
+    """What one send of an organizer message did.
+
+    `sent`: this call delivered on some channel. `complete`: no channel is left undelivered (a failed one is given
+    back for the next try).
+    """
+
+    sent: bool
+    complete: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ReassignResult:
+    """The ordinary handling of a change of psychologist: the Zoom step, the messages, and the booking it saw."""
+
+    zoom_done: bool
+    delivered: bool
+    booking: BookingDTO | None = None
 
 
 class BookingController:
@@ -245,7 +286,13 @@ class BookingController:
         booking_uid = booking_event.payload.uid
         if await self._handle_club_transfer_reassignment(booking_uid=booking_uid):
             return
-        await self.handle_reassigned_for_current(booking_uid=booking_uid)
+        result = await self._reassign_for_current(booking_uid=booking_uid)
+        if not result.delivered and result.booking is not None and self.settings.club_access_enabled:
+            # The message to a psychologist is not lost with a failed send: the tick takes the change up again.
+            try:
+                await self._defer(booking=result.booking)
+            except Exception as error:  # noqa: BLE001
+                logger.error(f"Reassignment could not be deferred: {type(error).__name__}", booking_uid=booking_uid)  # noqa: TRY400
 
     async def _handle_club_transfer_reassignment(self, *, booking_uid: str) -> bool:
         """Handle the webhook of a hand-over made by the bot; True when it was fully handled here.
@@ -375,17 +422,22 @@ class BookingController:
         """Handle the ordinary reassignment: Zoom and the link go to whoever holds the booking under the lock.
 
         Returns True when the Zoom step succeeded or there was nothing to move (booking gone, not accepted, held by
-        the service user); False when the Zoom step failed or gave no link for an accepted booking. The webhook
-        handler ignores the value; the club step keeps a deferred reassignment until it is True.
+        the service user) and the messages reached the psychologists; False when the Zoom step failed, gave no link
+        for an accepted booking, or a message was not delivered on some channel. The club step keeps a deferred
+        reassignment until it is True; a channel that delivered is not sent to again on the repeat.
 
         The webhook says only that the booking changed hands. The earlier read tells whom to tell "you no longer hold
         it"; everything else comes from the booking read under the lock, so a reassignment that lands in between
         (or a webhook delivered late) cannot make the bot act for a psychologist who no longer has the booking.
         """
+        result = await self._reassign_for_current(booking_uid=booking_uid)
+        return result.zoom_done and result.delivered
+
+    async def _reassign_for_current(self, *, booking_uid: str) -> _ReassignResult:
         booking = await self.db.get_booking(booking_uid)
         if booking is None:
             logger.warning("Booking not found while handling reassignment")
-            return True
+            return _ReassignResult(zoom_done=True, delivered=True)
         try:
             meeting_url, current = await self.meeting_controller.reassign_organizer(booking=booking)
         except Exception:
@@ -393,17 +445,21 @@ class BookingController:
             meeting_url, current = None, booking
         if current.user is None:
             logger.error("Reassigned booking has no organizer, nobody is notified")
-            return True
+            return _ReassignResult(zoom_done=True, delivered=True)
         if self._is_service_user(current.user.id):
             logger.info("Booking is held by the service user, nobody is notified")
-            return True
-        await self._notify_previous_organizer(
+            return _ReassignResult(zoom_done=True, delivered=True)
+        previous = await self._notify_previous_organizer(
             previous_id=booking.reassign_by_id,
             version=booking.assignment_version,
             current=current,
         )
-        await self._notify_new_organizer(current=current, meeting_url=meeting_url)
-        return meeting_url is not None or current.status != ACCEPTED_BOOKING_STATUS
+        new = await self._notify_new_organizer(current=current, meeting_url=meeting_url)
+        return _ReassignResult(
+            zoom_done=meeting_url is not None or current.status != ACCEPTED_BOOKING_STATUS,
+            delivered=previous.complete and new.complete,
+            booking=current,
+        )
 
     def _is_service_user(self, user_id: int | None) -> bool:
         return user_id is not None and user_id == self.settings.booking_service_user_id
@@ -414,15 +470,16 @@ class BookingController:
         previous_id: int | None,
         version: int | None,
         current: BookingDTO,
-    ) -> None:
+    ) -> _OrganizerSend:
+        nothing = _OrganizerSend(sent=False, complete=True)
         if previous_id is None or self._is_service_user(previous_id):
-            return
+            return nothing
         if current.user is not None and previous_id == current.user.id:
-            return
+            return nothing
         previous = await self.db.get_user_by_id(user_id=previous_id)
         if previous is None:
-            return
-        await self._notify_once(
+            return nothing
+        return await self._notify_once(
             booking=current,
             key=None if version is None else f"{REASSIGN_PREVIOUS_KEY}:{version}:{previous.id}",
             user=previous,
@@ -430,10 +487,10 @@ class BookingController:
             meeting_url=None,
         )
 
-    async def _notify_new_organizer(self, *, current: BookingDTO, meeting_url: str | None) -> None:
+    async def _notify_new_organizer(self, *, current: BookingDTO, meeting_url: str | None) -> _OrganizerSend:
         if current.user is None:
-            return
-        sent = await self._notify_once(
+            return _OrganizerSend(sent=False, complete=True)
+        result = await self._notify_once(
             booking=current,
             key=(
                 None
@@ -444,8 +501,9 @@ class BookingController:
             trigger_event=TriggerEvent.BOOKING_CREATED,
             meeting_url=meeting_url,
         )
-        if sent:
+        if result.sent:
             await self._remember_missing_link(booking=current, role="organizer", meeting_url=meeting_url)
+        return result
 
     async def _notify_once(
         self,
@@ -455,41 +513,55 @@ class BookingController:
         user: UserDTO,
         trigger_event: TriggerEvent,
         meeting_url: str | None,
-    ) -> bool:
-        """Send an organizer message unless this key was already claimed; True when it was sent.
+    ) -> _OrganizerSend:
+        """Send an organizer message on every channel not yet delivered under this key.
 
-        The key is claimed atomically BEFORE the send: two webhooks for one booking run one after another under
-        the booking lock, but the send happens after the lock, and a check-then-mark would let both send. A send
-        that raises gives the claim back, so a retry can deliver. The key carries the assignment version and the
-        user. No key (no version column in the database) means no dedupe, as before the club work.
+        Each channel has its own claim, taken atomically BEFORE the send: two webhooks for one booking run one after
+        another under the booking lock, but the send happens after the lock, and a check-then-mark would let both
+        send. A channel whose send failed (or raised) gives its claim back, so the next try - a repeated webhook or
+        the deferred row on the next tick - delivers it, and a channel that already delivered is not sent to again.
+        A channel claimed by somebody else is theirs and counts as done here. The key carries the assignment
+        version and the user. No key (no version column in the database) means no dedupe, as before the club work.
         """
         if key is None:
-            await self.notification_controller.notify_organizer(
+            delivery = await self.notification_controller.notify_organizer(
                 user=user,
                 booking=booking,
                 trigger_event=trigger_event,
                 meeting_url=meeting_url,
             )
-            return True
-        won = await self.notification_state_controller.claim_notification(
-            room=booking.uid,
-            ttl_seconds=meeting_link_ttl_seconds(booking),
-            key=key,
-        )
-        if not won:
+            return _OrganizerSend(sent=_delivered_any(delivery), complete=_delivered_all(delivery))
+        channels = {"telegram": f"{key}:telegram", "email": f"{key}:email"}
+        won = {
+            channel: await self.notification_state_controller.claim_notification(
+                room=booking.uid,
+                ttl_seconds=meeting_link_ttl_seconds(booking),
+                key=channel_key,
+            )
+            for channel, channel_key in channels.items()
+        }
+        if not any(won.values()):
             logger.info(f"Reassignment message {key} was already sent")
-            return False
+            return _OrganizerSend(sent=False, complete=True)
         try:
-            await self.notification_controller.notify_organizer(
+            delivery = await self.notification_controller.notify_organizer(
                 user=user,
                 booking=booking,
                 trigger_event=trigger_event,
                 meeting_url=meeting_url,
+                telegram=won["telegram"],
+                email=won["email"],
             )
         except BaseException:
-            await self.notification_state_controller.release_claim(room=booking.uid, key=key)
+            await self._release_claims(booking=booking, keys=[channels[name] for name, owned in won.items() if owned])
             raise
-        return True
+        failed = [channels[name] for name, owned in won.items() if owned and _channel_failed(delivery, name)]
+        await self._release_claims(booking=booking, keys=failed)
+        return _OrganizerSend(sent=_delivered_any(delivery), complete=not failed)
+
+    async def _release_claims(self, *, booking: BookingDTO, keys: list[str]) -> None:
+        for channel_key in keys:
+            await self.notification_state_controller.release_claim(room=booking.uid, key=channel_key)
 
     async def _handle_cancelled(self, booking_event: BookingEventDTO) -> None:
         booking = await self.db.get_booking(booking_event.payload.uid)

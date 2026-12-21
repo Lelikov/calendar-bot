@@ -25,7 +25,10 @@ class INotificationController(Protocol):
         booking: BookingDTO,
         trigger_event: TriggerEvent,
         meeting_url: str | None = None,
-    ) -> None: ...
+        *,
+        telegram: bool = True,
+        email: bool = True,
+    ) -> NewOrganizerDeliveryDTO: ...
 
     async def notify_organizer_telegram(
         self,

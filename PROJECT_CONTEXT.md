@@ -103,7 +103,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - Reassignment acts on the organizer read under the booking lock (`reassign_organizer` takes the lock once and
     re-reads; `reassign_organizer_locked` is the same work for a caller that already holds it; `published_link_locked`
     says whether the current psychologist has a link). `BookingController.handle_reassigned_for_current` never
-    messages `booking_service_user_id` and sends each message once per `reassign_prev|reassign_new:{version}:{user}`.
+    messages `booking_service_user_id` and sends each message once per `reassign_prev|reassign_new:{version}:{user}` and channel (`:telegram`, `:email`): `notify_organizer` returns the outcome per channel, a failed channel gives its claim back, and the handler reports the change as unfinished (`handle_reassigned_for_current` is False; the webhook defers it when the club step is on), so the next tick or webhook repeats only the channel that did not get through.
   - Reassignment webhook (`_handle_reassigned`), club branches only when `club_access_enabled` is on and the booking has
     an `assignment_version` (otherwise: no club table read, no fork call, the ordinary path). The controller gets the
     club state db, the reassign client and `IClubTransferCompleter` (never the club controller: it depends on this one).

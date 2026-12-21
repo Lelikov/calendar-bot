@@ -274,10 +274,29 @@ class NotificationController(INotificationController):
         trigger_event: TriggerEvent,
         meeting_url: str | None = None,
     ) -> None:
+        await self._deliver_organizer_telegram(
+            user=user,
+            booking=booking,
+            trigger_event=trigger_event,
+            meeting_url=meeting_url,
+        )
+
+    async def _deliver_organizer_telegram(
+        self,
+        *,
+        user: UserDTO,
+        booking: BookingDTO,
+        trigger_event: TriggerEvent,
+        meeting_url: str | None,
+    ) -> Literal["delivered", "no_chat", "failed", "skipped"]:
+        """Send the organizer's Telegram message and say what happened; a transport error is "failed", not raised.
+
+        "skipped": the event has no Telegram text. A failed chat lookup or text building still propagates.
+        """
         organizer_chat_id = await self.db.get_organizer_chat_id(user.email)
         if not organizer_chat_id:
             logger.warning("Organizer chat ID not found", email=user.email)
-            return
+            return "no_chat"
 
         notification_text = self._get_telegram_notification_text(
             booking=booking,
@@ -286,16 +305,19 @@ class NotificationController(INotificationController):
             trigger_event=trigger_event,
         )
 
-        if notification_text:
-            logger.info("Sending telegram notification to organizer", email=user.email, trigger_event=trigger_event)
-            try:
-                await self.bot.send_message(
-                    chat_id=organizer_chat_id,
-                    text=notification_text,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                )
-            except Exception:
-                logger.exception("Error sending telegram notification", email=user.email, trigger_event=trigger_event)
+        if not notification_text:
+            return "skipped"
+        logger.info("Sending telegram notification to organizer", email=user.email, trigger_event=trigger_event)
+        try:
+            await self.bot.send_message(
+                chat_id=organizer_chat_id,
+                text=notification_text,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception:
+            logger.exception("Error sending telegram notification", email=user.email, trigger_event=trigger_event)
+            return "failed"
+        return "delivered"
 
     def _prepare_email_context(
         self,
@@ -384,9 +406,10 @@ class NotificationController(INotificationController):
         context: dict,
         booking_uid: str,
         template_id: str | None = None,
-    ) -> None:
+    ) -> Literal["sent", "skipped", "failed"]:
+        """Send one email; a transport error is logged and answered as "failed", never raised."""
         try:
-            await self._send_email_or_raise(
+            return await self._send_email_or_raise(
                 recipient_email=recipient_email,
                 role=role,
                 trigger_event=trigger_event,
@@ -396,6 +419,7 @@ class NotificationController(INotificationController):
             )
         except Exception:
             logger.exception(f"Error sending email to {role}")
+            return "failed"
 
     def _organizer_email_context(
         self,
@@ -424,6 +448,21 @@ class NotificationController(INotificationController):
         trigger_event: TriggerEvent,
         meeting_url: str | None = None,
     ) -> None:
+        await self._deliver_organizer_email(
+            organizer=organizer,
+            booking=booking,
+            trigger_event=trigger_event,
+            meeting_url=meeting_url,
+        )
+
+    async def _deliver_organizer_email(
+        self,
+        *,
+        organizer: UserDTO,
+        booking: BookingDTO,
+        trigger_event: TriggerEvent,
+        meeting_url: str | None,
+    ) -> Literal["sent", "skipped", "failed"]:
         context = self._organizer_email_context(
             organizer_name=organizer.name,
             booking=booking,
@@ -432,7 +471,7 @@ class NotificationController(INotificationController):
             meeting_url=meeting_url,
         )
 
-        await self._send_email_notification(
+        return await self._send_email_notification(
             recipient_email=organizer.email,
             role="organizer",
             trigger_event=trigger_event,
@@ -446,9 +485,32 @@ class NotificationController(INotificationController):
         booking: BookingDTO,
         trigger_event: TriggerEvent,
         meeting_url: str | None = None,
-    ) -> None:
-        await self.notify_organizer_telegram(user, booking, trigger_event, meeting_url)
-        await self.notify_organizer_email(user, booking, trigger_event, meeting_url)
+        *,
+        telegram: bool = True,
+        email: bool = True,
+    ) -> NewOrganizerDeliveryDTO:
+        """Send the organizer's message and return the outcome per channel; a channel not asked for is "skipped".
+
+        A transport error of one channel never stops the other and is not raised, only reported as "failed": the
+        caller that must not lose the message (a change of psychologist) repeats the failed channel alone.
+        """
+        telegram_outcome: Literal["delivered", "no_chat", "failed", "skipped"] = "skipped"
+        if telegram:
+            telegram_outcome = await self._deliver_organizer_telegram(
+                user=user,
+                booking=booking,
+                trigger_event=trigger_event,
+                meeting_url=meeting_url,
+            )
+        email_outcome: Literal["sent", "skipped", "failed"] = "skipped"
+        if email:
+            email_outcome = await self._deliver_organizer_email(
+                organizer=user,
+                booking=booking,
+                trigger_event=trigger_event,
+                meeting_url=meeting_url,
+            )
+        return NewOrganizerDeliveryDTO(telegram=telegram_outcome, email=email_outcome)
 
     async def send_to_chat(self, *, chat_id: int | None, text: str) -> Literal["delivered", "no_chat", "failed"]:
         """Send HTML to a known chat and report the outcome; blocked bots and missing chats are "failed" too."""
