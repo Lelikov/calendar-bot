@@ -632,6 +632,14 @@ class NotificationController(INotificationController):
                 booking_uid=booking.uid,
                 log_identity={"booking_uid": booking.uid, "booking_user_uuid": user.uuid},
             )
+        except BaseValidationError as error:
+            # The mail service rejects this very request (400/422): it would fail again, so the answer is final.
+            logger.warning(
+                f"Email to new organizer is rejected for good: {type(error).__name__}",
+                booking_uid=booking.uid,
+                booking_user_uuid=user.uuid,
+            )
+            return "skipped"
         except Exception as error:  # noqa: BLE001 - any transport error is just an outcome
             logger.warning(
                 f"Email to new organizer failed: {type(error).__name__}",

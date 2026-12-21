@@ -7,6 +7,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.methods import SendMessage
 from structlog.testing import capture_logs
 
+from app.clients.exceptions import BaseValidationError
 from app.clients.unisender_go_client.exceptions import (
     UnisenderGoAuthenticationError,
     UnisenderGoError,
@@ -582,7 +583,21 @@ class TestNotifyNewOrganizer:
         await controller.notify_organizer_email(make_user(), make_booking(), TriggerEvent.BOOKING_CREATED)
 
 
+class RejectingEmailController:
+    async def send_email(self, **_: Any) -> None:
+        raise BaseValidationError
+
+
 class TestNewOrganizerIsolation:
+    async def test_a_mail_rejected_for_good_is_skipped_not_failed(self) -> None:
+        result = await _controller(bot=AsyncMock(), email_controller=RejectingEmailController()).notify_new_organizer(
+            user=_club_user(),
+            booking=make_booking(),
+            meeting_url="https://meet.example/abc",
+        )
+
+        assert result == NewOrganizerDeliveryDTO(telegram="delivered", email="skipped")
+
     async def test_bad_zone_fails_telegram_but_email_is_still_attempted(self) -> None:
         bot = AsyncMock()
         email = FakeEmailController()
