@@ -109,6 +109,22 @@ async def test_upsert_user_writes_naive_utc() -> None:
     }
 
 
+async def test_insert_user_if_absent_never_overwrites() -> None:
+    sql = FakeSqlExecutor(execute_returning_result={"booking_user_uuid": "u1"})
+    adapter = ClubAccessStateDatabaseAdapter(sql)
+
+    stored = await adapter.insert_user_if_absent(state=ClubUserStateDTO("u1", 5, "v1", False, NOW))
+
+    query, values = sql.execute_calls[0]
+    assert "ON CONFLICT (booking_user_uuid) DO NOTHING" in query
+    assert "DO UPDATE" not in query
+    assert "RETURNING" in query
+    assert stored is True
+    assert values["updated_at"] == NAIVE
+    sql.execute_returning_result = None
+    assert await adapter.insert_user_if_absent(state=ClubUserStateDTO("u1", 5, "v1", False, NOW)) is False
+
+
 async def test_delete_user_deletes_by_key() -> None:
     sql = FakeSqlExecutor()
 

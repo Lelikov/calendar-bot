@@ -112,6 +112,25 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
             },
         )
 
+    async def insert_user_if_absent(self, *, state: ClubUserStateDTO) -> bool:
+        query = """
+                INSERT INTO club_access_user (booking_user_uuid, user_id, state_version, locked_by_us, updated_at)
+                VALUES (:booking_user_uuid, :user_id, :state_version, :locked_by_us, :updated_at)
+                ON CONFLICT (booking_user_uuid) DO NOTHING
+                RETURNING booking_user_uuid
+                """
+        row = await self.sql.execute_returning(
+            query,
+            {
+                "booking_user_uuid": state.booking_user_uuid,
+                "user_id": state.user_id,
+                "state_version": state.state_version,
+                "locked_by_us": state.locked_by_us,
+                "updated_at": _to_db(state.updated_at),
+            },
+        )
+        return row is not None
+
     async def delete_user(self, *, booking_user_uuid: str) -> None:
         query = "DELETE FROM club_access_user WHERE booking_user_uuid = :booking_user_uuid"
         await self.sql.execute(query, {"booking_user_uuid": booking_user_uuid})

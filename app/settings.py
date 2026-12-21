@@ -73,6 +73,10 @@ class Settings(BaseSettings):
     club_access_timeout_seconds: float = 5
     club_access_snapshot_max_age_minutes: int = 30
     club_access_max_changes_per_tick: int = 10
+    # Point checks of users missing from the snapshot are sequential: the rest waits for the next tick.
+    club_access_point_check_budget_seconds: float = 40
+    # A snapshot "generated" further in the future than this is distrusted like a failed one.
+    club_access_max_clock_skew_seconds: int = 300
     club_access_warn_hours: int = 54
     club_access_transfer_open_hours: int = 30
     club_access_transfer_deadline_hours: int = 24

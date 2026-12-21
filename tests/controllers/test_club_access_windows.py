@@ -295,7 +295,7 @@ async def test_user_missing_from_snapshot_is_cleaned_only_after_404(env: Env) ->
 
     result = await env.run()
 
-    assert result == ZEROS
+    assert result == {**ZEROS, "club_unlocked": 1}
     assert env.club.check_calls == [uid(2)]
     assert user_windows(env.user(2)) == (None, None, None)
     assert env.user(2).locked_by_club is False
@@ -453,7 +453,7 @@ async def test_dry_run_logs_and_writes_nothing() -> None:
     with capture_logs() as logs:
         result = await env.run()
 
-    assert result == {**ZEROS, "club_windows": 1}
+    assert result == {**ZEROS, "club_windows": 1, "club_unlocked": 1}
     assert env.booking_db.users == users_before
     assert env.state_db.user_rows == rows_before
     assert env.state_db.booking_rows == bookings_before
@@ -464,6 +464,7 @@ async def test_dry_run_logs_and_writes_nothing() -> None:
     events = [log["event"] for log in logs if log["event"].startswith("Club access dry run:")]
     assert any("write_windows" in event and uid(1) in event for event in events)
     assert any("cleanup" in event and uid(2) in event for event in events)
+    assert any("create_state_row" in event and uid(1) in event for event in events)
     assert seams["_recover_transfers"].await_args.kwargs["mode"] == "dry"
 
 
@@ -587,8 +588,9 @@ async def test_service_user_is_never_touched() -> None:
     assert env.user(7).club_unpaid_from == NOW
     assert uid(7) not in env.club.check_calls
     assert uid(7) in env.state_db.user_rows
-    passed = seams["_warn_and_transfer"].await_args_list or seams["_handle_switch_off"].await_args_list
-    assert [item.booking_user_uuid for item in passed[0].kwargs["items"]] == [uid(1)]
+    plan = seams["_handle_switch_off"].await_args.kwargs["plan"]
+    assert list(plan.items) == [uid(1)]
+    assert uid(7) not in plan.users
 
 
 async def test_failed_window_write_for_one_user_goes_on_and_marks_the_windows_incomplete() -> None:
@@ -697,8 +699,8 @@ async def test_transfers_enabled_runs_warn_and_transfer_and_not_switch_off() -> 
     kwargs = seams["_warn_and_transfer"].await_args.kwargs
     assert kwargs["mode"] == "live"
     assert kwargs["now"] == NOW
-    assert kwargs["items"] == [access]
-    assert [user.id for user in kwargs["users"].values()] == [1]
+    assert kwargs["plan"].items == {uid(1): access}
+    assert [user.id for user in kwargs["plan"].users.values()] == [1]
     assert kwargs["windows_incomplete"] is False
 
 
@@ -819,3 +821,390 @@ async def test_seams_do_nothing_by_default(env: Env) -> None:
     env.snapshot(make_access(1))
 
     assert await env.run() == {**ZEROS, "club_windows": 1}
+
+
+# Fix round 1.
+
+MICRO = datetime(2027, 1, 20, 10, 0, 0, 123456, tzinfo=UTC)
+MILLI = datetime(2027, 1, 20, 10, 0, 0, 123000, tzinfo=UTC)
+
+
+async def test_club_instants_are_truncated_to_milliseconds_when_written(env: Env) -> None:
+    env.add_user(1)
+    env.snapshot(make_access(1, unpaid_from=MICRO, grace_until=MICRO, freeze_starts_at=MICRO, freeze_ends_at=MICRO))
+    seams = env.seams()
+
+    await env.run()
+
+    assert user_windows(env.user(1)) == (MILLI, MILLI, MILLI)
+    plan = seams["_handle_switch_off"].await_args.kwargs["plan"]
+    assert plan.items[uid(1)].grace_until == MILLI
+
+
+async def test_stored_millisecond_value_is_not_rewritten_while_the_club_keeps_sending_microseconds(env: Env) -> None:
+    env.add_user(1, club_unpaid_from=MILLI, club_freeze_start=None, club_freeze_end=None)
+    env.snapshot(make_access(1, unpaid_from=MICRO, freeze_starts_at=None, freeze_ends_at=None))
+
+    assert await env.run() == ZEROS
+    assert env.window_writes == []
+
+
+async def test_many_users_with_sub_millisecond_windows_settle_after_one_tick() -> None:
+    env = Env(club_access_max_changes_per_tick=20)
+    for number in range(1, 12):
+        env.add_user(number)
+    env.snapshot(*(make_access(number, unpaid_from=MICRO) for number in range(1, 12)))
+
+    assert (await env.run())["club_windows"] == 11
+    assert await env.run(NOW + timedelta(minutes=1)) == ZEROS
+
+    assert len(env.window_writes) == 11
+    assert env.alerts() == []
+
+
+def empty_access(number: int) -> ClubAccessDTO:
+    return make_access(number, unpaid_from=None, freeze_starts_at=None, freeze_ends_at=None)
+
+
+async def test_a_linked_user_without_a_row_gets_one_and_it_is_not_a_counted_change(env: Env) -> None:
+    access = make_access(1)
+    env.add_user(
+        1,
+        club_unpaid_from=access.unpaid_from,
+        club_freeze_start=access.freeze_starts_at,
+        club_freeze_end=access.freeze_ends_at,
+    )
+    env.add_user(2)
+    env.snapshot(access, empty_access(2))
+
+    result = await env.run()
+
+    assert result == ZEROS
+    rows = {row.booking_user_uuid: row for row in await env.state_db.users()}
+    assert set(rows) == {uid(1), uid(2)}
+    assert (rows[uid(1)].user_id, rows[uid(1)].locked_by_us, rows[uid(1)].state_version) == (1, False, "v1")
+    assert rows[uid(1)].updated_at == NOW
+
+
+async def test_a_user_without_a_row_who_leaves_the_club_is_cleaned_later(env: Env) -> None:
+    env.add_user(1)
+    env.snapshot(make_access(1))
+    await env.run()
+    env.snapshot()
+    env.club.set_check(uid(1), None)
+
+    await env.run(NOW + timedelta(minutes=1))
+
+    assert user_windows(env.user(1)) == (None, None, None)
+    assert env.state_db.user_rows == {}
+
+
+async def test_an_existing_row_is_never_downgraded(env: Env) -> None:
+    env.add_user(1, locked_by_club=True, locked=True)
+    await env.add_state(1, locked_by_us=True)
+    env.snapshot(make_access(1, state_version="v9"))
+
+    await env.run()
+
+    row = env.state_db.user_rows[uid(1)]
+    assert (row.locked_by_us, row.state_version) == (True, "v0")
+
+
+async def test_rows_are_created_before_the_window_write_and_not_counted_against_the_limit() -> None:
+    env = Env(club_access_max_changes_per_tick=1)
+    order: list[str] = []
+    insert = env.state_db.insert_user_if_absent
+    set_windows = env.booking_db.set_club_windows
+
+    async def recorded_insert(**kwargs: Any) -> bool:
+        order.append("row")
+        return await insert(**kwargs)
+
+    async def recorded_windows(**kwargs: Any) -> None:
+        order.append("windows")
+        await set_windows(**kwargs)
+
+    env.state_db.insert_user_if_absent = recorded_insert  # type: ignore[method-assign]
+    env.booking_db.set_club_windows = recorded_windows  # type: ignore[method-assign]
+    for number in (1, 2, 3):
+        env.add_user(number)
+    env.snapshot(make_access(1), empty_access(2), empty_access(3))
+
+    result = await env.run()
+
+    assert result["club_windows"] == 1
+    assert env.alerts() == []
+    assert order.index("windows") > order.index("row")
+    assert len(env.state_db.user_rows) == 3
+
+
+async def test_nothing_not_even_a_row_is_written_over_the_limit() -> None:
+    env = Env(club_access_max_changes_per_tick=1)
+    for number in (1, 2):
+        env.add_user(number)
+    env.snapshot(make_access(1), make_access(2))
+
+    await env.run()
+
+    assert env.state_db.user_rows == {}
+    assert env.window_writes == []
+
+
+async def test_a_failed_row_creation_skips_that_users_window_write_and_marks_incomplete() -> None:
+    env = Env(club_access_transfers_enabled=True)
+    seams = env.seams()
+    for number in (1, 2):
+        env.add_user(number)
+    env.snapshot(make_access(1), make_access(2))
+    insert = env.state_db.insert_user_if_absent
+
+    async def flaky(**kwargs: Any) -> bool:
+        if kwargs["state"].user_id == 2:
+            msg = "db down"
+            raise RuntimeError(msg)
+        return await insert(**kwargs)
+
+    env.state_db.insert_user_if_absent = flaky  # type: ignore[method-assign]
+
+    result = await env.run()
+
+    assert result["club_windows"] == 1
+    assert env.user(2).club_unpaid_from is None
+    assert seams["_warn_and_transfer"].await_args.kwargs["windows_incomplete"] is True
+    assert list(env.state_db.user_rows) == [uid(1)]
+
+    env.state_db.insert_user_if_absent = insert  # type: ignore[method-assign]
+    assert (await env.run(NOW + timedelta(minutes=1)))["club_windows"] == 1
+    assert env.user(2).club_unpaid_from is not None
+
+
+async def test_cleanup_runs_whatever_the_windows_and_locks_switches_say() -> None:
+    env = Env(club_access_windows_enabled=False, club_access_locks_enabled=False)
+    env.add_user(2, locked_by_club=True, locked=True, club_unpaid_from=NOW)
+    await env.add_state(2, locked_by_us=True)
+    env.snapshot()
+    env.club.set_check(uid(2), None)
+
+    result = await env.run()
+
+    assert result["club_unlocked"] == 1
+    assert env.user(2).club_unpaid_from is None
+    assert env.user(2).locked_by_club is False
+    assert env.state_db.user_rows == {}
+
+
+async def test_planning_seams_are_pure_and_get_the_normalised_inputs() -> None:
+    env = Env(club_access_transfers_enabled=True, club_access_locks_enabled=True)
+    plan_transfers = AsyncMock(return_value=[])
+    plan_locks = AsyncMock(return_value=[])
+    env.controller._plan_transfers = plan_transfers  # type: ignore[method-assign]  # noqa: SLF001
+    env.controller._plan_locks = plan_locks  # type: ignore[method-assign]  # noqa: SLF001
+    env.seams()
+    env.add_user(1)
+    env.snapshot(make_access(1, unpaid_from=MICRO))
+
+    await env.run()
+
+    for mock in (plan_transfers, plan_locks):
+        kwargs = mock.await_args.kwargs
+        assert set(kwargs) == {"mode", "now", "items", "users", "state_rows"}
+        assert kwargs["mode"] == "live"
+        assert kwargs["items"][uid(1)].unpaid_from == MILLI
+        assert list(kwargs["users"]) == [uid(1)]
+        assert list(kwargs["state_rows"]) == [uid(1)]
+        assert env.window_writes == [1]
+
+
+async def test_planning_seams_are_not_called_when_their_switch_is_off(env: Env) -> None:
+    plan_transfers = AsyncMock(return_value=[])
+    plan_locks = AsyncMock(return_value=[])
+    env.controller._plan_transfers = plan_transfers  # type: ignore[method-assign]  # noqa: SLF001
+    env.controller._plan_locks = plan_locks  # type: ignore[method-assign]  # noqa: SLF001
+    env.snapshot()
+
+    await env.run()
+
+    plan_transfers.assert_not_awaited()
+    plan_locks.assert_not_awaited()
+
+
+async def test_planned_lists_reach_the_applying_seams() -> None:
+    env = Env(club_access_transfers_enabled=True, club_access_locks_enabled=True)
+    seams = env.seams()
+    env.controller._plan_transfers = AsyncMock(return_value=["t1", "t2"])  # type: ignore[method-assign]  # noqa: SLF001
+    env.controller._plan_locks = AsyncMock(return_value=["l1"])  # type: ignore[method-assign]  # noqa: SLF001
+    env.snapshot()
+
+    await env.run()
+
+    assert seams["_warn_and_transfer"].await_args.kwargs["plan"].transfers == ["t1", "t2"]
+    assert seams["_apply_locks"].await_args.kwargs["plan"].locks == ["l1"]
+
+
+async def test_planned_locks_count_toward_the_limit() -> None:
+    env = Env(club_access_locks_enabled=True)
+    seams = env.seams()
+    env.controller._plan_locks = AsyncMock(return_value=[f"lock-{n}" for n in range(11)])  # type: ignore[method-assign]  # noqa: SLF001
+    env.add_user(1, club_unpaid_from=NOW)
+    await env.add_state(1)
+    env.snapshot(make_access(1, unpaid_from=NOW, freeze_starts_at=None, freeze_ends_at=None))
+
+    assert await env.run() == ZEROS
+
+    assert env.window_writes == []
+    assert env.state_db.user_rows[uid(1)].state_version == "v0"
+    assert len(env.alerts()) == 1
+    assert "count=11" in env.alerts()[0]
+    assert all(not mock.await_count for name, mock in seams.items() if name != "_recover_transfers")
+
+
+async def test_planned_transfers_count_toward_the_limit() -> None:
+    env = Env(club_access_transfers_enabled=True, club_access_max_changes_per_tick=2)
+    env.seams()
+    env.controller._plan_transfers = AsyncMock(return_value=["a", "b"])  # type: ignore[method-assign]  # noqa: SLF001
+    env.add_user(1)
+    env.snapshot(make_access(1))
+
+    await env.run()
+
+    assert env.window_writes == []
+    assert "count=3" in env.alerts()[0]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def __call__(self) -> float:
+        return self.value
+
+
+async def test_point_checks_stop_when_the_budget_is_spent() -> None:
+    clock = Clock()
+    env = Env(club_access_point_check_budget_seconds=40)
+    env.controller.monotonic = clock
+    for number in (2, 3, 4):
+        env.add_user(number, club_unpaid_from=NOW)
+        await env.add_state(number)
+        env.club.set_check(uid(number), None)
+    env.snapshot()
+    check = env.club.check
+
+    async def slow_check(**kwargs: Any) -> ClubAccessDTO | None:
+        clock.value += 25
+        return await check(**kwargs)
+
+    env.club.check = slow_check  # type: ignore[method-assign]
+
+    with capture_logs() as logs:
+        await env.run()
+
+    assert env.club.check_calls == [uid(2), uid(3)]
+    assert sorted(env.state_db.user_rows) == [uid(4)]
+    assert env.user(4).club_unpaid_from == NOW
+    assert [log["event"] for log in logs if "budget" in log["event"]] == [
+        "Club point checks ran out of budget, 1 users wait for the next tick",
+    ]
+
+
+async def test_the_lock_is_prolonged_before_applying(env: Env) -> None:
+    env.add_user(1)
+    env.snapshot(make_access(1))
+    calls: list[tuple[str, int]] = []
+    extend = env.cache.extend_lock
+
+    async def spy(*, key: str, token: str, ttl_seconds: int) -> bool:
+        calls.append((key, ttl_seconds))
+        return await extend(key=key, token=token, ttl_seconds=ttl_seconds)
+
+    env.cache.extend_lock = spy  # type: ignore[method-assign]
+
+    await env.run()
+
+    assert calls == [(LOCK_KEY, 120)]
+    assert env.window_writes == [1]
+
+
+@pytest.mark.parametrize("failure", ["lost", "raises"])
+async def test_a_lost_lock_stops_the_tick_before_any_write(env: Env, failure: str) -> None:
+    env.add_user(1)
+    env.add_user(2, club_unpaid_from=NOW)
+    await env.add_state(2)
+    env.snapshot(make_access(1))
+    env.club.set_check(uid(2), None)
+    if failure == "lost":
+        env.cache.extend_lock = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    else:
+        env.cache.extend_lock = AsyncMock(side_effect=RuntimeError("redis down"))  # type: ignore[method-assign]
+    seams = env.seams()
+
+    with capture_logs() as logs:
+        assert await env.run() == ZEROS
+
+    assert env.window_writes == []
+    assert env.lock_writes == []
+    assert sorted(env.state_db.user_rows) == [uid(2)]
+    assert seams["_handle_switch_off"].await_count == 0
+    assert any(log["log_level"] == "error" and "lock" in log["event"] for log in logs)
+    assert env.cache.released == [LOCK_KEY]
+
+
+async def test_a_snapshot_from_the_future_is_not_trusted(env: Env) -> None:
+    env.add_user(1)
+    env.snapshot(make_access(1), generated_at=NOW + timedelta(seconds=301))
+
+    assert await env.run() == ZEROS
+
+    assert env.window_writes == []
+    assert "club:first_run" in env.cache.store
+    assert "club:last_fresh_snapshot" not in env.cache.store
+
+
+async def test_a_small_clock_skew_is_tolerated(env: Env) -> None:
+    env.add_user(1)
+    env.snapshot(make_access(1), generated_at=NOW + timedelta(seconds=299))
+
+    assert (await env.run())["club_windows"] == 1
+
+
+async def test_a_future_snapshot_alerts_like_a_failed_one_after_the_threshold(env: Env) -> None:
+    env.snapshot()
+    await env.run()
+    env.snapshot(generated_at=NOW + timedelta(minutes=40, seconds=400))
+
+    await env.run(NOW + timedelta(minutes=40))
+
+    assert len(env.alerts()) == 1
+
+
+@pytest.mark.parametrize("breakage", ["snapshot_raises", "cache_raises"])
+async def test_any_failure_of_the_snapshot_phase_is_a_failed_snapshot_and_recovery_still_runs(
+    env: Env,
+    breakage: str,
+) -> None:
+    seams = env.seams()
+    env.add_user(1)
+    if breakage == "snapshot_raises":
+        env.club.set_snapshot(RuntimeError("boom"))
+    else:
+        env.snapshot(make_access(1))
+        env.cache.set = AsyncMock(side_effect=RuntimeError("redis down"))  # type: ignore[method-assign]
+
+    assert await env.run() == ZEROS
+
+    seams["_recover_transfers"].assert_awaited_once()
+    assert env.window_writes == []
+    seams["_handle_switch_off"].assert_not_awaited()
+
+
+async def test_the_configuration_error_is_logged_in_live_only() -> None:
+    logged = {}
+    for dry in (False, True):
+        env = Env(club_access_dry_run=dry, club_access_windows_enabled=False, club_access_transfers_enabled=True)
+        env.snapshot()
+        with capture_logs() as logs:
+            await env.run()
+        logged[dry] = [log for log in logs if "configuration" in log["event"].lower()]
+
+    assert len(logged[False]) == 1
+    assert logged[True] == []

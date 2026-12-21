@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     )
 
 
+ChatSendOutcome = Literal["delivered", "no_chat", "failed"]
+
+
 class INotificationController(Protocol):
     async def notify_organizer(
         self,
@@ -53,7 +56,7 @@ class INotificationController(Protocol):
 
     async def notify_admins(self, text: str) -> bool: ...
 
-    async def send_to_chat(self, *, chat_id: int | None, text: str) -> Literal["delivered", "no_chat", "failed"]: ...
+    async def send_to_chat(self, *, chat_id: int | None, text: str) -> ChatSendOutcome: ...
 
     async def notify_new_organizer(
         self,

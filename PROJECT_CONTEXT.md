@@ -143,7 +143,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     alert per episode, key `club:alert:<episode>` 24 h, reset by the next fresh snapshot), plans window writes and
     cleanup of users the club answers 404 for, checks `club_access_max_changes_per_tick` before the first write
     (over the limit: nothing is written, one `limit_exceeded` alert), then writes windows. Warnings, transfers and
-    locks are private seams filled by later tasks. The service user (`booking_service_user_id`) is never touched.
+    locks are private seams (a planning one, counted in the limit, and an applying one) filled by later tasks. Club instants are truncated to ms (TIMESTAMP(3)); every linked user gets a `club_access_user` row; point checks have a time budget; the lock is prolonged before applying. The service user (`booking_service_user_id`) is never touched.
 - `MeetingDashboardController`
   - Reads Zoom Dashboard (Metrics API) quality into the meeting log, one `run` per tick under the non-blocking
     Redis lock `zoom:dashboard_poll` and a shared 20 s budget, checked before every Dashboard call and, through the

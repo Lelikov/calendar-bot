@@ -5,13 +5,14 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
-from typing import Any, Literal, TypeVar
+from typing import Any, TypeVar
 
 from app.adapters.booking_reassign_client import ALLOWED_OUTCOMES, check_attempt_key, check_expected_start
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
     AttendeeBookingDTO,
     BookingDTO,
+    CancellationRefund,
     ClubAccessDTO,
     ClubBookingStateDTO,
     ClubSnapshotDTO,
@@ -28,6 +29,7 @@ from app.dtos import (
     NewOrganizerDeliveryDTO,
     PendingReassignDTO,
     ReassignOutcomeDTO,
+    TriggerEvent,
     UserDTO,
     ZoomLicenseLimitDTO,
     ZoomMeetingDTO,
@@ -45,7 +47,7 @@ from app.interfaces.club_access import (
     IClubAccessStateDb,
     TransferMark,
 )
-from app.interfaces.notification import INotificationController
+from app.interfaces.notification import ChatSendOutcome, INotificationController
 from app.interfaces.url_shortener import UrlShortenerError
 
 
@@ -790,6 +792,14 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
         await asyncio.sleep(0)
         self.user_rows[state.booking_user_uuid] = _utc_fields(state)
 
+    async def insert_user_if_absent(self, *, state: ClubUserStateDTO) -> bool:
+        await asyncio.sleep(0)
+        stored = _utc_fields(state)
+        if state.booking_user_uuid in self.user_rows:
+            return False
+        self.user_rows[state.booking_user_uuid] = stored
+        return True
+
     async def delete_user(self, *, booking_user_uuid: str) -> None:
         await asyncio.sleep(0)
         self.user_rows.pop(booking_user_uuid, None)
@@ -1073,9 +1083,16 @@ class FakeClubAccessClient(IClubAccessClient):
         self._checks: dict[str, ClubAccessDTO | Exception | None] = {}
 
     def set_snapshot(self, answer: ClubSnapshotDTO | Exception) -> None:
+        if isinstance(answer, ClubSnapshotDTO):
+            uuids = [item.booking_user_uuid.lower() for item in answer.items]
+            assert len(set(uuids)) == len(uuids), "the real client rejects a snapshot with duplicate uuids"
         self._snapshot = answer
 
     def set_check(self, booking_user_uuid: str, answer: ClubAccessDTO | Exception | None) -> None:
+        if isinstance(answer, ClubAccessDTO):
+            assert answer.booking_user_uuid.lower() == booking_user_uuid.lower(), (
+                "the real client rejects an answer about another user"
+            )
         self._checks[booking_user_uuid.lower()] = answer
 
     async def snapshot(self) -> ClubSnapshotDTO:
@@ -1095,9 +1112,6 @@ class FakeClubAccessClient(IClubAccessClient):
         if isinstance(answer, Exception):
             raise answer
         return answer
-
-
-SendOutcome = Literal["delivered", "no_chat", "failed"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1128,39 +1142,58 @@ class FakeNotificationController(INotificationController):
     def __init__(self) -> None:
         self.sent: list[SentMessage] = []
         self.new_organizer_calls: list[NewOrganizerCall] = []
-        self._send_answers: list[SendOutcome | Exception] = []
+        self._send_answers: list[ChatSendOutcome | Exception] = []
         self._new_organizer_answers: list[NewOrganizerDeliveryDTO | Exception] = []
 
-    def script_send_to_chat(self, *answers: SendOutcome | Exception) -> None:
+    def script_send_to_chat(self, *answers: ChatSendOutcome | Exception) -> None:
         self._send_answers.extend(answers)
 
     def script_new_organizer(self, *answers: NewOrganizerDeliveryDTO | Exception) -> None:
         self._new_organizer_answers.extend(answers)
 
-    async def notify_organizer(self, user, booking, trigger_event, meeting_url=None) -> None:
+    async def notify_organizer(
+        self,
+        user: UserDTO,
+        booking: BookingDTO,
+        trigger_event: TriggerEvent,
+        meeting_url: str | None = None,
+    ) -> None:
         raise NotImplementedError
 
-    async def notify_organizer_telegram(self, *, user, booking, trigger_event, meeting_url=None) -> None:
+    async def notify_organizer_telegram(
+        self,
+        *,
+        user: UserDTO,
+        booking: BookingDTO,
+        trigger_event: TriggerEvent,
+        meeting_url: str | None = None,
+    ) -> None:
         raise NotImplementedError
 
-    async def notify_client(self, booking, trigger_event, meeting_url=None, refund=None) -> None:
+    async def notify_client(
+        self,
+        booking: BookingDTO,
+        trigger_event: TriggerEvent,
+        meeting_url: str | None = None,
+        refund: CancellationRefund | None = None,
+    ) -> None:
         raise NotImplementedError
 
     async def notify_client_booking_rejected(
         self,
         *,
-        booking,
-        available_from,
-        previous_meeting_dates,
-        rejection_type,
-        active_booking_start,
+        booking: BookingDTO,
+        available_from: datetime,
+        previous_meeting_dates: list[datetime],
+        rejection_type: str | None,
+        active_booking_start: datetime | None,
     ) -> None:
         raise NotImplementedError
 
     async def notify_admins(self, text: str) -> bool:
         raise NotImplementedError
 
-    async def send_to_chat(self, *, chat_id: int | None, text: str) -> SendOutcome:
+    async def send_to_chat(self, *, chat_id: int | None, text: str) -> ChatSendOutcome:
         await asyncio.sleep(0)
         self.sent.append(SentMessage(chat_id=chat_id, text=text))
         if not self._send_answers:

@@ -50,6 +50,14 @@ async def test_users_are_upserted_and_deleted() -> None:
     assert await db.users() == []
 
 
+async def test_insert_user_if_absent_keeps_an_existing_row() -> None:
+    db = FakeClubAccessStateDb()
+
+    assert await db.insert_user_if_absent(state=ClubUserStateDTO("u1", 1, "v1", True, T0)) is True
+    assert await db.insert_user_if_absent(state=ClubUserStateDTO("u1", 2, "v2", False, T1)) is False
+    assert [(u.user_id, u.state_version, u.locked_by_us) for u in await db.users()] == [(1, "v1", True)]
+
+
 async def test_insert_booking_state_returns_false_for_an_existing_or_closed_row() -> None:
     db = FakeClubAccessStateDb()
 
