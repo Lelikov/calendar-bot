@@ -2614,19 +2614,15 @@ async def test_dry_mode_finishes_what_is_already_in_flight_and_warns_once_per_ti
         result = await env.tick(NOW + MINUTE)
         again = await env.tick(NOW + 2 * MINUTE)
 
-    # Everything of the bot's own is finished; only the booking system's completion waits, dry mode never asks.
-    assert result["club_transferred"] == 0
+    assert result["club_transferred"] == 1
     assert again["club_transferred"] == 0
     assert [call.method for call in env.fork_calls()] == ["result"]
-    assert env.fork_calls("complete") == []
-    stored = env.state_db.transfers["b1:k1"]
-    assert (stored.completed_at, stored.fork_done_at) == (None, None)
-    assert stored.new_notified_at is not None
+    assert env.state_db.transfers["b1:k1"].completed_at is not None
     assert env.row().closed_reason == "transferred"
     assert parts.organizer_email() == "u2@example.test"
     assert new_organizer_links(env) == ["https://short.test/b1"]
     warnings = [log for log in logs if log["log_level"] == "warning" and "dry" in log["event"].lower()]
-    assert len(warnings) == 2  # one per tick: the row stays unfinished in dry mode, waiting for the completion
+    assert len(warnings) == 1
 
 
 async def test_dry_mode_cancels_a_stuck_attempt_and_processes_a_deferred_reassignment() -> None:
@@ -3001,13 +2997,39 @@ async def test_stuck_completions_do_not_hide_the_rows_behind_them() -> None:
     assert env.state_db.transfers["b1:k"].completed_at is None
 
 
-async def test_dry_mode_never_asks_the_booking_system_to_complete() -> None:
+async def test_dry_mode_completes_a_recorded_transfer_and_asks_for_nothing_else() -> None:
     env = TransferEnv(club_access_dry_run=True)
     env.person(1)
     env.person(2, unpaid=False)
     key = await seed_changed(env)
+    env.book("b2", owner=1)  # an unpaid psychologist's booking with no transfer: dry mode only logs
+    env.reassign.set_complete(key, completed("done"))
 
-    await env.tick()
+    result = await env.tick()
 
-    assert env.fork_calls("complete") == []
-    assert env.state_db.transfers[key].fork_done_at is None
+    assert result["club_transferred"] == 1
+    assert [call.arguments["attempt_key"] for call in env.fork_calls("complete")] == [key]
+    assert env.fork_calls() == []
+    assert env.state_db.transfers[key].fork_done_at is not None
+
+
+async def test_a_previous_psychologist_who_blocked_the_bot_does_not_hold_the_transfer(env: TransferEnv) -> None:
+    key = await seed_changed(env)
+    bot = AsyncMock()
+    bot.send_message.side_effect = TelegramForbiddenError(
+        method=SendMessage(chat_id=10, text="x"),
+        message="Forbidden: bot was blocked by the user",
+    )
+    env.rewire(
+        notifications=NotificationController(
+            db=None,  # type: ignore[arg-type]
+            bot=bot,
+            settings=env.settings,
+            email_controller=FakeEmailController(),  # type: ignore[arg-type]
+        ),
+    )
+
+    result = await env.tick()
+
+    assert result["club_transferred"] == 1
+    assert env.state_db.transfers[key].previous_notified_at is not None

@@ -260,13 +260,13 @@ async def test_webhook_and_tick_completing_the_same_transfer_send_each_message_o
     send = env.notifications.send_to_chat
     stalled = False
 
-    async def stall_first_notice(*, chat_id: int, text: str) -> Any:
+    async def stall_first_notice(*, chat_id: int, text: str, **options: Any) -> Any:
         nonlocal stalled
         if not stalled and chat_id == 10:
             stalled = True
             entered.set()
             await release.wait()
-        return await send(chat_id=chat_id, text=text)
+        return await send(chat_id=chat_id, text=text, **options)
 
     env.notifications.send_to_chat = stall_first_notice  # type: ignore[method-assign]
     handler = asyncio.create_task(webhook(parts))

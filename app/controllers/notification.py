@@ -533,8 +533,18 @@ class NotificationController(INotificationController):
             )
         return NewOrganizerDeliveryDTO(telegram=telegram_outcome, email=email_outcome)
 
-    async def send_to_chat(self, *, chat_id: int | None, text: str) -> Literal["delivered", "no_chat", "failed"]:
-        """Send HTML to a known chat and report the outcome; blocked bots and missing chats are "failed" too."""
+    async def send_to_chat(
+        self,
+        *,
+        chat_id: int | None,
+        text: str,
+        final_on_refusal: bool = False,
+    ) -> Literal["delivered", "no_chat", "failed"]:
+        """Send HTML to a known chat and report the outcome.
+
+        A blocked bot or a missing chat is "failed" too, unless `final_on_refusal`: then it is "no_chat", an answer
+        no retry can change (for messages to a psychologist that must not be repeated for ever, never for admins).
+        """
         if chat_id is None:
             return "no_chat"
         try:
@@ -547,6 +557,8 @@ class NotificationController(INotificationController):
         except Exception as error:  # noqa: BLE001 - any transport error is just an outcome
             # Class name only: the text and the chat id are personal data.
             logger.warning(f"Telegram send failed: {type(error).__name__}")
+            if final_on_refusal and _is_permanent_telegram_refusal(error):
+                return "no_chat"
             return "failed"
         return "delivered"
 
@@ -596,7 +608,7 @@ class NotificationController(INotificationController):
             return "failed"
         if not text:
             return "failed"
-        return await self.send_to_chat(chat_id=user.telegram_chat_id, text=text)
+        return await self.send_to_chat(chat_id=user.telegram_chat_id, text=text, final_on_refusal=True)
 
     async def _send_new_organizer_email(
         self,

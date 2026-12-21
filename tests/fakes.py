@@ -1311,7 +1311,13 @@ class FakeNotificationController(INotificationController):
     async def notify_admins(self, text: str) -> bool:
         raise NotImplementedError
 
-    async def send_to_chat(self, *, chat_id: int | None, text: str) -> ChatSendOutcome:
+    async def send_to_chat(
+        self,
+        *,
+        chat_id: int | None,
+        text: str,
+        final_on_refusal: bool = False,  # noqa: ARG002 - the fake answers as scripted
+    ) -> ChatSendOutcome:
         await asyncio.sleep(0)
         self.sent.append(SentMessage(chat_id=chat_id, text=text))
         if not self._send_answers:

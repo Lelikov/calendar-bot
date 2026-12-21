@@ -194,9 +194,9 @@ class ClubTransferCompleter(IClubTransferCompleter):
         `done` and `superseded` end it, and so does no answer about it at all (an older booking system did
         everything inside the command). `pending` and an error leave it for the next tick. `failed` means the
         booking system gave up: the admins are told once, and the mark follows only after they were told.
-        Dry mode never calls it.
+        Dry mode calls it too: the change is already recorded, this finishes it.
         """
-        if transfer.fork_done_at is not None or self.settings.club_access_dry_run:
+        if transfer.fork_done_at is not None:
             return transfer
         try:
             answer = await self.reassign_client.complete(attempt_key=transfer.attempt_key)
@@ -303,7 +303,11 @@ class ClubTransferCompleter(IClubTransferCompleter):
             booking_host_url=self.settings.booking_host_url,
         )
         try:
-            outcome = await self.notification_controller.send_to_chat(chat_id=user.telegram_chat_id, text=text)
+            outcome = await self.notification_controller.send_to_chat(
+                chat_id=user.telegram_chat_id,
+                text=text,
+                final_on_refusal=True,
+            )
         except Exception as error:  # noqa: BLE001
             logger.warning(
                 f"Notice to the previous psychologist failed: {type(error).__name__}",

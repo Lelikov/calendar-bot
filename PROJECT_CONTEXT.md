@@ -301,8 +301,10 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     booking system) set `fork_done_at`; `pending` and an error leave it for the next tick (the row takes part in the
     recovery rotation like any other); `failed` (the booking system gave up) sends ONE `calendar_sync_failed` alert
     (`club:alert:calendar_sync_failed:<attempt key>`) and sets the mark only after the admins were told. `completed_at`
-    and the give-up of a started consultation require `fork_done_at`. Dry mode never calls `complete`, so a hand-over
-    in flight in dry mode does its own steps but stays unfinished until the mode is live. Depends on neither the
+    and the give-up of a started consultation require `fork_done_at`. Dry mode calls `complete` too, for a hand-over
+    already recorded (finishing what was started, like the other steps); it never creates a call for a booking without a transfer. A refusal
+    that no retry can change (bot blocked, chat not found) at a message to a psychologist ends that message like "no chat"; admin alerts are
+    still repeated until delivered. Depends on neither the
     booking controller nor the club step. Club instants are truncated to ms (TIMESTAMP(3)); every linked user gets a `club_access_user` row; point checks have a time budget; the lock is prolonged before applying. The service user (`booking_service_user_id`) is never touched.
   - Alert keys: an alert of an episode that ends and may come back uses a 24 h key (`ALERT_EPISODE_TTL_SECONDS`, reset explicitly when the episode ends); an
     alert about one transfer attempt uses a 7 day key (`club_transfer.ALERT_TTL_SECONDS`) because nothing resets it and it must outlive the attempt.

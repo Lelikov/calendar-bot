@@ -780,3 +780,28 @@ class TestPermanentChannelFailures:
         )
 
         assert delivery.email == outcome
+
+
+class TestSendToChatFinalRefusal:
+    @staticmethod
+    def controller(error: Exception) -> NotificationController:
+        bot = AsyncMock()
+        bot.send_message.side_effect = error
+        return NotificationController(
+            db=None,
+            bot=bot,
+            settings=make_settings(),
+            email_controller=FakeEmailController(),
+        )  # type: ignore[arg-type]
+
+    async def test_a_blocked_bot_is_failed_for_admins_and_final_when_asked(self) -> None:
+        error = TelegramForbiddenError(method=SendMessage(chat_id=5, text="x"), message="Forbidden: bot was blocked")
+        controller = self.controller(error)
+
+        assert await controller.send_to_chat(chat_id=5, text="t") == "failed"
+        assert await controller.send_to_chat(chat_id=5, text="t", final_on_refusal=True) == "no_chat"
+
+    async def test_other_errors_stay_failed_even_when_final_is_asked(self) -> None:
+        controller = self.controller(RuntimeError("network"))
+
+        assert await controller.send_to_chat(chat_id=5, text="t", final_on_refusal=True) == "failed"
