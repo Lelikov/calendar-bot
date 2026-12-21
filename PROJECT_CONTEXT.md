@@ -195,7 +195,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     is true and the mode is live, turning a switch off stops only NEW things: no new lock (a lock of ours is still released
     when the psychologist is paid again, and told once), no new or changed non-null window (the windows of a psychologist who
     is no longer unpaid or frozen are still cleared), no warnings or hand-overs. Transfers off closes the unfulfilled
-    promises (`switch_off`, one alert and, if the warning reached the psychologist, a keep notice); rows whose hand-over attempt is still open (or reassigned but not completed) are closed only after recovery settles the attempt, not in the same tick. Windows off while transfers
+    promises (`switch_off`, one alert and, if the warning reached the psychologist, a keep notice); rows whose hand-over attempt is still open (or reassigned but not completed) are closed only after recovery settles the attempt (possibly later than the tick in which the switch was turned off). Windows off while transfers
     are on is a configuration error (transfers pause, see below). Before `CLUB_ACCESS_DRY_RUN=true` or
     `CLUB_ACCESS_ENABLED=false` (these two write NOTHING, so psychologists who pay meanwhile stay closed until it is done by
     hand or the step is switched back on) 1) drain the open transfers: `SELECT count(*) FROM club_access_transfer WHERE
@@ -294,6 +294,9 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     paid -> unpaid again (the closed `paid` row is decided afresh). The `close_row` log line repeats every tick for a hand-over that is
     reassigned but not yet completed. The keep notice to a psychologist who blocked the bot is retried until the consultation's start
     (at most 48 h) without a separate admin alert.
+    A hand-over attempt the fork never answers stays `open`: admins get one `transfer_incomplete` alert after the deadline (repeated every 7 days),
+    and its booking row is not closed by any path until the fork answers; once the fork confirms the booking was not moved, the row can be
+    released by hand by setting that attempt's `status` to `cancelled` - the next tick then closes the row.
 - `MeetingDashboardController`
   - Reads Zoom Dashboard (Metrics API) quality into the meeting log, one `run` per tick under the non-blocking
     Redis lock `zoom:dashboard_poll` and a shared 20 s budget, checked before every Dashboard call and, through the
