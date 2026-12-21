@@ -536,7 +536,12 @@ class ClubAccessController(IClubAccessController):
             logger.warning(f"Club point check answer is {problem}, it is not trusted")
             msg = f"Club point check answer is {problem}"
             raise ClubAccessError(msg)
-        if self._snapshot_generated_at is not None and generated_at < self._snapshot_generated_at:
+        # The club stamps both answers with its own clock at the moment of the read, possibly on another instance:
+        # an answer older than the snapshot by no more than the clock skew is still the later read.
+        if (
+            self._snapshot_generated_at is not None
+            and self._snapshot_generated_at - generated_at > self._max_clock_skew()
+        ):
             logger.warning("Club point check answer is older than the snapshot of this tick, it is not trusted")
             msg = "Club point check answer is older than the snapshot"
             raise ClubAccessError(msg)
@@ -1680,8 +1685,12 @@ class ClubAccessController(IClubAccessController):
             unfinished = []
         attempts = [item for item in unfinished if item.status == "open"][:batch]
         # The starts of every unfinished row come from one query, so rows past their start cannot hide the others.
-        reassigned = await self._upcoming_first(now=now, rows=[item for item in unfinished if item.status != "open"])
-        for transfer in (*attempts, *reassigned[:batch]):
+        reassigned = await self._upcoming_first(
+            now=now,
+            rows=[item for item in unfinished if item.status != "open"],
+            batch=batch,
+        )
+        for transfer in (*attempts, *reassigned):
             if not await self._keep_lock():
                 return counts
             warned = warned or self._warn_dry_recovery(mode=mode)
@@ -1730,8 +1739,18 @@ class ClubAccessController(IClubAccessController):
         logger.warning("Club access dry run: finishing a hand-over or a deferred reassignment already in flight")
         return True
 
-    async def _upcoming_first(self, *, now: datetime, rows: list[ClubTransferDTO]) -> list[ClubTransferDTO]:
-        """Rows before their consultation go first, so rows past the start (waiting on an alert) cannot starve them.
+    async def _upcoming_first(
+        self,
+        *,
+        now: datetime,
+        rows: list[ClubTransferDTO],
+        batch: int,
+    ) -> list[ClubTransferDTO]:
+        """Pick at most `batch` rows: those before their consultation first, a quarter of the batch kept for the rest.
+
+        Rows past the start (waiting on an alert) cannot starve the upcoming ones, and stuck upcoming rows cannot
+        shut the started ones out: while both kinds exist, at least a quarter of the batch (one row at the least)
+        goes to the started ones. Each kind keeps the order of the recovery queue, so its own rows take turns.
 
         The transfer row holds no start, so the starts of all given rows come from one query; a booking that is
         missing or cannot be read counts as past, its row needs the give-up path anyway. Order inside each group
@@ -1750,7 +1769,11 @@ class ClubAccessController(IClubAccessController):
             known = starts.get(row.booking_uid)
             started = known is None or now >= known[0]
             (past if started else ahead).append(row)
-        return [*ahead, *past]
+        if not ahead or not past:
+            return [*ahead, *past][:batch]
+        reserved = min(len(past), max(1, batch // 4))
+        chosen = [*ahead[: batch - reserved], *past[:reserved]]
+        return [*chosen, *past[reserved:]][:batch]
 
     async def _recover_one(self, *, now: datetime, transfer: ClubTransferDTO) -> int:
         uid = transfer.booking_uid

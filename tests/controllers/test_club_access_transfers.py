@@ -586,8 +586,8 @@ async def test_failed_point_check_skips_the_attempt(env: TransferEnv) -> None:
 
 
 UNTRUSTED_ANSWER_TIMES = {
-    "http_200_from_2001": datetime.fromisoformat("2001-01-01T00:00:00+00:00"),
-    "http_200_from_the_future": NOW + timedelta(days=30),
+    "answer_dated_2001": datetime.fromisoformat("2001-01-01T00:00:00+00:00"),
+    "answer_dated_30_days_ahead": NOW + timedelta(days=30),
     # younger than the 30 minute threshold, but made before the snapshot the attempt was decided on
     "older_than_the_snapshot": NOW + timedelta(hours=19, minutes=40),
 }
@@ -611,6 +611,32 @@ async def test_point_check_answer_that_is_stale_or_older_than_the_snapshot_skips
     env.hand_over()
 
     await env.tick(due + MINUTE)
+
+    assert len(env.fork_calls("reassign")) == 1
+
+
+async def test_point_check_answer_that_aged_past_the_threshold_during_the_tick_skips_the_attempt(
+    env: TransferEnv,
+) -> None:
+    due = await warn_and_get_due(env)
+    env.drift = timedelta(minutes=32)  # the tick ran long: the clock is now past the age threshold of the answer
+    env.checks[1] = replace(env.accesses[1], generated_at=due + timedelta(minutes=1))  # newer than the snapshot
+
+    await env.tick(due)
+
+    assert env.club.check_calls == [uid(1)]
+    assert env.fork_calls() == []
+    assert env.state_db.transfers == {}
+
+
+async def test_point_check_answer_a_little_older_than_the_snapshot_is_within_the_clock_skew(
+    env: TransferEnv,
+) -> None:
+    due = await warn_and_get_due(env)
+    env.checks[1] = replace(env.accesses[1], generated_at=due - timedelta(seconds=60))
+    env.hand_over()
+
+    await env.tick(due)
 
     assert len(env.fork_calls("reassign")) == 1
 
@@ -1644,6 +1670,38 @@ async def test_recovery_reads_the_starts_of_all_unfinished_rows_in_one_query() -
     await env.tick()
 
     assert env.booking_db.get_booking_starts_calls == [[f"p{number:02d}" for number in range(12)]]
+
+
+async def test_stuck_upcoming_rows_do_not_shut_out_the_started_ones_and_all_get_their_turn() -> None:
+    env = TransferEnv(club_access_recovery_batch=2)
+    env.person(1)
+    env.person(2, unpaid=False)
+    for number in range(3):
+        env.book(f"a{number}", owner=2, version=1, start=hours(5))
+        env.book(f"p{number}", owner=2, version=1, start=NOW - timedelta(hours=1))
+        for prefix in ("a", "p"):
+            await env.seed_transfer(
+                f"{prefix}{number}:k",
+                booking_uid=f"{prefix}{number}",
+                status="reassigned",
+                to_user_uuid=uid(2),
+                result_version=4,
+                created_at=NOW - timedelta(minutes=100 - number),
+            )
+    seen: list[str] = []
+
+    async def never_finishes(*, attempt_key: str) -> bool:
+        seen.append(attempt_key)
+        return False
+
+    env.completer.complete_transfer = never_finishes  # type: ignore[method-assign]
+
+    await env.tick(NOW)
+    assert any(key.startswith("p") for key in seen)  # a started row is reached in the very first tick
+    for step in (1, 2):
+        await env.tick(NOW + step * MINUTE)
+
+    assert {"a0:k", "a1:k", "a2:k", "p0:k", "p1:k", "p2:k"} <= set(seen)
 
 
 async def test_150_stuck_rows_past_their_start_do_not_hide_a_newer_upcoming_row() -> None:
