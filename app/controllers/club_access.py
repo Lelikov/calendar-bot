@@ -1598,7 +1598,14 @@ class ClubAccessController(IClubAccessController):
         if not may_lock(now=fresh, access=access, bookings=bookings):
             logger.info(f"Lock of booking user {user.uuid} is not allowed any more, it waits")
             return 0
-        state = replace(item.state, locked_by_us=True, lock_pending=True, updated_at=fresh)
+        state = replace(
+            item.state,
+            locked_by_us=True,
+            lock_pending=True,
+            lock_notice=None,
+            lock_notice_since=None,
+            updated_at=fresh,
+        )
         await self.state_db.upsert_user(state=state)
         await self.booking_db.set_locked_by_club(user_id=user.id, value=True)
         await self._confirm_lock(user=user, state=state, access=access, now=fresh)
@@ -1648,7 +1655,8 @@ class ClubAccessController(IClubAccessController):
             locked_by_us=False,
             lock_pending=False,
             lock_notice=state.lock_notice if announce else None,
-            lock_notice_since=state.lock_notice_since if announce else None,
+            # The message is owed from the moment the lock was really cleared, not from an older intent.
+            lock_notice_since=(now if item.booking_write else state.lock_notice_since) if announce else None,
             updated_at=now,
         )
         await self.state_db.upsert_user(state=state)
@@ -1684,8 +1692,10 @@ class ClubAccessController(IClubAccessController):
             user = plan.users[key]
             if key in handled or state is None:
                 continue
-            confirm = state.locked_by_us and state.lock_pending and user.locked_by_club
-            stale_intent = state.locked_by_us and state.lock_notice == "unlock"
+            if state.locked_by_us and state.lock_pending and not user.locked_by_club:
+                continue  # started, never written to the booking user: nothing to confirm, nothing to announce
+            confirm = state.locked_by_us and state.lock_pending
+            stale_intent = state.locked_by_us and state.lock_notice == "unlock" and user.locked_by_club
             if stale_intent and unpaid_now(now=now, access=plan.items[key]) is False:
                 continue
             if not confirm and state.lock_notice is None:
@@ -1706,15 +1716,20 @@ class ClubAccessController(IClubAccessController):
         state: ClubUserStateDTO,
         access: ClubAccessDTO,
     ) -> int:
-        if state.locked_by_us and state.lock_pending:
+        if state.locked_by_us and state.lock_pending and user.locked_by_club:
             await self._confirm_lock(user=user, state=state, access=access, now=now)
             return 0
-        if state.locked_by_us and state.lock_notice == "unlock":
+        if state.locked_by_us and state.lock_notice == "unlock" and user.locked_by_club:
             # Unpaid again before the unlock went through: nobody was unlocked, so nobody is told.
             await self.state_db.upsert_user(
                 state=replace(state, lock_notice=None, lock_notice_since=None, updated_at=now),
             )
             return 0
+        if state.locked_by_us and state.lock_notice == "unlock":
+            # The unlock did happen (the booking user is clear) but its state write did not: complete it now; the
+            # message is owed from this moment.
+            state = replace(state, locked_by_us=False, lock_pending=False, lock_notice_since=now, updated_at=now)
+            await self.state_db.upsert_user(state=state)
         if state.lock_notice_since is not None and now - state.lock_notice_since > LOCK_NOTICE_GIVE_UP:
             await self._give_up_lock_notice(mode=mode, now=now, user=user, state=state)
             return 0

@@ -277,9 +277,11 @@ async def test_locks_disabled_switch() -> None:
     env.person(2, unpaid=False, locked_by_club=True)  # paid, would be unlocked
     env.person(3, locked_by_club=True)  # a confirmed lock of ours whose notice is owed
     env.person(4, locked_by_club=True)  # a lock started and written, not yet confirmed
+    env.person(5, unpaid=False, locked_by_club=True)  # an unlock started, the booking write not done
     await env.own(2)
     await env.own(3, lock_notice="lock_unpaid", lock_notice_since=NOW - MINUTE)
     await env.own(4, lock_pending=True)
+    await env.own(5, lock_notice="unlock", lock_notice_since=NOW - MINUTE)
     env.controller._plan_locks = AsyncMock(return_value=[])  # type: ignore[method-assign]  # noqa: SLF001
 
     assert await env.tick() == ZEROS
@@ -295,6 +297,9 @@ async def test_locks_disabled_switch() -> None:
     assert env.lock_row(3).lock_notice is None
     assert env.chat(4) == [LOCKED]
     assert env.lock_row(4).lock_pending is False
+    assert env.chat(5) == []  # the lock is still there: nobody is told it is gone
+    assert env.lock_row(5).lock_notice == "unlock"
+    assert env.flag(5) is True
 
 
 # The state machine.
@@ -926,3 +931,79 @@ async def test_a_consultation_missed_by_planning_but_found_by_the_fresh_read_pre
     assert await env.tick() == ZEROS
 
     assert env.lock_writes == []
+
+
+# Fix round 2.
+
+
+async def test_a_pending_lock_whose_booking_write_never_happened_confirms_nothing_with_locks_off() -> None:
+    env = LockEnv(club_access_locks_enabled=False)
+    env.person(1)  # unpaid, B=F
+    await env.own(1, lock_pending=True, lock_notice="unlock", lock_notice_since=NOW - MINUTE)
+
+    await env.tick()
+
+    assert env.chat() == []
+    assert env.lock_row().lock_pending is True
+    assert env.lock_row().lock_notice == "unlock"
+
+
+async def test_a_pending_lock_that_cannot_be_planned_confirms_nothing() -> None:
+    env = LockEnv()
+    env.person(1)
+    await env.own(1, lock_pending=True, lock_notice="unlock", lock_notice_since=NOW - MINUTE)
+
+    async def broken(**_: Any) -> Any:
+        raise RuntimeError
+
+    env.booking_db.get_organizer_bookings = broken  # type: ignore[method-assign]
+
+    await env.tick()
+
+    assert env.chat() == []
+    assert env.lock_row().lock_pending is True
+
+
+async def test_a_new_lock_drops_an_old_notice_in_its_first_write() -> None:
+    env = LockEnv()
+    env.person(1)
+    await env.add_state(1)
+    await env.state_db.upsert_user(
+        state=replace(env.state_db.user_rows[uid(1)], lock_notice="unlock", lock_notice_since=NOW - MINUTE),
+    )
+    env.fail_lock_write()
+
+    await env.tick()
+
+    row = env.lock_row()
+    assert (row.lock_pending, row.lock_notice, row.lock_notice_since) == (True, None, None)
+
+
+async def test_an_unlock_that_happened_is_announced_once_even_with_locks_off() -> None:
+    for unpaid in (False, True):
+        env = LockEnv(club_access_locks_enabled=False)
+        env.person(1, unpaid=unpaid)  # B=F: the booking write of the unlock went through
+        await env.own(1, lock_notice="unlock", lock_notice_since=NOW - MINUTE)
+
+        await env.tick(NOW)
+        await env.tick(minutes(1))
+
+        assert env.chat() == [UNLOCKED]
+        assert env.lock_row().locked_by_us is False
+        assert env.lock_row().lock_notice is None
+        assert env.lock_writes == []
+
+
+async def test_a_late_unlock_gets_its_full_retry_period() -> None:
+    env = LockEnv()
+    env.person(1, unpaid=False, locked_by_club=True)
+    await env.own(1, lock_notice="unlock", lock_notice_since=NOW - timedelta(hours=30))
+    env.notifications.script_send_to_chat("failed")
+
+    await env.tick(NOW)
+    assert env.lock_row().lock_notice == "unlock"
+    assert env.lock_row().lock_notice_since == NOW
+    await env.tick(minutes(1))
+
+    assert env.chat() == [UNLOCKED, UNLOCKED]
+    assert env.admin_texts() == []

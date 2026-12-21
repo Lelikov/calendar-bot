@@ -189,7 +189,10 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     unlock and unlocks nobody, but finishing work still runs (confirmations, owed messages, their 24 h give-up); to release locks
     enable it (paid psychologists are unlocked) or clear `"lockedByClub"` by hand and the `club_access_user` flag will be
     reconciled. An `unlock` message is never sent while the lock is still ours: if the psychologist is unpaid again before the
-    unlock went through, the stale intent is dropped.
+    unlock went through, the stale intent is dropped; an unlock that did happen (booking flag clear, state not yet reset) is completed and
+    announced once even with locks off. With locks off a pending lock whose booking write never happened stays pending until locks
+    are enabled. A psychologist unlocked while the tick is over the change limit keeps the stale unpaid window in booking until the
+    limit episode clears.
   - Transfers (`club_access_transfers_enabled`, needs windows on): for each psychologist's unpaid or frozen
     consultation (organizer bookings read once per tick in planning) the first decision is warn / keep / wait; a
     warned booking is handed over through the booking system's reassign endpoint from `transfer_not_before` until 24 h
