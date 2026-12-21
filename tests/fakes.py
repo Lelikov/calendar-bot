@@ -1085,6 +1085,7 @@ class FakeBookingReassignClient(IBookingReassignClient):
         self._results: dict[str, list[ReassignAnswer]] = {}
         self._cancels: dict[str, list[ReassignAnswer]] = {}
         self._completes: dict[str, list[ReassignAnswer]] = {}
+        self._complete_default: ReassignOutcomeDTO | None = None
 
     def script_reassign(self, *answers: ReassignAnswer, key: str | None = None) -> None:
         self._check_scripted("reassign", answers)
@@ -1104,10 +1105,19 @@ class FakeBookingReassignClient(IBookingReassignClient):
     def set_complete(self, key: str, *answers: ReassignAnswer) -> None:
         """Script the answers to `complete` for a key; the last one repeats.
 
-        Unscripted, the answer is that of an older booking system: the recorded change with no `completion`.
+        An unscripted call raises AssertionError, unless the environment of the test chose a default with
+        `answer_unscripted_complete`: tests of the completion script every answer they depend on.
         """
         self._check_scripted("complete", answers)
         self._completes[key] = list(answers)
+
+    def answer_unscripted_complete(self, answer: ReassignOutcomeDTO | None) -> None:
+        """Choose what `complete` answers for a key nobody scripted; None (the start state) makes it an AssertionError.
+
+        The club environment of the tests answers like an ordinary fork (the recorded change, no `completion`),
+        so tests that are not about the completion need no script; the completion tests switch it off.
+        """
+        self._complete_default = answer
 
     async def reassign(
         self,
@@ -1154,8 +1164,8 @@ class FakeBookingReassignClient(IBookingReassignClient):
         await asyncio.sleep(0)
         check_attempt_key(attempt_key)
         self.calls.append(ReassignCall(method="complete", arguments={"attempt_key": attempt_key}))
-        if attempt_key not in self._completes:
-            return ReassignOutcomeDTO(outcome="reassigned", to_user_uuid="unscripted", assignment_version=0)
+        if attempt_key not in self._completes and self._complete_default is not None:
+            return self._complete_default
         return self._answer(self._sticky(self._completes, attempt_key, "complete"))
 
     @staticmethod

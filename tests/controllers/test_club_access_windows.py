@@ -14,6 +14,7 @@ from app.dtos import (
     ClubSnapshotDTO,
     ClubUserDTO,
     ClubUserStateDTO,
+    ReassignOutcomeDTO,
 )
 from app.interfaces.club_access import ClubAccessError
 from tests.factories import make_booking, make_settings
@@ -116,6 +117,9 @@ class Env:
         self.cache = FakeCache()
         self.notifications = FakeNotificationController()
         self.reassign = FakeBookingReassignClient()
+        self.reassign.answer_unscripted_complete(
+            ReassignOutcomeDTO(outcome="reassigned", to_user_uuid="unscripted", assignment_version=0),
+        )
         self.meeting = FakeMeetingController()
         self.booking_controller = AsyncMock()
         self.current = NOW

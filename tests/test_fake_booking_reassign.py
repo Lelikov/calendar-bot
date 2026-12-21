@@ -172,3 +172,15 @@ async def test_naive_expected_start_is_a_value_error() -> None:
             attempt_key="k1",
         )
     assert fake.calls == []
+
+
+async def test_an_unscripted_complete_is_an_assertion_error_unless_a_default_is_chosen() -> None:
+    fake = FakeBookingReassignClient()
+
+    with pytest.raises(AssertionError):
+        await fake.complete(attempt_key="k1")
+
+    fake.answer_unscripted_complete(ReassignOutcomeDTO(outcome="reassigned", to_user_uuid="u2", assignment_version=3))
+    assert (await fake.complete(attempt_key="k1")).completion is None
+    fake.set_complete("k2", _outcome("refused"))
+    assert (await fake.complete(attempt_key="k2")).outcome == "refused"

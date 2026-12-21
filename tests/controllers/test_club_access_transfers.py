@@ -2841,7 +2841,11 @@ async def test_manual_change_webhook_that_raises_in_dry_mode_does_not_write_the_
 
 
 async def seed_changed(env: TransferEnv, **overrides: Any) -> str:
-    """Seed a recorded hand-over to psychologist 2 whose booking is held by him already."""
+    """Seed a recorded hand-over to psychologist 2 whose booking is held by him already.
+
+    The tests of the completion script every answer of `complete` themselves: no default for the others.
+    """
+    env.reassign.answer_unscripted_complete(None)
     env.book(owner=2, version=4)
     await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4, **overrides)
     return "b1:seed"
@@ -3015,6 +3019,7 @@ async def test_dry_mode_completes_a_recorded_transfer_and_asks_for_nothing_else(
 
 async def test_a_previous_psychologist_who_blocked_the_bot_does_not_hold_the_transfer(env: TransferEnv) -> None:
     key = await seed_changed(env)
+    env.reassign.set_complete(key, completed("done"))
     bot = AsyncMock()
     bot.send_message.side_effect = TelegramForbiddenError(
         method=SendMessage(chat_id=10, text="x"),
