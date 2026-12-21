@@ -6,7 +6,14 @@ from urllib.parse import quote
 import httpx
 import structlog
 
-from app.dtos import REASSIGN_OUTCOMES, REASSIGN_REASONS, ReassignOutcomeDTO, ReassignOutcomeName
+from app.dtos import (
+    REASSIGN_COMPLETIONS,
+    REASSIGN_OUTCOMES,
+    REASSIGN_REASONS,
+    ReassignCompletion,
+    ReassignOutcomeDTO,
+    ReassignOutcomeName,
+)
 from app.interfaces.club_access import BookingReassignError, IBookingReassignClient
 from app.settings import Settings
 
@@ -20,6 +27,7 @@ ALLOWED_OUTCOMES = {
     "reassign": REASSIGN_OUTCOMES - {"unknown"},
     "result": REASSIGN_OUTCOMES,
     "cancel": CANCEL_OUTCOMES,
+    "complete": CANCEL_OUTCOMES,
 }
 MAX_ATTEMPT_KEY_LENGTH = 200
 
@@ -65,6 +73,9 @@ def _parse_outcome(data: object, *, booking_uid: str | None = None) -> ReassignO
     reason = data.get("reason")
     if reason is not None and (not isinstance(reason, str) or reason not in REASSIGN_REASONS):
         raise _malformed(field="reason", reason="unknown", booking_uid=booking_uid)
+    completion = data.get("completion")
+    if completion is not None and (not isinstance(completion, str) or completion not in REASSIGN_COMPLETIONS):
+        raise _malformed(field="completion", reason="unknown", booking_uid=booking_uid)
     from_user_uuid = _optional_string(data, field="fromUserUuid")
     to_user_uuid = _optional_string(data, field="toUserUuid")
     assignment_version = _optional_int(data, field="assignmentVersion")
@@ -79,6 +90,7 @@ def _parse_outcome(data: object, *, booking_uid: str | None = None) -> ReassignO
             from_user_uuid=from_user_uuid,
             to_user_uuid=to_user_uuid,
             assignment_version=assignment_version,
+            completion=cast("ReassignCompletion | None", completion),
         )
     except ValueError as error:
         raise _fail(
@@ -146,6 +158,13 @@ class BookingReassignClient(IBookingReassignClient):
         outcome = _parse_outcome(await self._request(method="POST", path=f"{REASSIGN_PATH}/{encoded}/cancel"))
         if outcome.outcome not in ALLOWED_OUTCOMES["cancel"]:
             raise _malformed(field="outcome", reason=f"{outcome.outcome} is not an answer to cancel")
+        return outcome
+
+    async def complete(self, *, attempt_key: str) -> ReassignOutcomeDTO:
+        encoded = check_attempt_key(attempt_key)
+        outcome = _parse_outcome(await self._request(method="POST", path=f"{REASSIGN_PATH}/{encoded}/complete"))
+        if outcome.outcome not in ALLOWED_OUTCOMES["complete"]:
+            raise _malformed(field="outcome", reason=f"{outcome.outcome} is not an answer to complete")
         return outcome
 
     async def _request(

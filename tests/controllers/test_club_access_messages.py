@@ -263,3 +263,16 @@ def test_the_limit_alert_names_what_is_paused_and_what_goes_on() -> None:
     assert "Снятие блокировок и очистка периодов неоплаты продолжаются" in text
     assert "тик" not in text
     assert "count=12" in text
+
+
+def test_calendar_sync_failed_alert_is_written_for_the_admins_and_names_the_booking() -> None:
+    text = admin_alert(
+        kind="calendar_sync_failed",
+        booking_uid="b1",
+        attempt_key="b1:k1",
+        start="2027-02-01T12:00:00+00:00",
+    )
+
+    assert "календар" in text
+    assert "приглашение клиента" in text
+    assert "booking_uid=b1" in text

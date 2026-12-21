@@ -498,6 +498,7 @@ class ClubTransferDTO:
     skipped_stale: bool = False
     completed_at: datetime | None = None
     finished_at: datetime | None = None
+    fork_done_at: datetime | None = None  # the booking system finished its own work after the change (or had none)
     last_checked_at: datetime | None = None  # when recovery last looked at the row; never looked at: None
 
 
@@ -512,6 +513,8 @@ class PendingReassignDTO:
 ReassignOutcomeName = Literal["reassigned", "refused", "cancelled", "in_progress", "unknown"]
 REASSIGN_OUTCOMES = frozenset({"reassigned", "refused", "cancelled", "in_progress", "unknown"})
 REASSIGN_FINAL_OUTCOMES = frozenset({"reassigned", "refused", "cancelled"})
+ReassignCompletion = Literal["pending", "done", "superseded", "failed"]
+REASSIGN_COMPLETIONS = frozenset({"pending", "done", "superseded", "failed"})
 REASSIGN_REASONS = frozenset({"no_candidate", "booking_changed", "too_late", "not_permitted", "commercial"})
 
 
@@ -524,10 +527,16 @@ class ReassignOutcomeDTO:
     from_user_uuid: str | None = None
     to_user_uuid: str | None = None
     assignment_version: int | None = None
+    # What the booking system still owes after a recorded change (calendar, mails to the client, workflows);
+    # None: not said (an older booking system, which finishes all of it inside the command).
+    completion: ReassignCompletion | None = None
 
     def __post_init__(self) -> None:
         if self.outcome not in REASSIGN_OUTCOMES:
             msg = "unknown reassign outcome"
+            raise ValueError(msg)
+        if self.completion is not None and self.completion not in REASSIGN_COMPLETIONS:
+            msg = "unknown reassign completion"
             raise ValueError(msg)
         if self.reason is not None and self.reason not in REASSIGN_REASONS:
             msg = "unknown reassign reason"

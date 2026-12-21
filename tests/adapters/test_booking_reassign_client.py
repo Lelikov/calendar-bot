@@ -406,3 +406,51 @@ async def test_the_client_uses_the_fork_timeout_and_not_the_club_one(monkeypatch
     await _reassign(client)
 
     assert seen == [45]
+
+
+def _moved(**overrides: Any) -> dict[str, Any]:
+    return _body(outcome="reassigned", reason=None, toUserUuid="host-2", assignmentVersion=3, **overrides)
+
+
+async def test_complete_posts_to_the_complete_path_and_reads_the_completion() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_moved(completion="pending"))
+
+    outcome = await _client(handler).complete(attempt_key=KEY)
+
+    assert (seen[0].method, seen[0].url.raw_path.decode()) == (
+        "POST",
+        "/api/club-access/reassign/booking-1%3A0123456789abcdef/complete",
+    )
+    assert seen[0].headers["authorization"] == "Bearer svc-secret"
+    assert (outcome.outcome, outcome.completion) == ("reassigned", "pending")
+
+
+@pytest.mark.parametrize("completion", ["pending", "done", "superseded", "failed", None])
+async def test_every_command_answer_carries_the_completion(completion: str | None) -> None:
+    client = _client(_answer(_moved(completion=completion)))
+
+    assert (await client.result(attempt_key=KEY)).completion == completion
+    assert (await client.cancel(attempt_key=KEY)).completion == completion
+    assert (await _reassign(client)).completion == completion
+
+
+async def test_an_answer_without_the_completion_field_is_an_older_booking_system() -> None:
+    outcome = await _client(_answer(_moved())).complete(attempt_key=KEY)
+
+    assert outcome.completion is None
+
+
+@pytest.mark.parametrize("completion", ["finished", 3, True])
+async def test_an_unknown_completion_is_a_malformed_answer(completion: object) -> None:
+    with pytest.raises(BookingReassignError):
+        await _client(_answer(_moved(completion=completion))).complete(attempt_key=KEY)
+
+
+@pytest.mark.parametrize("outcome", ["unknown", "in_progress"])
+async def test_complete_without_a_final_outcome_is_an_error(outcome: str) -> None:
+    with pytest.raises(BookingReassignError):
+        await _client(_answer(_body(outcome=outcome, reason=None))).complete(attempt_key=KEY)

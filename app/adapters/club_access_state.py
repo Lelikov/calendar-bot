@@ -27,7 +27,7 @@ _BOOKING_COLUMNS = """
 _TRANSFER_COLUMNS = """
     attempt_key, booking_uid, from_user_uuid, expected_version, status, reason, to_user_uuid, result_version,
     previous_notified_at, zoom_done_at, new_notified_at, new_emailed_at, skipped_stale, completed_at,
-    created_at, finished_at, last_checked_at
+    created_at, finished_at, fork_done_at, last_checked_at
 """
 
 # One fixed statement per mark: the column name is never built from the caller's input.
@@ -47,6 +47,10 @@ _MARK_TRANSFER_QUERIES: dict[TransferMark, str] = {
     "new_emailed_at": """
         UPDATE club_access_transfer SET new_emailed_at = :now
         WHERE attempt_key = :attempt_key AND new_emailed_at IS NULL
+        """,
+    "fork_done_at": """
+        UPDATE club_access_transfer SET fork_done_at = :now
+        WHERE attempt_key = :attempt_key AND fork_done_at IS NULL
         """,
 }
 
@@ -311,12 +315,14 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 INSERT INTO club_access_transfer (
                     attempt_key, booking_uid, from_user_uuid, expected_version, status, reason, to_user_uuid,
                     result_version, previous_notified_at, zoom_done_at, new_notified_at, new_emailed_at,
-                    skipped_stale, completed_at, created_at, finished_at, last_checked_at
+                    skipped_stale, completed_at, created_at, finished_at, fork_done_at,
+                    last_checked_at
                 )
                 VALUES (
                     :attempt_key, :booking_uid, :from_user_uuid, :expected_version, :status, :reason, :to_user_uuid,
                     :result_version, :previous_notified_at, :zoom_done_at, :new_notified_at, :new_emailed_at,
-                    :skipped_stale, :completed_at, :created_at, :finished_at, :last_checked_at
+                    :skipped_stale, :completed_at, :created_at, :finished_at, :fork_done_at,
+                    :last_checked_at
                 )
                 ON CONFLICT DO NOTHING
                 RETURNING 1 AS inserted
@@ -340,6 +346,7 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 "completed_at": _to_db_or_none(transfer.completed_at),
                 "created_at": _to_db(transfer.created_at),
                 "finished_at": _to_db_or_none(transfer.finished_at),
+                "fork_done_at": _to_db_or_none(transfer.fork_done_at),
                 "last_checked_at": _to_db_or_none(transfer.last_checked_at),
             },
         )
@@ -511,5 +518,6 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
             completed_at=_utc_or_none(row["completed_at"]),
             created_at=_utc(row["created_at"]),
             finished_at=_utc_or_none(row["finished_at"]),
+            fork_done_at=_utc_or_none(row["fork_done_at"]),
             last_checked_at=_utc_or_none(row["last_checked_at"]),
         )

@@ -235,6 +235,7 @@ class AppProvider(Provider):
         db: IBookingDatabaseAdapter,
         meeting_controller: IMeetingController,
         notification_controller: INotificationController,
+        reassign_client: IBookingReassignClient,
         cache: ICacheController,
         settings: Settings,
     ) -> IClubTransferCompleter:
@@ -243,6 +244,7 @@ class AppProvider(Provider):
             booking_db=db,
             meeting_controller=meeting_controller,
             notification_controller=notification_controller,
+            reassign_client=reassign_client,
             cache=cache,
             settings=settings,
         )

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     )
 
 
-TransferMark = Literal["previous_notified_at", "zoom_done_at", "new_notified_at", "new_emailed_at"]
+TransferMark = Literal["previous_notified_at", "zoom_done_at", "new_notified_at", "new_emailed_at", "fork_done_at"]
 FinalTransferStatus = Literal["reassigned", "refused", "cancelled"]
 TRANSFER_FINAL_STATUSES = frozenset(get_args(FinalTransferStatus))
 TRANSFER_MARKS = frozenset(get_args(TransferMark))
@@ -75,6 +75,14 @@ class IBookingReassignClient(Protocol):
 
     async def cancel(self, *, attempt_key: str) -> ReassignOutcomeDTO:
         """Cancel an attempt; the answer is a final outcome, `unknown` or `in_progress` raises BookingReassignError."""
+        ...
+
+    async def complete(self, *, attempt_key: str) -> ReassignOutcomeDTO:
+        """Continue the booking system's own work after a recorded change; never changes the assignment.
+
+        The answer is the stored final outcome with `completion`; `unknown` or `in_progress` raises
+        BookingReassignError.
+        """
         ...
 
 

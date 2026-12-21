@@ -125,6 +125,7 @@ class Env:
             booking_db=self.booking_db,
             meeting_controller=self.meeting,  # type: ignore[arg-type]
             notification_controller=self.notifications,
+            reassign_client=self.reassign,
             cache=self.cache,
             settings=self.settings,
             clock=lambda: self.current,

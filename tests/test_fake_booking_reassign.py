@@ -11,7 +11,7 @@ from tests.fakes import FakeBookingReassignClient
 
 
 START = datetime(2027, 2, 1, 12, tzinfo=UTC)
-METHODS = ["reassign", "result", "cancel"]
+METHODS = ["reassign", "result", "cancel", "complete"]
 
 
 def _outcome(name: str = "reassigned") -> ReassignOutcomeDTO:

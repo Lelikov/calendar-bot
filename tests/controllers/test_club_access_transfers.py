@@ -81,6 +81,10 @@ def refused(reason: str | None) -> ReassignOutcomeDTO:
     return ReassignOutcomeDTO(outcome="refused", reason=reason)
 
 
+def completed(completion: str | None) -> ReassignOutcomeDTO:
+    return replace(moved(), completion=completion)  # type: ignore[arg-type]
+
+
 def outcome(name: str) -> ReassignOutcomeDTO:
     return ReassignOutcomeDTO(outcome=name)  # type: ignore[arg-type]
 
@@ -197,7 +201,12 @@ class TransferEnv(Env):
         return [message.text for message in self.notifications.sent if message.chat_id == ADMIN_CHAT]
 
     def fork_calls(self, method: str | None = None) -> list[Any]:
-        return [call for call in self.reassign.calls if method is None or call.method == method]
+        """Return the calls to the booking system; `complete` is counted only when asked for by name."""
+        return [
+            call
+            for call in self.reassign.calls
+            if call.method == method or (method is None and call.method != "complete")
+        ]
 
     def attempt_keys(self) -> list[str]:
         return [call.arguments["attempt_key"] for call in self.fork_calls("reassign")]
@@ -239,6 +248,7 @@ class TransferEnv(Env):
             booking_db=self.booking_db,
             meeting_controller=self.meeting,
             notification_controller=self.notifications,
+            reassign_client=self.reassign,
             cache=self.cache,
             settings=self.settings,
             clock=lambda: self.current,
@@ -2403,6 +2413,7 @@ class RealParts:
             booking_db=env.booking_db,
             meeting_controller=self.meeting,
             notification_controller=env.notifications,
+            reassign_client=env.reassign,
             cache=env.cache,
             settings=env.settings,
             clock=lambda: env.current,
@@ -2603,15 +2614,19 @@ async def test_dry_mode_finishes_what_is_already_in_flight_and_warns_once_per_ti
         result = await env.tick(NOW + MINUTE)
         again = await env.tick(NOW + 2 * MINUTE)
 
-    assert result["club_transferred"] == 1
+    # Everything of the bot's own is finished; only the booking system's completion waits, dry mode never asks.
+    assert result["club_transferred"] == 0
     assert again["club_transferred"] == 0
     assert [call.method for call in env.fork_calls()] == ["result"]
-    assert env.state_db.transfers["b1:k1"].completed_at is not None
+    assert env.fork_calls("complete") == []
+    stored = env.state_db.transfers["b1:k1"]
+    assert (stored.completed_at, stored.fork_done_at) == (None, None)
+    assert stored.new_notified_at is not None
     assert env.row().closed_reason == "transferred"
     assert parts.organizer_email() == "u2@example.test"
     assert new_organizer_links(env) == ["https://short.test/b1"]
     warnings = [log for log in logs if log["log_level"] == "warning" and "dry" in log["event"].lower()]
-    assert len(warnings) == 1
+    assert len(warnings) == 2  # one per tick: the row stays unfinished in dry mode, waiting for the completion
 
 
 async def test_dry_mode_cancels_a_stuck_attempt_and_processes_a_deferred_reassignment() -> None:
@@ -2824,3 +2839,175 @@ async def test_manual_change_webhook_that_raises_in_dry_mode_does_not_write_the_
     await env.booking_controller.handle_booking(make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED, uid="b1"))
 
     assert await env.state_db.pending_reassigns() == []
+
+
+# The booking system's own work after the change (calendar, mails to the client): `complete`
+
+
+async def seed_changed(env: TransferEnv, **overrides: Any) -> str:
+    """Seed a recorded hand-over to psychologist 2 whose booking is held by him already."""
+    env.book(owner=2, version=4)
+    await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4, **overrides)
+    return "b1:seed"
+
+
+def calendar_alerts(env: TransferEnv) -> list[str]:
+    return [text for text in env.admin_texts() if "приглашение клиента" in text]
+
+
+async def test_a_transfer_waits_for_the_booking_system_while_its_completion_is_pending(env: TransferEnv) -> None:
+    key = await seed_changed(env)
+    env.reassign.set_complete(key, completed("pending"))
+
+    first = await env.tick()
+    second = await env.tick(NOW + MINUTE)
+
+    assert (first["club_transferred"], second["club_transferred"]) == (0, 0)
+    stored = env.state_db.transfers[key]
+    assert (stored.fork_done_at, stored.completed_at) == (None, None)
+    assert len(env.fork_calls("complete")) == 2
+    # The bot's own work is not held back by it.
+    assert (stored.zoom_done_at is not None, stored.new_notified_at is not None, stored.new_emailed_at is not None) == (
+        True,
+        True,
+        True,
+    )
+    env.reassign.set_complete(key, completed("done"))
+
+    third = await env.tick(NOW + 2 * MINUTE)
+
+    assert third["club_transferred"] == 1
+    stored = env.state_db.transfers[key]
+    assert (stored.fork_done_at is not None, stored.completed_at is not None) == (True, True)
+
+
+@pytest.mark.parametrize("completion", ["done", "superseded", None])
+async def test_done_superseded_and_no_answer_at_all_end_the_booking_systems_part(
+    env: TransferEnv,
+    completion: str | None,
+) -> None:
+    key = await seed_changed(env)
+    env.reassign.set_complete(key, completed(completion))
+
+    result = await env.tick()
+
+    assert result["club_transferred"] == 1
+    stored = env.state_db.transfers[key]
+    assert (stored.fork_done_at is not None, stored.completed_at is not None) == (True, True)
+    assert env.admin_texts() == []
+    await env.tick(NOW + MINUTE)
+    assert len(env.fork_calls("complete")) == 1  # once ended, it is not asked again
+
+
+async def test_an_error_of_the_booking_system_leaves_the_part_open_and_is_asked_again(env: TransferEnv) -> None:
+    key = await seed_changed(env)
+    env.reassign.set_complete(key, BookingReassignError("timeout"), completed("done"))
+
+    first = await env.tick()
+    second = await env.tick(NOW + MINUTE)
+
+    assert (first["club_transferred"], second["club_transferred"]) == (0, 1)
+
+
+async def test_a_failed_completion_tells_the_admins_once_and_then_ends_the_part(env: TransferEnv) -> None:
+    key = await seed_changed(env)
+    env.reassign.set_complete(key, completed("failed"))
+
+    first = await env.tick()
+    second = await env.tick(NOW + MINUTE)
+
+    assert first["club_transferred"] == 1
+    assert len(calendar_alerts(env)) == 1
+    assert "календар" in calendar_alerts(env)[0]
+    assert "booking_uid=b1" in calendar_alerts(env)[0]
+    assert env.state_db.transfers[key].fork_done_at is not None
+    assert second["club_transferred"] == 0
+    assert len(env.fork_calls("complete")) == 1
+
+
+async def test_a_failed_completion_whose_alert_is_not_delivered_is_not_marked_until_it_is(env: TransferEnv) -> None:
+    key = await seed_changed(env)
+    env.reassign.set_complete(key, completed("failed"))
+    env.notifications.script_send_to_chat("failed")  # the first send is the alert to the admins
+
+    first = await env.tick()
+
+    assert first["club_transferred"] == 0
+    assert env.state_db.transfers[key].fork_done_at is None
+    assert len(calendar_alerts(env)) == 1  # the attempt that did not get through
+
+    second = await env.tick(NOW + MINUTE)
+
+    assert second["club_transferred"] == 1
+    assert len(calendar_alerts(env)) == 2  # sent again, then marked
+    assert env.state_db.transfers[key].fork_done_at is not None
+
+
+async def test_after_the_start_the_transfer_is_not_closed_before_the_booking_system_is_done(env: TransferEnv) -> None:
+    done_at = {"previous_notified_at": NOW, "zoom_done_at": NOW, "new_notified_at": NOW, "new_emailed_at": NOW}
+    key = await seed_changed(env, **done_at)
+    env.reassign.set_complete(key, completed("pending"))
+    started = hours(50) + MINUTE
+
+    await env.tick(started)
+
+    assert env.state_db.transfers[key].completed_at is None
+    env.reassign.set_complete(key, completed("failed"))
+
+    result = await env.tick(started + MINUTE)
+
+    assert result["club_transferred"] == 1
+    assert env.state_db.transfers[key].completed_at is not None
+    assert len(calendar_alerts(env)) == 1
+
+
+async def test_the_stale_branch_asks_the_booking_system_too(env: TransferEnv) -> None:
+    key = await seed_changed(env)
+    env.person(3, unpaid=False)
+    env.move("b1", to=3, version=5, by=2)  # a manual change after the hand-over: the transfer is stale
+    env.reassign.set_complete(key, completed("pending"))
+
+    await env.tick()
+
+    assert len(env.fork_calls("complete")) == 1
+    assert env.state_db.transfers[key].completed_at is None
+    env.reassign.set_complete(key, completed("superseded"))
+
+    await env.tick(NOW + MINUTE)
+
+    assert env.state_db.transfers[key].completed_at is not None
+
+
+async def test_stuck_completions_do_not_hide_the_rows_behind_them() -> None:
+    env = TransferEnv(club_access_recovery_batch=2)
+    env.person(1)
+    env.person(2, unpaid=False)
+    for number in (1, 2, 3):
+        env.book(f"b{number}", owner=2, version=4)
+        await env.seed_transfer(
+            f"b{number}:k",
+            booking_uid=f"b{number}",
+            status="reassigned",
+            to_user_uuid=uid(2),
+            result_version=4,
+            created_at=NOW + number * MINUTE,
+        )
+        env.reassign.set_complete(f"b{number}:k", completed("done" if number == 3 else "pending"))
+
+    for step in range(3):
+        await env.tick(NOW + (10 + step) * MINUTE)
+
+    assert env.state_db.transfers["b3:k"].completed_at is not None
+    assert env.state_db.transfers["b1:k"].completed_at is None
+
+
+async def test_dry_mode_never_asks_the_booking_system_to_complete() -> None:
+    env = TransferEnv(club_access_dry_run=True)
+    env.person(1)
+    env.person(2, unpaid=False)
+    key = await seed_changed(env)
+
+    await env.tick()
+
+    assert env.fork_calls("complete") == []
+    assert env.state_db.transfers[key].fork_done_at is None

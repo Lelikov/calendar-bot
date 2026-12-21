@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS club_access_transfer
     completed_at         timestamp NULL,      -- all consequences done or skipped
     created_at           timestamp NOT NULL,
     finished_at          timestamp NULL,
+    fork_done_at         timestamp NULL,      -- the booking system finished its own work after the change (or had none)
     last_checked_at      timestamp NULL       -- recovery looked at the row last then; NULL: not yet. Orders the queue
 );
 
@@ -95,5 +96,7 @@ ALTER TABLE club_access_user
 -- Environments that applied an earlier 004 (without last_checked_at) get the column here.
 ALTER TABLE club_access_transfer
     ADD COLUMN IF NOT EXISTS last_checked_at timestamp NULL;
+ALTER TABLE club_access_transfer
+    ADD COLUMN IF NOT EXISTS fork_done_at timestamp NULL;
 ALTER TABLE club_access_pending_reassign
     ADD COLUMN IF NOT EXISTS last_checked_at timestamp NULL;

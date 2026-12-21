@@ -13,19 +13,20 @@ from datetime import UTC, datetime
 import structlog
 
 from app.controllers.club_access_log import log_action
-from app.controllers.club_access_messages import admin_alert, transferred_notice
+from app.controllers.club_access_messages import AlertKind, admin_alert, transferred_notice
 from app.controllers.locks import hold_booking_locks
 from app.controllers.meeting import ACCEPTED_BOOKING_STATUS
 from app.dtos import BookingDTO, ClubTransferDTO, ClubUserDTO
 from app.interfaces import (
     IBookingDatabaseAdapter,
+    IBookingReassignClient,
     ICacheController,
     IClubAccessStateDb,
     IClubTransferCompleter,
     IMeetingController,
     INotificationController,
 )
-from app.interfaces.club_access import TransferMark
+from app.interfaces.club_access import BookingReassignError, TransferMark
 from app.settings import Settings
 
 
@@ -50,6 +51,7 @@ class ClubTransferCompleter(IClubTransferCompleter):
         booking_db: IBookingDatabaseAdapter,
         meeting_controller: IMeetingController,
         notification_controller: INotificationController,
+        reassign_client: IBookingReassignClient,
         cache: ICacheController,
         settings: Settings,
         clock: Callable[[], datetime] = _utc_now,
@@ -58,6 +60,7 @@ class ClubTransferCompleter(IClubTransferCompleter):
         self.booking_db = booking_db
         self.meeting_controller = meeting_controller
         self.notification_controller = notification_controller
+        self.reassign_client = reassign_client
         self.cache = cache
         self.settings = settings
         self.clock = clock
@@ -120,6 +123,8 @@ class ClubTransferCompleter(IClubTransferCompleter):
         booking_uid = booking.uid
         if transfer.result_version is None:
             return False
+        # The booking system's own work (calendar, mails to the client) goes on whatever else is left here.
+        transfer = await self._complete_fork(transfer=transfer, booking=booking)
         # Once the consultation has started (or the booking is cancelled) nobody gains by more retries and Zoom is
         # not touched any more: what is missing is given up, with one alert, so a stuck transfer can never hold the
         # recovery forever. The alert must reach the admins before the transfer is closed.
@@ -172,11 +177,48 @@ class ClubTransferCompleter(IClubTransferCompleter):
         return await self._close_given_up(transfer=transfer)
 
     async def _close_given_up(self, *, transfer: ClubTransferDTO) -> bool:
-        """Mark the notices that are still missing as given up (nothing is sent) and complete the transfer."""
+        """Mark the notices that are still missing as given up (nothing is sent) and complete the transfer.
+
+        Not before the booking system has finished (or given up, with the admins told) its own work.
+        """
+        if transfer.fork_done_at is None:
+            return False
         for field in ("previous_notified_at", "new_notified_at", "new_emailed_at"):
             if getattr(transfer, field) is None:
                 transfer = await self._mark(transfer=transfer, field=field)
         return await self._skip_gone(transfer=transfer)
+
+    async def _complete_fork(self, *, transfer: ClubTransferDTO, booking: BookingDTO) -> ClubTransferDTO:
+        """Ask the booking system to continue its own work after the change; mark it once it is over.
+
+        `done` and `superseded` end it, and so does no answer about it at all (an older booking system did
+        everything inside the command). `pending` and an error leave it for the next tick. `failed` means the
+        booking system gave up: the admins are told once, and the mark follows only after they were told.
+        Dry mode never calls it.
+        """
+        if transfer.fork_done_at is not None or self.settings.club_access_dry_run:
+            return transfer
+        try:
+            answer = await self.reassign_client.complete(attempt_key=transfer.attempt_key)
+        except BookingReassignError as error:
+            logger.warning(
+                f"Completion of the booking system is not available: {type(error).__name__}",
+                booking_uid=booking.uid,
+            )
+            return transfer
+        if answer.outcome != "reassigned":
+            logger.error("Booking system did not answer a completion with the recorded change", booking_uid=booking.uid)
+            return transfer
+        if answer.completion == "pending":
+            return transfer
+        if answer.completion == "failed" and not await self._alert(
+            transfer=transfer,
+            booking_uid=booking.uid,
+            start=booking.start_time,
+            kind="calendar_sync_failed",
+        ):
+            return transfer
+        return await self._mark(transfer=transfer, field="fork_done_at")
 
     async def _stuck(self, *, transfer: ClubTransferDTO, booking: BookingDTO, give_up: bool) -> bool:
         """Handle a transfer that cannot go on (wrong organizer, older booking); closed only after the start."""
@@ -185,16 +227,23 @@ class ClubTransferCompleter(IClubTransferCompleter):
             return False
         return await self._close_given_up(transfer=transfer)
 
-    async def _alert(self, *, transfer: ClubTransferDTO, booking_uid: str, start: datetime | None) -> bool:
-        """Tell the admins once per transfer that it was not completed; True when they were told (now or before)."""
-        key = f"{ALERT_KEY_PREFIX}transfer_incomplete:{transfer.attempt_key}"
+    async def _alert(
+        self,
+        *,
+        transfer: ClubTransferDTO,
+        booking_uid: str,
+        start: datetime | None,
+        kind: AlertKind = "transfer_incomplete",
+    ) -> bool:
+        """Tell the admins once per transfer and kind of alert; True when they were told (now or before)."""
+        key = f"{ALERT_KEY_PREFIX}{kind}:{transfer.attempt_key}"
         try:
             if await self.cache.get(key) is not None:
                 return True
             details = {"booking_uid": booking_uid, "attempt_key": transfer.attempt_key}
             if start is not None:
                 details["start"] = start.isoformat()
-            text = admin_alert(kind="transfer_incomplete", **details)
+            text = admin_alert(kind=kind, **details)
             delivered = False
             for chat_id in self.settings.admin_chat_ids:
                 outcome = await self.notification_controller.send_to_chat(chat_id=chat_id, text=text)
@@ -370,7 +419,7 @@ class ClubTransferCompleter(IClubTransferCompleter):
         return transfer, False
 
     async def _finish(self, *, transfer: ClubTransferDTO) -> bool:
-        if transfer.previous_notified_at is None:
+        if transfer.previous_notified_at is None or transfer.fork_done_at is None:
             return False
         done = transfer.skipped_stale or (
             transfer.zoom_done_at is not None

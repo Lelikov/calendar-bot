@@ -47,6 +47,7 @@ def _transfer_row(**overrides: object) -> dict:
         "completed_at": None,
         "created_at": NAIVE,
         "finished_at": None,
+        "fork_done_at": None,
         "last_checked_at": None,
     }
     row.update(overrides)

@@ -193,7 +193,10 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     or not the psychologist has a Telegram chat (without one the lock still happens and nobody is messaged).
   - Deploy notes. Migration `004_club_access.sql` was extended after it may have been applied somewhere (`last_checked_at` on
     `club_access_transfer` and `club_access_pending_reassign`, the ordering column of recovery): APPLY IT AGAIN, it is safe to
-    repeat (`IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`); without the columns recovery fails to read its rows. The dedupe keys of a
+    repeat (`IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`); without the columns recovery fails to read its rows. The same file also gained
+    `club_access_transfer.fork_done_at` (the booking system's completion mark): apply it again for that too. Deploy the booking
+    system (the `/complete` command and the `completion` field) BEFORE this bot; against an older one the bot treats the missing
+    field as "done". The dedupe keys of a
     manual change of psychologist changed format: `reassign_prev|reassign_new:{version}:{user}` became one key per channel,
     `...:{channel}` (delivered, long) and `...:{channel}:sending` (in flight, 5 minutes). Marks of the old format are not read: a
     message that was sent before the deploy and whose webhook arrives again after it may be sent once more.
@@ -292,7 +295,15 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     the previous psychologist, moves Zoom (`reassign_organizer_locked`), reads the link again (`published_link_locked`)
     and tells the new psychologist per channel; each step is marked after it succeeded, `completed_at` comes last. A
     transfer whose booking moved on (newer assignment version) is skipped as stale after the newer assignment is queued.
-    Depends on neither the booking controller nor the club step. Club instants are truncated to ms (TIMESTAMP(3)); every linked user gets a `club_access_user` row; point checks have a time budget; the lock is prolonged before applying. The service user (`booking_service_user_id`) is never touched.
+    The booking system's own work after the recorded change (calendar, mails to the client, workflows) is asked for
+    first, whatever else is left: `POST {REASSIGN_PATH}/{key}/complete` answers the stored outcome with
+    `completion` = `pending | done | superseded | failed | null`. `done`, `superseded` and a missing field (an older
+    booking system) set `fork_done_at`; `pending` and an error leave it for the next tick (the row takes part in the
+    recovery rotation like any other); `failed` (the booking system gave up) sends ONE `calendar_sync_failed` alert
+    (`club:alert:calendar_sync_failed:<attempt key>`) and sets the mark only after the admins were told. `completed_at`
+    and the give-up of a started consultation require `fork_done_at`. Dry mode never calls `complete`, so a hand-over
+    in flight in dry mode does its own steps but stays unfinished until the mode is live. Depends on neither the
+    booking controller nor the club step. Club instants are truncated to ms (TIMESTAMP(3)); every linked user gets a `club_access_user` row; point checks have a time budget; the lock is prolonged before applying. The service user (`booking_service_user_id`) is never touched.
   - Alert keys: an alert of an episode that ends and may come back uses a 24 h key (`ALERT_EPISODE_TTL_SECONDS`, reset explicitly when the episode ends); an
     alert about one transfer attempt uses a 7 day key (`club_transfer.ALERT_TTL_SECONDS`) because nothing resets it and it must outlive the attempt.
   - Known limits: `club_access_user.state_version` and `updated_at` are written but never read. A consultation that an admin returns to the same

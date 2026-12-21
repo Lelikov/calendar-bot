@@ -1084,6 +1084,7 @@ class FakeBookingReassignClient(IBookingReassignClient):
         self._reassign_by_key: dict[str, list[ReassignAnswer]] = {}
         self._results: dict[str, list[ReassignAnswer]] = {}
         self._cancels: dict[str, list[ReassignAnswer]] = {}
+        self._completes: dict[str, list[ReassignAnswer]] = {}
 
     def script_reassign(self, *answers: ReassignAnswer, key: str | None = None) -> None:
         self._check_scripted("reassign", answers)
@@ -1099,6 +1100,14 @@ class FakeBookingReassignClient(IBookingReassignClient):
     def set_cancel(self, key: str, *answers: ReassignAnswer) -> None:
         self._check_scripted("cancel", answers)
         self._cancels[key] = list(answers)
+
+    def set_complete(self, key: str, *answers: ReassignAnswer) -> None:
+        """Script the answers to `complete` for a key; the last one repeats.
+
+        Unscripted, the answer is that of an older booking system: the recorded change with no `completion`.
+        """
+        self._check_scripted("complete", answers)
+        self._completes[key] = list(answers)
 
     async def reassign(
         self,
@@ -1140,6 +1149,14 @@ class FakeBookingReassignClient(IBookingReassignClient):
         check_attempt_key(attempt_key)
         self.calls.append(ReassignCall(method="cancel", arguments={"attempt_key": attempt_key}))
         return self._answer(self._sticky(self._cancels, attempt_key, "cancel"))
+
+    async def complete(self, *, attempt_key: str) -> ReassignOutcomeDTO:
+        await asyncio.sleep(0)
+        check_attempt_key(attempt_key)
+        self.calls.append(ReassignCall(method="complete", arguments={"attempt_key": attempt_key}))
+        if attempt_key not in self._completes:
+            return ReassignOutcomeDTO(outcome="reassigned", to_user_uuid="unscripted", assignment_version=0)
+        return self._answer(self._sticky(self._completes, attempt_key, "complete"))
 
     @staticmethod
     def _check_scripted(method: str, answers: tuple[ReassignAnswer, ...]) -> None:
