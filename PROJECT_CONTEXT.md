@@ -90,6 +90,10 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - Handles reminder sending with deduplication via notification state cache.
   - Performs booking constraints validation on create and can reject + delete invalid bookings.
   - Coordinates meeting lifecycle (create, reschedule, reassign, cancel) and organizer/client notifications.
+  - Reassignment acts on the organizer read under the booking lock (`reassign_organizer` takes the lock once and
+    re-reads; `reassign_organizer_locked` is the same work for a caller that already holds it; `published_link_locked`
+    says whether the current psychologist has a link). `BookingController.handle_reassigned_for_current` never
+    messages `booking_service_user_id` and sends each message once per `reassign_prev|reassign_new:{version}:{user}`.
 - `BookingConstraintsAnalyzer`
   - Enforces constraints:
     - minimum interval between bookings,

@@ -318,6 +318,14 @@ class MeetingLinksDTO:
     client_url: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class PublishedLinkDTO:
+    """Whether the booking's current psychologist already has a published link: ready, not yet, or never (gone)."""
+
+    state: Literal["ready", "pending", "gone"]
+    url: str | None
+
+
 class ZoomWebhookEventType(StrEnum):
     MEETING_STARTED = "meeting.started"
     MEETING_ENDED = "meeting.ended"

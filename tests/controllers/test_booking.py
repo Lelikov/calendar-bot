@@ -30,13 +30,14 @@ def make_event(trigger_event: TriggerEvent, **payload_overrides: object) -> Book
 
 class Env:
     def __init__(self, booking: BookingDTO) -> None:
+        self.booking = booking
         self.db = AsyncMock()
         self.db.get_booking.return_value = booking
         self.db.get_user_by_id.return_value = make_user(id=7, email="previous@example.test")
         self.meeting = AsyncMock()
         self.meeting.create_meeting.return_value = MeetingLinksDTO("o", "c")
         self.meeting.reschedule_meeting.return_value = MeetingLinksDTO("o", "c")
-        self.meeting.reassign_organizer.return_value = "o"
+        self.meeting.reassign_organizer.return_value = ("o", booking)
         self.notifications = AsyncMock()
         self.state = AsyncMock()
         self.state.was_notified.return_value = False
@@ -52,7 +53,7 @@ class Env:
 
 @pytest.fixture
 def booking() -> BookingDTO:
-    return make_booking(user=make_user())
+    return make_booking(user=make_user(), reassign_by_id=7)
 
 
 @pytest.fixture
@@ -163,7 +164,7 @@ async def test_booking_without_meeting_marks_both_links_pending(env: Env, trigge
 
 
 async def test_reassignment_without_link_marks_organizer_pending(env: Env) -> None:
-    env.meeting.reassign_organizer.return_value = None
+    env.meeting.reassign_organizer.return_value = (None, env.booking)
 
     await env.controller.handle_booking(make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED))
 
@@ -178,3 +179,61 @@ async def test_reminder_without_link_marks_client_pending(env: Env) -> None:
     await env.controller.handle_booking_reminder(0, 0, "booking-uid")
 
     assert pending_link_rooms(env) == ["booking-uid:client"]
+
+
+def notified_keys(env: Env) -> list[str]:
+    return [
+        call.kwargs["key"]
+        for call in env.state.mark_notified.await_args_list
+        if call.kwargs["key"].startswith("reassign_")
+    ]
+
+
+async def test_reassign_dedupe_keys_name_the_version_and_the_user(env: Env) -> None:
+    await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
+
+    assert notified_keys(env) == ["reassign_prev:0:7", "reassign_new:0:1"]
+    rooms = {
+        call.kwargs["room"]
+        for call in env.state.mark_notified.await_args_list
+        if call.kwargs["key"].startswith("reassign_")
+    }
+    assert rooms == {"booking-uid"}
+
+
+async def test_reassign_notification_that_failed_to_send_is_not_marked_and_is_retried(env: Env) -> None:
+    sent: list[TriggerEvent] = []
+
+    async def deliver(**kwargs: object) -> None:
+        if kwargs["trigger_event"] == TriggerEvent.BOOKING_CREATED and not sent:
+            sent.append(TriggerEvent.BOOKING_CREATED)
+            msg = "telegram is down"
+            raise RuntimeError(msg)
+
+    env.notifications.notify_organizer.side_effect = deliver
+    marked: set[str] = set()
+    env.state.was_notified.side_effect = lambda room, key: f"{key}:{room}" in marked
+    env.state.mark_notified.side_effect = lambda room, key, **_: marked.add(f"{key}:{room}")
+
+    with pytest.raises(RuntimeError):
+        await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
+    assert "reassign_new:0:1:booking-uid" not in marked
+    assert "reassign_prev:0:7:booking-uid" in marked
+
+    await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
+
+    triggers = [call.kwargs["trigger_event"] for call in env.notifications.notify_organizer.await_args_list]
+    assert triggers == [TriggerEvent.BOOKING_CANCELLED, TriggerEvent.BOOKING_CREATED, TriggerEvent.BOOKING_CREATED]
+    assert "reassign_new:0:1:booking-uid" in marked
+
+
+async def test_reassign_does_not_tell_the_current_organizer_they_lost_the_booking(env: Env) -> None:
+    same = make_booking(user=make_user(id=1), reassign_by_id=1)
+    env.db.get_booking.return_value = same
+    env.db.get_user_by_id.return_value = make_user(id=1)
+    env.meeting.reassign_organizer.return_value = ("o", same)
+
+    await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
+
+    triggers = [call.kwargs["trigger_event"] for call in env.notifications.notify_organizer.await_args_list]
+    assert triggers == [TriggerEvent.BOOKING_CREATED]

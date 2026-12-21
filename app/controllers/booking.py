@@ -11,7 +11,7 @@ from app.controllers.meet_notification_state import (
     meeting_link_room,
     meeting_link_ttl_seconds,
 )
-from app.dtos import BookingDTO, BookingEventDTO, MeetingLinksDTO, TriggerEvent
+from app.dtos import BookingDTO, BookingEventDTO, MeetingLinksDTO, TriggerEvent, UserDTO
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
 from app.interfaces.meeting import IMeetingController, INotificationStateController
@@ -23,6 +23,8 @@ logger = structlog.get_logger(__name__)
 
 BOOKING_REMINDER_NOTIFICATION_KEY = "booking_reminder_notified"
 BOOKING_REMINDER_TTL_SECONDS = 60 * 60 * 24
+REASSIGN_PREVIOUS_KEY = "reassign_prev"
+REASSIGN_NEW_KEY = "reassign_new"
 
 
 # Prefix that calendar-pay puts into cancellationReason. That field is the only one
@@ -218,26 +220,105 @@ class BookingController:
         await self._process_booking_flow(booking_event=booking_event, is_update_url_data=True)
 
     async def _handle_reassigned(self, booking_event: BookingEventDTO) -> None:
-        booking = await self.db.get_booking(booking_event.payload.uid)
-        if previous_organizer := await self.db.get_user_by_id(user_id=booking.reassign_by_id):
-            await self.notification_controller.notify_organizer(
-                user=previous_organizer,
-                booking=booking,
-                trigger_event=TriggerEvent.BOOKING_CANCELLED,
-                meeting_url=None,
-            )
+        booking_uid = booking_event.payload.uid
+        if await self._handle_club_transfer_reassignment(booking_uid=booking_uid):
+            return
+        await self.handle_reassigned_for_current(booking_uid=booking_uid)
+
+    async def _handle_club_transfer_reassignment(self, *, booking_uid: str) -> bool:  # noqa: ARG002
+        """Stand for the club transfer flow: True when the webhook belongs to a transfer and was fully handled there."""
+        return False
+
+    async def handle_reassigned_for_current(self, *, booking_uid: str) -> None:
+        """Handle the ordinary reassignment: Zoom and the link go to whoever holds the booking under the lock.
+
+        The webhook says only that the booking changed hands. The earlier read tells whom to tell "you no longer hold
+        it"; everything else comes from the booking read under the lock, so a reassignment that lands in between
+        (or a webhook delivered late) cannot make the bot act for a psychologist who no longer has the booking.
+        """
+        booking = await self.db.get_booking(booking_uid)
+        if booking is None:
+            logger.warning("Booking not found while handling reassignment")
+            return
         try:
-            meeting_url = await self.meeting_controller.reassign_organizer(booking=booking)
+            meeting_url, current = await self.meeting_controller.reassign_organizer(booking=booking)
         except Exception:
             logger.exception("Error while reassigning Zoom organizer, notifying without link")
-            meeting_url = None
-        await self.notification_controller.notify_organizer(
-            user=booking.user,
-            booking=booking,
+            meeting_url, current = None, booking
+        if current.user is None:
+            logger.error("Reassigned booking has no organizer, nobody is notified")
+            return
+        if self._is_service_user(current.user.id):
+            logger.info("Booking is held by the service user, nobody is notified")
+            return
+        await self._notify_previous_organizer(
+            previous_id=booking.reassign_by_id,
+            version=booking.assignment_version,
+            current=current,
+        )
+        await self._notify_new_organizer(current=current, meeting_url=meeting_url)
+
+    def _is_service_user(self, user_id: int | None) -> bool:
+        return user_id is not None and user_id == self.settings.booking_service_user_id
+
+    async def _notify_previous_organizer(self, *, previous_id: int | None, version: int, current: BookingDTO) -> None:
+        if previous_id is None or self._is_service_user(previous_id):
+            return
+        if current.user is not None and previous_id == current.user.id:
+            return
+        previous = await self.db.get_user_by_id(user_id=previous_id)
+        if previous is None:
+            return
+        await self._notify_once(
+            booking=current,
+            key=f"{REASSIGN_PREVIOUS_KEY}:{version}:{previous.id}",
+            user=previous,
+            trigger_event=TriggerEvent.BOOKING_CANCELLED,
+            meeting_url=None,
+        )
+
+    async def _notify_new_organizer(self, *, current: BookingDTO, meeting_url: str | None) -> None:
+        if current.user is None:
+            return
+        sent = await self._notify_once(
+            booking=current,
+            key=f"{REASSIGN_NEW_KEY}:{current.assignment_version}:{current.user.id}",
+            user=current.user,
             trigger_event=TriggerEvent.BOOKING_CREATED,
             meeting_url=meeting_url,
         )
-        await self._remember_missing_link(booking=booking, role="organizer", meeting_url=meeting_url)
+        if sent:
+            await self._remember_missing_link(booking=current, role="organizer", meeting_url=meeting_url)
+
+    async def _notify_once(
+        self,
+        *,
+        booking: BookingDTO,
+        key: str,
+        user: UserDTO,
+        trigger_event: TriggerEvent,
+        meeting_url: str | None,
+    ) -> bool:
+        """Send an organizer message unless this key already went out; marked only after the send did not raise.
+
+        The key carries the assignment version and the user, because a database without the version column reports
+        0 for every reassignment and the version alone would swallow the next one.
+        """
+        if await self.notification_state_controller.was_notified(room=booking.uid, key=key):
+            logger.info(f"Reassignment message {key} was already sent")
+            return False
+        await self.notification_controller.notify_organizer(
+            user=user,
+            booking=booking,
+            trigger_event=trigger_event,
+            meeting_url=meeting_url,
+        )
+        await self.notification_state_controller.mark_notified(
+            room=booking.uid,
+            ttl_seconds=meeting_link_ttl_seconds(booking),
+            key=key,
+        )
+        return True
 
     async def _handle_cancelled(self, booking_event: BookingEventDTO) -> None:
         booking = await self.db.get_booking(booking_event.payload.uid)
