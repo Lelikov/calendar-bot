@@ -267,7 +267,7 @@ async def test_locked_psychologist_still_gets_club_messages() -> None:
 
     texts = env.chat()
     assert len(texts) == 1
-    assert "остаётся за вами" in texts[0]
+    assert "остаётся за тобой" in texts[0]
     assert env.flag() is True
 
 

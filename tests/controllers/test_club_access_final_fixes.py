@@ -214,7 +214,7 @@ async def test_a_paused_transfer_still_closes_a_promise_past_its_deadline(paused
     assert env.fork_calls() == []
     assert env.state_db.transfers == {}
     if paused.get("admin_chat_ids") != []:
-        assert len([text for text in env.admin_texts() if "не передана до срока" in text]) == 1
+        assert len([text for text in env.admin_texts() if "Истёк срок передачи" in text]) == 1
 
 
 async def test_a_paused_transfer_makes_no_new_decision() -> None:
@@ -479,7 +479,7 @@ async def open_attempt_then_switch_off(env: TransferEnv) -> datetime:
 
 
 def switch_off_alerts(env: TransferEnv) -> list[str]:
-    return [text for text in env.admin_texts() if "не передана" in text or "остаётся у психолога" in text]
+    return [text for text in env.admin_texts() if "Истёк срок передачи" in text or "остаётся за первоначальным" in text]
 
 
 async def test_switch_off_leaves_a_row_with_an_open_attempt_until_the_fork_answers_reassigned(

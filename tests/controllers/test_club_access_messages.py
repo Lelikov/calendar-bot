@@ -49,14 +49,14 @@ def all_texts(*, name: str = "Anna", time_zone: str = ZONE) -> list[str]:
 
 def test_every_text_has_the_consultation_time_in_the_psychologist_zone() -> None:
     for text in all_texts():
-        assert "10-01-2026, 12:30" in text
+        assert "10 января, 12:30" in text
 
 
 def test_every_text_labels_the_zone_like_the_organizer_texts() -> None:
     for text in all_texts():
         assert "🌍 <b>Часовой пояс:</b> Москва" in text
     for text in all_texts(time_zone="Asia/Novosibirsk"):
-        assert "10-01-2026, 16:30" in text
+        assert "10 января, 16:30" in text
         assert "🌍 <b>Часовой пояс:</b> Новосибирск" in text
 
 
@@ -68,14 +68,14 @@ def test_warnings_name_the_zone_next_to_the_deadline() -> None:
         time_zone="Asia/Novosibirsk",
         booking_host_url=HOST,
     )
-    assert "<b>08-01-2026, 22:45</b> (Новосибирск)" in text
+    assert "<b>8 января, 22:45</b> (Новосибирск)" in text
 
 
 def test_warnings_carry_the_exact_deadline_in_the_same_zone() -> None:
     booking = booking_for()
     common = {"time_zone": ZONE, "booking_host_url": HOST}
-    assert "08-01-2026, 18:45" in warn_transfer_unpaid(booking=booking, pay_before=DEADLINE, **common)
-    assert "08-01-2026, 18:45" in warn_transfer_freeze(booking=booking, leave_before=DEADLINE, **common)
+    assert "8 января, 18:45" in warn_transfer_unpaid(booking=booking, pay_before=DEADLINE, **common)
+    assert "8 января, 18:45" in warn_transfer_freeze(booking=booking, leave_before=DEADLINE, **common)
 
 
 def test_texts_show_no_client_name_or_email_only_the_info_link() -> None:
@@ -113,13 +113,13 @@ def test_keep_notice_mentions_no_handover() -> None:
         text = keep_notice(booking=booking_for(), reason=reason, time_zone=ZONE, booking_host_url=HOST).lower()
         for word in FORBIDDEN_IN_KEEP:
             assert word not in text
-    assert "Подписка на это время не оплачена" in keep_notice(
+    assert "подписка на дату консультации не оплачена" in keep_notice(
         booking=booking_for(),
         reason="unpaid",
         time_zone=ZONE,
         booking_host_url=HOST,
     )
-    assert "приходится на заморозку подписки" in keep_notice(
+    assert "приходится на период фриза" in keep_notice(
         booking=booking_for(),
         reason="freeze",
         time_zone=ZONE,
@@ -134,7 +134,7 @@ def test_transferred_notice_does_not_name_the_new_organizer() -> None:
     assert "Newcomer" not in text
     assert "newcomer@example.test" not in text
     assert "zakhar-newcomer" not in text
-    assert "Эту консультацию проведёт другой психолог, вам проводить её не нужно." in text
+    assert "Твоё участие в этой консультации больше не требуется." in text
 
 
 def test_naive_datetimes_are_rejected() -> None:
@@ -151,17 +151,17 @@ def test_naive_datetimes_are_rejected() -> None:
 @pytest.mark.parametrize("time_zone", ["", "Not/AZone"])
 def test_bad_zone_falls_back_to_utc_and_says_so(time_zone: str) -> None:
     for text in all_texts(time_zone=time_zone):
-        assert "10-01-2026, 09:30" in text
+        assert "10 января, 09:30" in text
         assert "🌍 <b>Часовой пояс:</b> UTC" in text
     unpaid = all_texts(time_zone=time_zone)[0]
-    assert "<b>08-01-2026, 15:45</b> (UTC)" in unpaid
+    assert "<b>8 января, 15:45</b> (UTC)" in unpaid
 
 
 def test_locked_notice_explains_how_it_reopens() -> None:
     unpaid = locked_notice(reason="unpaid")
     freeze = locked_notice(reason="freeze")
-    assert "оплат" in unpaid
-    assert "заморозк" in freeze
+    assert "продлишь подписку" in unpaid
+    assert "фриза завершится" in freeze
     assert unpaid != freeze
 
 
@@ -237,13 +237,13 @@ def test_admin_alert_renders_unknown_reason_as_unknown() -> None:
 
 
 def test_late_alert_wording() -> None:
-    assert "Просрочка обнаружена слишком поздно" in admin_alert(kind="late")
+    assert "обнаружена после истечения срока передачи" in admin_alert(kind="late")
 
 
 def test_the_switch_off_alert_speaks_about_hand_overs_not_about_the_club_step() -> None:
     text = admin_alert(kind="switch_off", booking_uid="b1")
 
-    assert "Передачи консультаций выключены" in text
+    assert "Автоматическая передача консультаций отключена" in text
     assert "незавершённые передачи" in text
     assert "Клубный шаг" not in text
 
@@ -253,13 +253,13 @@ def test_the_limit_alert_names_what_is_paused_and_what_goes_on() -> None:
 
     for paused in (
         "новые блокировки записи",
-        "предупреждения",
-        "передачи консультаций",
-        "обновление периодов без оплаты",
+        "отправка предупреждений",
+        "передача консультаций",
+        "обновление периодов неоплаты",
         "очистка данных отвязанных психологов",
     ):
         assert paused in text
-    assert "Приостановлены" in text
-    assert "Снятие блокировок и очистка периодов без оплаты продолжаются" in text
+    assert "приостановлены" in text
+    assert "Снятие блокировок и очистка периодов неоплаты продолжаются" in text
     assert "тик" not in text
     assert "count=12" in text

@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import pytz
 from structlog.testing import capture_logs
 
 from app.controllers.booking import BookingController
@@ -22,7 +23,6 @@ from app.controllers.meet_notification_state import NotificationStateController
 from app.controllers.meeting import MeetingController, meeting_window
 from app.controllers.meeting_log import MeetingLogController
 from app.controllers.notification import NotificationController
-from app.controllers.notification_format import format_participant_time
 from app.dtos import (
     BookingDTO,
     ClubAccessDTO,
@@ -280,7 +280,8 @@ async def test_warning_goes_once_with_the_promised_time(env: TransferEnv) -> Non
 
     result = await env.tick()
 
-    promised = format_participant_time(time_zone="Europe/Moscow", moment=hours(20))
+    local = hours(20).astimezone(pytz.timezone("Europe/Moscow"))
+    promised = f", {local:%H:%M}</b> (Москва)"
     assert result == {**ZEROS, "club_warned": 1}
     assert len(env.to_chat(1)) == 1
     assert promised in env.to_chat(1)[0]
@@ -334,7 +335,7 @@ async def test_commercial_booking_gets_keep_notice_and_one_admin_alert(env: Tran
     ]
     assert env.row().decision == "keep"
     assert len(env.admin_texts()) == 1
-    assert "не подлежит передаче" in env.admin_texts()[0]
+    assert "не предусмотрена" in env.admin_texts()[0]
     assert env.fork_calls() == []
 
 
@@ -358,10 +359,10 @@ async def test_late_knowledge_after_25h_keeps_without_threat(env: TransferEnv) -
 
     assert len(env.to_chat(1)) == 1
     assert "передадут" not in env.to_chat(1)[0]
-    assert "остаётся за вами" in env.to_chat(1)[0]
+    assert "остаётся за тобой" in env.to_chat(1)[0]
     assert env.row().decision == "keep"
     assert len(env.admin_texts()) == 1
-    assert "слишком поздно" in env.admin_texts()[0]
+    assert "после истечения срока" in env.admin_texts()[0]
     assert env.fork_calls() == []
 
 
@@ -372,7 +373,7 @@ async def test_undelivered_warning_alerts_admins_and_still_transfers(env: Transf
     assert env.row().message_delivered is False
     assert env.row().transfer_not_before == hours(20)
     assert len(env.admin_texts()) == 1
-    assert "не доставлено" in env.admin_texts()[0]
+    assert "не получил предупреждение" in env.admin_texts()[0]
     env.hand_over()
 
     await env.tick(hours(20))
@@ -447,7 +448,7 @@ async def test_transfer_window_opens_at_30h_and_retries_until_24h(env: TransferE
     first = await env.tick(due)
     assert first["club_transferred"] == 0
     assert len(env.admin_texts()) == 1
-    assert "некому взять" in env.admin_texts()[0]
+    assert "Не найден психолог" in env.admin_texts()[0]
     env.hand_over()
 
     second = await env.tick(due + 10 * MINUTE)
@@ -482,7 +483,7 @@ async def test_tick_35_seconds_after_deadline_keeps_booking_and_alerts_once(env:
     assert env.fork_calls() == []
     assert env.row().closed_reason == "deadline_missed"
     assert len(env.admin_texts()) == 1
-    assert "не передана до срока" in env.admin_texts()[0]
+    assert "Истёк срок передачи" in env.admin_texts()[0]
     assert len(env.to_chat(1)) == 2  # the warning, then the notice that the booking stays
 
 
@@ -1200,7 +1201,7 @@ async def test_switch_off_after_warning_keeps_bookings_and_alerts(env: TransferE
     assert env.row().closed_reason == "switch_off"
     assert env.fork_calls() == []
     assert len(env.admin_texts()) == 1
-    assert "выключен" in env.admin_texts()[0]
+    assert "отключена" in env.admin_texts()[0]
     assert env.booking().user_id == 1
 
 
@@ -1362,7 +1363,7 @@ async def test_missing_notices_are_given_up_for_a_cancelled_booking(env: Transfe
     assert env.to_chat(1) == []
     assert env.notifications.new_organizer_calls == []
     assert len(env.admin_texts()) == 1
-    assert "проверьте вручную" in env.admin_texts()[0]
+    assert "Необходимо проверить" in env.admin_texts()[0]
 
 
 async def test_identity_mismatch_alerts_once_retries_before_the_start_and_closes_after_it(env: TransferEnv) -> None:
@@ -1780,7 +1781,7 @@ async def test_pending_row_after_the_start_alerts_once_without_touching_zoom(env
     assert await env.state_db.pending_reassigns() == []
     texts = env.admin_texts()
     assert len(texts) == 1
-    assert "check" in texts[0].lower() or "проверьте вручную" in texts[0]
+    assert "check" in texts[0].lower() or "Необходимо проверить" in texts[0]
     assert "booking_uid=b1" in texts[0]
     assert "start=" in texts[0]
     env.booking_controller.handle_reassigned_for_current.assert_not_awaited()
@@ -1853,7 +1854,7 @@ async def test_gone_booking_gives_one_incomplete_alert_and_completes(env: Transf
     await env.tick(NOW + MINUTE)
 
     assert len(env.admin_texts()) == 1
-    assert "проверьте вручную" in env.admin_texts()[0]
+    assert "Необходимо проверить" in env.admin_texts()[0]
     assert env.state_db.transfers["b1:seed"].completed_at is not None
 
 
