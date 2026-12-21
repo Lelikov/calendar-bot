@@ -516,3 +516,26 @@ async def test_unfinished_transfers_for_booking_are_only_that_bookings_reassigne
     found = await db.unfinished_transfers_for_booking(booking_uid="b1")
 
     assert [t.attempt_key for t in found] == ["k2", "k1"]
+
+
+async def test_recovery_queue_puts_unchecked_rows_first_then_the_longest_unchecked() -> None:
+    db = FakeClubAccessStateDb()
+    for key, created in (("k1", T0), ("k2", T0 + timedelta(minutes=1)), ("k3", T0 + timedelta(minutes=2))):
+        await db.insert_transfer(transfer=_transfer(attempt_key=key, booking_uid=key, created_at=created))
+    await db.touch_transfer_check(attempt_key="k1", now=T1)
+    await db.touch_transfer_check(attempt_key="k2", now=T1 + timedelta(minutes=1))
+
+    assert [row.attempt_key for row in await db.unfinished_transfers()] == ["k3", "k1", "k2"]
+
+
+async def test_a_newer_deferred_version_goes_back_to_the_unchecked_rows() -> None:
+    db = FakeClubAccessStateDb()
+    await db.defer_reassign(booking_uid="b1", assignment_version=1, now=T0)
+    await db.defer_reassign(booking_uid="b2", assignment_version=1, now=T0 + timedelta(minutes=1))
+    await db.touch_pending_reassign(booking_uid="b1", now=T1)
+    assert [row.booking_uid for row in await db.pending_reassigns()] == ["b2", "b1"]
+
+    await db.defer_reassign(booking_uid="b1", assignment_version=2, now=T1)
+    await db.touch_pending_reassign(booking_uid="b2", now=T1)
+
+    assert [row.booking_uid for row in await db.pending_reassigns()] == ["b1", "b2"]

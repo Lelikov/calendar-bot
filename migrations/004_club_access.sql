@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS club_access_transfer
     skipped_stale        boolean   NOT NULL DEFAULT false,  -- Zoom and the new psychologist skipped: stale or cancelled
     completed_at         timestamp NULL,      -- all consequences done or skipped
     created_at           timestamp NOT NULL,
-    finished_at          timestamp NULL
+    finished_at          timestamp NULL,
+    last_checked_at      timestamp NULL       -- recovery looked at the row last then; NULL: not yet. Orders the queue
 );
 
 CREATE INDEX IF NOT EXISTS club_access_transfer_booking_idx
@@ -75,7 +76,8 @@ CREATE TABLE IF NOT EXISTS club_access_pending_reassign
 (
     booking_uid        text PRIMARY KEY,
     assignment_version integer   NOT NULL,
-    created_at         timestamp NOT NULL
+    created_at         timestamp NOT NULL,
+    last_checked_at    timestamp NULL       -- recovery looked at the row last then; NULL: not yet. Orders the queue
 );
 
 -- Environments that applied an earlier 004 (without closed_detail) get the column here.
@@ -89,3 +91,9 @@ ALTER TABLE club_access_user
     ADD COLUMN IF NOT EXISTS lock_notice text NULL CHECK (lock_notice IN ('lock_unpaid', 'lock_freeze', 'unlock'));
 ALTER TABLE club_access_user
     ADD COLUMN IF NOT EXISTS lock_notice_since timestamp NULL;
+
+-- Environments that applied an earlier 004 (without last_checked_at) get the column here.
+ALTER TABLE club_access_transfer
+    ADD COLUMN IF NOT EXISTS last_checked_at timestamp NULL;
+ALTER TABLE club_access_pending_reassign
+    ADD COLUMN IF NOT EXISTS last_checked_at timestamp NULL;

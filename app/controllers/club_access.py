@@ -1666,7 +1666,9 @@ class ClubAccessController(IClubAccessController):
         Dry mode stops new decisions, never the finishing of operations already started: this runs as in live mode,
         and a dry tick that finishes something says so in one warning. With nothing in flight it reads and does
         nothing else. Each group is bounded per tick on its own, so rows that cannot finish never starve the open
-        attempts.
+        attempts. Inside a group the rows come in the order of their last look (never looked at first), and each
+        row is marked as looked at before it is handled: a row that stays unfinished goes to the back of the line, so
+        the rows behind a full batch of stuck ones are reached within a few ticks, also after a restart.
         """
         counts = {"club_transferred": 0}
         batch = self.settings.club_access_recovery_batch
@@ -1683,6 +1685,10 @@ class ClubAccessController(IClubAccessController):
             if not await self._keep_lock():
                 return counts
             warned = warned or self._warn_dry_recovery(mode=mode)
+            await self._safely(
+                booking_uid=transfer.booking_uid,
+                action=self._touch(self.state_db.touch_transfer_check(attempt_key=transfer.attempt_key, now=now)),
+            )
             counts["club_transferred"] += await self._safely(
                 booking_uid=transfer.booking_uid,
                 action=self._recover_one(now=now, transfer=transfer),
@@ -1700,11 +1706,21 @@ class ClubAccessController(IClubAccessController):
             if not await self._keep_lock():
                 return counts
             warned = warned or self._warn_dry_recovery(mode=mode)
+            await self._safely(
+                booking_uid=row.booking_uid,
+                action=self._touch(self.state_db.touch_pending_reassign(booking_uid=row.booking_uid, now=now)),
+            )
             counts["club_transferred"] += await self._safely(
                 booking_uid=row.booking_uid,
                 action=self._recover_pending(row=row),
             )
         return counts
+
+    @staticmethod
+    async def _touch(write: Awaitable[None]) -> int:
+        """Await a last-looked-at write; a failure is logged by the caller's guard and never stops the item."""
+        await write
+        return 0
 
     @staticmethod
     def _warn_dry_recovery(*, mode: WorkMode) -> bool:

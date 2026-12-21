@@ -47,6 +47,7 @@ def _transfer_row(**overrides: object) -> dict:
         "completed_at": None,
         "created_at": NAIVE,
         "finished_at": None,
+        "last_checked_at": None,
     }
     row.update(overrides)
     return row
@@ -251,7 +252,7 @@ async def test_unfinished_transfers_include_reassigned_without_completed_at() ->
 
     query = " ".join(sql.fetch_all_calls[0][0].split())
     assert "status = 'open' OR (status = 'reassigned' AND completed_at IS NULL)" in query
-    assert "ORDER BY created_at" in query
+    assert "ORDER BY last_checked_at NULLS FIRST, created_at, attempt_key" in query
     assert [transfer.attempt_key for transfer in result] == ["k1", "k2"]
     assert result[0].created_at == NOW
 
@@ -421,12 +422,14 @@ async def test_defer_reassign_keeps_the_highest_version() -> None:
 
 
 async def test_pending_reassigns_maps_rows() -> None:
-    sql = FakeSqlExecutor(fetch_all_result=[{"booking_uid": "b1", "assignment_version": 5, "created_at": NAIVE}])
+    sql = FakeSqlExecutor(
+        fetch_all_result=[{"booking_uid": "b1", "assignment_version": 5, "created_at": NAIVE, "last_checked_at": None}],
+    )
 
     result = await ClubAccessStateDatabaseAdapter(sql).pending_reassigns()
 
     assert "FROM club_access_pending_reassign" in sql.fetch_all_calls[0][0]
-    assert "ORDER BY created_at" in sql.fetch_all_calls[0][0]
+    assert "ORDER BY last_checked_at NULLS FIRST, created_at" in sql.fetch_all_calls[0][0]
     assert [(row.booking_uid, row.assignment_version, row.created_at) for row in result] == [("b1", 5, NOW)]
 
 
@@ -534,3 +537,17 @@ async def test_unfinished_transfers_for_booking_reads_one_booking_by_result_vers
     assert "booking_uid = :booking_uid AND status = 'reassigned' AND completed_at IS NULL" in query
     assert "ORDER BY result_version" in query
     assert [transfer.attempt_key for transfer in result] == ["k1"]
+
+
+async def test_touch_transfer_check_and_pending_reassign_write_the_moment_of_the_look() -> None:
+    sql = FakeSqlExecutor()
+    adapter = ClubAccessStateDatabaseAdapter(sql)
+
+    await adapter.touch_transfer_check(attempt_key="k1", now=NOW)
+    await adapter.touch_pending_reassign(booking_uid="b1", now=NOW)
+
+    (first, first_values), (second, second_values) = sql.execute_calls
+    assert "UPDATE club_access_transfer SET last_checked_at = :now" in first
+    assert first_values == {"attempt_key": "k1", "now": NAIVE}
+    assert "UPDATE club_access_pending_reassign SET last_checked_at = :now" in second
+    assert second_values == {"booking_uid": "b1", "now": NAIVE}

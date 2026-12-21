@@ -498,6 +498,7 @@ class ClubTransferDTO:
     skipped_stale: bool = False
     completed_at: datetime | None = None
     finished_at: datetime | None = None
+    last_checked_at: datetime | None = None  # when recovery last looked at the row; never looked at: None
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,6 +506,7 @@ class PendingReassignDTO:
     booking_uid: str
     assignment_version: int
     created_at: datetime
+    last_checked_at: datetime | None = None  # when recovery last looked at the row; never looked at: None
 
 
 ReassignOutcomeName = Literal["reassigned", "refused", "cancelled", "in_progress", "unknown"]

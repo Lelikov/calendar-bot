@@ -189,7 +189,17 @@ class IClubAccessStateDb(Protocol):
         """Upsert keeping the greater version; a lower or equal one changes nothing."""
         ...
 
-    async def pending_reassigns(self) -> list[PendingReassignDTO]: ...
+    async def pending_reassigns(self) -> list[PendingReassignDTO]:
+        """Rows never looked at first, then the longest unchecked; see `touch_pending_reassign`."""
+        ...
+
+    async def touch_transfer_check(self, *, attempt_key: str, now: datetime) -> None:
+        """Record that recovery looked at the transfer, so the rows behind it get their turn."""
+        ...
+
+    async def touch_pending_reassign(self, *, booking_uid: str, now: datetime) -> None:
+        """Record that recovery looked at the deferred row, so the rows behind it get their turn."""
+        ...
 
     async def clear_pending_reassign(self, *, booking_uid: str, processed_version: int) -> None:
         """Delete the row only if processed_version is not lower than the stored one."""

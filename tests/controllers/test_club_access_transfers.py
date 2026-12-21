@@ -1248,7 +1248,89 @@ async def test_recovery_batch_is_bounded_and_oldest_first() -> None:
     asked = [call.arguments["attempt_key"] for call in env.fork_calls("result")]
     assert asked == ["b1:k", "b2:k"]
     await env.tick(NOW + 11 * MINUTE)
-    assert [call.arguments["attempt_key"] for call in env.fork_calls("result")][2:] == ["b1:k", "b2:k"]
+    # The rows asked last time go to the back of the line: the third one is next, then the first again.
+    assert [call.arguments["attempt_key"] for call in env.fork_calls("result")][2:] == ["b3:k", "b1:k"]
+
+
+async def test_open_attempts_that_cannot_be_read_do_not_hide_the_next_one() -> None:
+    env = TransferEnv(club_access_recovery_batch=2)
+    env.person(1)
+    for number in (1, 2, 3):
+        env.book(f"b{number}")
+        await env.seed_transfer(f"b{number}:k", booking_uid=f"b{number}", created_at=NOW + number * MINUTE)
+    env.reassign.set_result("b1:k", BookingReassignError("timeout"))
+    env.reassign.set_result("b2:k", BookingReassignError("timeout"))
+    env.reassign.set_result("b3:k", outcome("cancelled"))
+
+    for step in range(3):
+        await env.tick(NOW + (10 + step) * MINUTE)
+
+    assert env.state_db.transfers["b3:k"].status == "cancelled"
+    assert env.state_db.transfers["b1:k"].status == "open"
+    assert env.state_db.transfers["b2:k"].status == "open"
+
+
+async def test_stuck_open_attempts_are_asked_again_in_turn() -> None:
+    env = TransferEnv(club_access_recovery_batch=2)
+    env.person(1)
+    for number in (1, 2, 3):
+        env.book(f"b{number}", start=NOW + timedelta(hours=1))
+        await env.seed_transfer(f"b{number}:k", booking_uid=f"b{number}", created_at=NOW + number * MINUTE)
+        env.reassign.set_result(f"b{number}:k", BookingReassignError("timeout"))
+
+    for step in range(3):
+        await env.tick(NOW + (10 + step) * MINUTE)
+
+    asked = [call.arguments["attempt_key"] for call in env.fork_calls("result")]
+    assert set(asked) == {"b1:k", "b2:k", "b3:k"}
+    assert [asked.count(key) for key in ("b1:k", "b2:k", "b3:k")] == [3, 2, 1]  # in turn, nothing is forgotten
+
+
+async def test_unfinished_hand_overs_that_stay_unfinished_do_not_hide_the_next_one() -> None:
+    env = TransferEnv(club_access_recovery_batch=2)
+    env.person(1)
+    env.person(2, unpaid=False)
+    for number in (1, 2, 3):
+        env.book(f"p{number}", owner=2, version=1, start=hours(5))
+        await env.seed_transfer(
+            f"p{number}:k",
+            booking_uid=f"p{number}",
+            status="reassigned",
+            to_user_uuid=uid(2),
+            result_version=4,
+            created_at=NOW + number * MINUTE,
+        )
+    seen: list[str] = []
+
+    async def lost_webhook(*, attempt_key: str) -> bool:
+        seen.append(attempt_key)
+        if attempt_key != "p3:k":
+            return False
+        await env.state_db.complete_transfer(attempt_key=attempt_key, now=NOW)
+        return True
+
+    env.completer.complete_transfer = lost_webhook  # type: ignore[method-assign]
+
+    for step in range(3):
+        await env.tick(NOW + (10 + step) * MINUTE)
+
+    assert "p3:k" in seen
+    assert env.state_db.transfers["p3:k"].completed_at is not None
+
+
+async def test_deferred_reassignments_that_stay_deferred_do_not_hide_the_next_one() -> None:
+    env = TransferEnv(club_access_recovery_batch=2)
+    env.person(1)
+    env.person(2, unpaid=False)
+    for number in (1, 2, 3):
+        env.book(f"d{number}", owner=2, version=5, start=hours(5))
+        await env.state_db.defer_reassign(booking_uid=f"d{number}", assignment_version=5, now=NOW + number * MINUTE)
+    env.booking_controller.handle_reassigned_for_current.side_effect = lambda *, booking_uid: booking_uid == "d3"
+
+    for step in range(3):
+        await env.tick(NOW + (10 + step) * MINUTE)
+
+    assert sorted(env.state_db.pending) == ["d1", "d2"]
 
 
 async def test_keep_lock_is_called_between_recovery_items(env: TransferEnv) -> None:

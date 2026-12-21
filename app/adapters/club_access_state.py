@@ -27,7 +27,7 @@ _BOOKING_COLUMNS = """
 _TRANSFER_COLUMNS = """
     attempt_key, booking_uid, from_user_uuid, expected_version, status, reason, to_user_uuid, result_version,
     previous_notified_at, zoom_done_at, new_notified_at, new_emailed_at, skipped_stale, completed_at,
-    created_at, finished_at
+    created_at, finished_at, last_checked_at
 """
 
 # One fixed statement per mark: the column name is never built from the caller's input.
@@ -282,7 +282,7 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
         query = f"""
                 SELECT {_TRANSFER_COLUMNS} FROM club_access_transfer
                 WHERE status = 'open' OR (status = 'reassigned' AND completed_at IS NULL)
-                ORDER BY created_at, attempt_key
+                ORDER BY last_checked_at NULLS FIRST, created_at, attempt_key
                 """  # noqa: S608
         rows = await self.sql.fetch_all(query, {})
         return [self._to_transfer(row) for row in rows]
@@ -311,12 +311,12 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 INSERT INTO club_access_transfer (
                     attempt_key, booking_uid, from_user_uuid, expected_version, status, reason, to_user_uuid,
                     result_version, previous_notified_at, zoom_done_at, new_notified_at, new_emailed_at,
-                    skipped_stale, completed_at, created_at, finished_at
+                    skipped_stale, completed_at, created_at, finished_at, last_checked_at
                 )
                 VALUES (
                     :attempt_key, :booking_uid, :from_user_uuid, :expected_version, :status, :reason, :to_user_uuid,
                     :result_version, :previous_notified_at, :zoom_done_at, :new_notified_at, :new_emailed_at,
-                    :skipped_stale, :completed_at, :created_at, :finished_at
+                    :skipped_stale, :completed_at, :created_at, :finished_at, :last_checked_at
                 )
                 ON CONFLICT DO NOTHING
                 RETURNING 1 AS inserted
@@ -340,6 +340,7 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 "completed_at": _to_db_or_none(transfer.completed_at),
                 "created_at": _to_db(transfer.created_at),
                 "finished_at": _to_db_or_none(transfer.finished_at),
+                "last_checked_at": _to_db_or_none(transfer.last_checked_at),
             },
         )
         if row is None:
@@ -429,7 +430,8 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 VALUES (:booking_uid, :assignment_version, :now)
                 ON CONFLICT (booking_uid) DO UPDATE
                 SET assignment_version = EXCLUDED.assignment_version,
-                    created_at         = EXCLUDED.created_at
+                    created_at         = EXCLUDED.created_at,
+                    last_checked_at    = NULL
                 WHERE EXCLUDED.assignment_version > club_access_pending_reassign.assignment_version
                 """
         await self.sql.execute(
@@ -439,8 +441,8 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
 
     async def pending_reassigns(self) -> list[PendingReassignDTO]:
         query = """
-                SELECT booking_uid, assignment_version, created_at FROM club_access_pending_reassign
-                ORDER BY created_at, booking_uid
+                SELECT booking_uid, assignment_version, created_at, last_checked_at FROM club_access_pending_reassign
+                ORDER BY last_checked_at NULLS FIRST, created_at, booking_uid
                 """
         rows = await self.sql.fetch_all(query, {})
         return [
@@ -448,9 +450,18 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 booking_uid=row["booking_uid"],
                 assignment_version=row["assignment_version"],
                 created_at=_utc(row["created_at"]),
+                last_checked_at=_utc_or_none(row["last_checked_at"]),
             )
             for row in rows
         ]
+
+    async def touch_transfer_check(self, *, attempt_key: str, now: datetime) -> None:
+        query = "UPDATE club_access_transfer SET last_checked_at = :now WHERE attempt_key = :attempt_key"
+        await self.sql.execute(query, {"attempt_key": attempt_key, "now": _to_db(now)})
+
+    async def touch_pending_reassign(self, *, booking_uid: str, now: datetime) -> None:
+        query = "UPDATE club_access_pending_reassign SET last_checked_at = :now WHERE booking_uid = :booking_uid"
+        await self.sql.execute(query, {"booking_uid": booking_uid, "now": _to_db(now)})
 
     async def clear_pending_reassign(self, *, booking_uid: str, processed_version: int) -> None:
         query = """
@@ -500,4 +511,5 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
             completed_at=_utc_or_none(row["completed_at"]),
             created_at=_utc(row["created_at"]),
             finished_at=_utc_or_none(row["finished_at"]),
+            last_checked_at=_utc_or_none(row["last_checked_at"]),
         )

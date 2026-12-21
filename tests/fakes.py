@@ -625,6 +625,11 @@ def _require_aware(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _checked_first(moment: datetime | None) -> tuple[bool, datetime]:
+    """Sort key of `ORDER BY last_checked_at NULLS FIRST`: rows never looked at first, then the longest unchecked."""
+    return (moment is not None, moment or datetime.min.replace(tzinfo=UTC))
+
+
 def _utc_fields(dto: _Dto) -> _Dto:
     """Validate and convert every datetime field of a DTO, so reads give back what the database would."""
     changes = {
@@ -912,7 +917,7 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
             for row in self.transfers.values()
             if row.status == "open" or (row.status == "reassigned" and row.completed_at is None)
         ]
-        return sorted(rows, key=lambda row: (row.created_at, row.attempt_key))
+        return sorted(rows, key=lambda row: (*_checked_first(row.last_checked_at), row.created_at, row.attempt_key))
 
     async def unfinished_transfers_for_booking(self, *, booking_uid: str) -> list[ClubTransferDTO]:
         await asyncio.sleep(0)
@@ -1019,7 +1024,24 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
 
     async def pending_reassigns(self) -> list[PendingReassignDTO]:
         await asyncio.sleep(0)
-        return sorted(self.pending.values(), key=lambda row: (row.created_at, row.booking_uid))
+        return sorted(
+            self.pending.values(),
+            key=lambda row: (*_checked_first(row.last_checked_at), row.created_at, row.booking_uid),
+        )
+
+    async def touch_transfer_check(self, *, attempt_key: str, now: datetime) -> None:
+        await asyncio.sleep(0)
+        moment = _require_aware(now)
+        row = self.transfers.get(attempt_key)
+        if row is not None:
+            self.transfers[attempt_key] = replace(row, last_checked_at=moment)
+
+    async def touch_pending_reassign(self, *, booking_uid: str, now: datetime) -> None:
+        await asyncio.sleep(0)
+        moment = _require_aware(now)
+        row = self.pending.get(booking_uid)
+        if row is not None:
+            self.pending[booking_uid] = replace(row, last_checked_at=moment)
 
     async def clear_pending_reassign(self, *, booking_uid: str, processed_version: int) -> None:
         await asyncio.sleep(0)
