@@ -480,6 +480,27 @@ async def test_exception_in_club_state_defers_and_nobody_is_notified() -> None:
     assert env.fork_calls() == []
 
 
+async def test_dry_mode_does_not_defer_an_ordinary_change_when_the_club_read_fails() -> None:
+    env, parts = await webhook_env(club_access_dry_run=True)
+    await hand_over_by_hand(env)
+    env.state_db.open_transfer_for_booking = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+
+    await webhook(parts)
+
+    assert await pending(env) == []
+    assert ordinary(parts) == [(1, TriggerEvent.BOOKING_CANCELLED, None), (3, TriggerEvent.BOOKING_CREATED, LINK)]
+
+
+async def test_dry_mode_still_defers_a_known_hand_over_of_the_bot_when_the_fork_read_fails() -> None:
+    env, parts = await webhook_env(club_access_dry_run=True)
+    await open_attempt(env)
+    env.reassign.result = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+
+    await webhook(parts)
+
+    assert await pending(env) == [4]
+
+
 async def test_failing_fork_client_with_an_open_attempt_defers() -> None:
     env, parts = await webhook_env()
     await open_attempt(env)

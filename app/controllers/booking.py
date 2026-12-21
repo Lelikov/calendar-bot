@@ -418,7 +418,9 @@ class BookingController:
     async def _after_club_failure(self, *, progress: _ClubWebhookProgress) -> bool:
         """Answer a failed club branch: defer when possible; the ordinary path only when no hand-over is known."""
         booking = progress.booking
-        if booking is not None and booking.assignment_version is not None:
+        # Dry mode writes nothing of its own: only a hand-over of the bot, already known, is queued for the tick.
+        may_defer = progress.bot_handover or not self.settings.club_access_dry_run
+        if may_defer and booking is not None and booking.assignment_version is not None:
             try:
                 await self._defer(booking=booking)
             except Exception as error:  # noqa: BLE001
