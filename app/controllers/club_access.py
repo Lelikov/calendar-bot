@@ -20,6 +20,7 @@ from uuid import uuid4
 import structlog
 
 from app.controllers.club_access_alerts import ClubAlertDelivery
+from app.controllers.club_access_log import log_action
 from app.controllers.club_access_messages import (
     AlertKind,
     admin_alert,
@@ -899,6 +900,9 @@ class ClubAccessController(IClubAccessController):
                 logger.error(f"Club windows of booking user {uuid} were not written: {type(error).__name__}")  # noqa: TRY400
                 incomplete = True
                 continue
+            access = write.access
+            cleared = access.unpaid_from is None and access.freeze_starts_at is None and access.freeze_ends_at is None
+            log_action("clear_windows" if cleared else "write_windows", booking_user_uuid=uuid)
             written += 1
         return written, incomplete
 
@@ -935,6 +939,7 @@ class ClubAccessController(IClubAccessController):
                     now=now,
                 )
             await self.state_db.delete_user(booking_user_uuid=uuid)
+            log_action("cleanup_unlinked", booking_user_uuid=uuid)
         except Exception as error:  # noqa: BLE001
             logger.error(f"Cleanup of unlinked booking user {uuid} stopped: {type(error).__name__}")  # noqa: TRY400
         return unlocked
@@ -1183,6 +1188,12 @@ class ClubAccessController(IClubAccessController):
             stored = await self.state_db.insert_booking_state(state=state)
         if not stored:
             return 0
+        log_action(
+            "warning_sent" if note.kind == "warn" else "keep_notice_sent",
+            booking_user_uuid=user.uuid,
+            booking_uid=booking.uid,
+            outcome=outcome,
+        )
         return int(note.kind == "warn")
 
     async def _attempt(self, *, mode: WorkMode, note: PlannedTransfer) -> int:
@@ -1224,6 +1235,7 @@ class ClubAccessController(IClubAccessController):
         except ClubTransferConflictError:
             logger.info("Another transfer attempt is in flight, nothing is sent", booking_uid=booking.uid)
             return 0
+        log_action("transfer_attempt_started", booking_user_uuid=user.uuid, booking_uid=booking.uid)
         try:
             outcome = await self.reassign_client.reassign(
                 booking_uid=booking.uid,
@@ -1328,6 +1340,14 @@ class ClubAccessController(IClubAccessController):
                 )
                 return 0
             status, reason = stored.status, stored.reason
+        else:
+            log_action(
+                "transfer_attempt_outcome",
+                booking_user_uuid=transfer.from_user_uuid,
+                booking_uid=transfer.booking_uid,
+                outcome=status,
+                reason=reason,
+            )
         return await self._after_final(now=now, transfer=transfer, status=status, reason=reason, start=start)
 
     async def _after_final(
@@ -1608,6 +1628,7 @@ class ClubAccessController(IClubAccessController):
         )
         await self.state_db.upsert_user(state=state)
         await self.booking_db.set_locked_by_club(user_id=user.id, value=True)
+        log_action("lock", booking_user_uuid=user.uuid)
         await self._confirm_lock(user=user, state=state, access=access, now=fresh)
         return 1
 
@@ -1650,6 +1671,7 @@ class ClubAccessController(IClubAccessController):
             await self.state_db.upsert_user(state=state)
         if item.booking_write:
             await self.booking_db.set_locked_by_club(user_id=user.id, value=False)
+        action = "unlock" if item.booking_write else "reconcile_lock"
         state = replace(
             state,
             locked_by_us=False,
@@ -1660,6 +1682,7 @@ class ClubAccessController(IClubAccessController):
             updated_at=now,
         )
         await self.state_db.upsert_user(state=state)
+        log_action(action, booking_user_uuid=user.uuid)
         if announce:
             await self._send_lock_notice(user=user, state=state, now=now)
         return int(item.booking_write)

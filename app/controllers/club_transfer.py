@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 
 import structlog
 
+from app.controllers.club_access_log import log_action
 from app.controllers.club_access_messages import admin_alert, transferred_notice
 from app.controllers.locks import hold_booking_locks
 from app.controllers.meeting import ACCEPTED_BOOKING_STATUS
@@ -87,6 +88,7 @@ class ClubTransferCompleter(IClubTransferCompleter):
             now=now,
             detail=detail,
         )
+        log_action("close_row", booking_user_uuid=user_uuid.lower(), booking_uid=booking_uid, reason=reason)
         # A closed row ends the booking's alert episodes.
         for kind in BOOKING_ALERT_KINDS:
             await self.cache.delete(f"{ALERT_KEY_PREFIX}{kind}:{booking_uid}")
