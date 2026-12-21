@@ -89,6 +89,7 @@ class Env:
             "club_access_dry_run": False,
             "club_access_windows_enabled": True,
             "admin_chat_ids": [ADMIN_CHAT],
+            "booking_service_user_id": 900,
         }
         values.update(settings)
         self.settings = make_settings(**values)

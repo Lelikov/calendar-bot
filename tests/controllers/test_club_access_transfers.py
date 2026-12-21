@@ -85,7 +85,11 @@ class TransferEnv(Env):
     """The club Env with transfers on, psychologists as people, bookings and a fork that moves the booking."""
 
     def __init__(self, **settings: Any) -> None:
-        values: dict[str, Any] = {"club_access_transfers_enabled": True, "club_access_max_changes_per_tick": 50}
+        values: dict[str, Any] = {
+            "club_access_transfers_enabled": True,
+            "club_access_max_changes_per_tick": 50,
+            "booking_service_user_id": 900,
+        }
         values.update(settings)
         super().__init__(**values)
         self.accesses: dict[int, ClubAccessDTO] = {}
@@ -1448,7 +1452,7 @@ async def test_reassigned_rows_before_their_start_come_before_rows_past_it() -> 
     assert len(seen) == 2  # the batch bound stays
 
 
-async def test_recovery_reads_the_starts_of_the_oldest_rows_in_one_query() -> None:
+async def test_recovery_reads_the_starts_of_all_unfinished_rows_in_one_query() -> None:
     env = TransferEnv(club_access_recovery_batch=2)
     env.person(1)
     env.person(2, unpaid=False)
@@ -1465,7 +1469,65 @@ async def test_recovery_reads_the_starts_of_the_oldest_rows_in_one_query() -> No
 
     await env.tick()
 
-    assert env.booking_db.get_booking_starts_calls == [[f"p{number:02d}" for number in range(10)]]  # 5 x the batch
+    assert env.booking_db.get_booking_starts_calls == [[f"p{number:02d}" for number in range(12)]]
+
+
+async def test_150_stuck_rows_past_their_start_do_not_hide_a_newer_upcoming_row() -> None:
+    env = TransferEnv(club_access_recovery_batch=2)
+    env.person(1)
+    env.person(2, unpaid=False)
+    for number in range(150):
+        env.book(f"p{number:03d}", owner=2, version=1, start=NOW - timedelta(hours=1))
+        await env.seed_transfer(
+            f"p{number:03d}:k",
+            booking_uid=f"p{number:03d}",
+            status="reassigned",
+            to_user_uuid=uid(2),
+            result_version=4,
+            created_at=NOW - timedelta(minutes=500 - number),
+        )
+    env.book("a", owner=2, version=1, start=hours(5))
+    await env.seed_transfer("a:k", booking_uid="a", status="reassigned", to_user_uuid=uid(2), result_version=4)
+    seen: list[str] = []
+    original = env.completer.complete_transfer
+
+    async def recorded(*, attempt_key: str) -> bool:
+        seen.append(attempt_key)
+        return await original(attempt_key=attempt_key)
+
+    env.completer.complete_transfer = recorded  # type: ignore[method-assign]
+
+    await env.tick()
+
+    assert seen[0] == "a:k"
+    assert len(seen) == 2  # the processing batch bound stays
+    assert len(env.booking_db.get_booking_starts_calls) == 1
+
+
+async def test_transfers_without_the_service_user_are_paused_and_the_error_is_logged_once() -> None:
+    env = TransferEnv(booking_service_user_id=None)
+    env.person(1)
+    env.person(2, unpaid=False)
+    env.book()
+
+    with capture_logs() as logs:
+        await env.tick()
+
+    assert env.fork_calls("reassign") == []
+    assert env.to_chat(1) == []
+    errors = [log for log in logs if log["log_level"] == "error" and "service user" in log["event"]]
+    assert len(errors) == 1
+
+
+async def test_transfers_without_the_service_user_in_dry_mode_are_not_an_error() -> None:
+    env = TransferEnv(booking_service_user_id=None, club_access_dry_run=True)
+    env.person(1)
+    env.book()
+
+    with capture_logs() as logs:
+        await env.tick()
+
+    assert not any("service user" in log["event"] for log in logs)
 
 
 async def test_transfers_without_admin_chats_are_paused_and_the_error_is_logged_once() -> None:

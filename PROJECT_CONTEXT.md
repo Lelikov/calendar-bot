@@ -179,8 +179,8 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     failed): open attempts are asked for `result` (unknown or running > `club_access_attempt_stale_minutes` ->
     `cancel`), reassigned ones without `completed_at` are completed, deferred reassignments (`club_access_pending_reassign`)
     go to the completer or to `IBookingController.handle_reassigned_for_current`; at most `club_access_recovery_batch`
-    of each per tick (reassigned rows whose consultation is still ahead go before rows past their start; at most 5 x the batch of the oldest rows are examined, their starts come from one `get_booking_starts` query). In live mode transfers
-    with an empty `admin_chat_ids` are a configuration error: paused like "transfers on, windows off", one error log per tick. Alerts of a booking are one per booking and kind (`club:alert:<kind>:<uid>`, reset when its row closes).
+    of each per tick (reassigned rows whose consultation is still ahead go before rows past their start; the starts of all unfinished reassigned rows come from one `get_booking_starts` query, only the processing is bounded by the batch). In live mode transfers
+    with an empty `admin_chat_ids` or without `booking_service_user_id` are a configuration error: paused like "transfers on, windows off", one error log per tick. Alerts of a booking are one per booking and kind (`club:alert:<kind>:<uid>`, reset when its row closes).
   - `ClubTransferCompleter` (`controllers/club_transfer.py`, `IClubTransferCompleter`; also `ClubAccessController.complete_transfer`):
     the only acquirer of the booking lock on the hand-over path; under it re-reads the transfer and the booking, tells
     the previous psychologist, moves Zoom (`reassign_organizer_locked`), reads the link again (`published_link_locked`)

@@ -62,8 +62,6 @@ CLUB_RESULT_KEYS = ("club_windows", "club_warned", "club_transferred", "club_loc
 
 LOCK_KEY = "club:access_step"
 LOCK_TTL_SECONDS = 120
-# Reassigned rows examined per tick, in multiples of the recovery batch: their starts come from one query.
-EXAMINED_PER_BATCH = 5
 LAST_FRESH_SNAPSHOT_KEY = "club:last_fresh_snapshot"
 FIRST_RUN_KEY = "club:first_run"
 # One alert per episode; the key is also reset explicitly when the episode ends, the TTL only bounds a lost reset.
@@ -256,6 +254,12 @@ class ClubAccessController(IClubAccessController):
         if mode == "live" and not self.settings.admin_chat_ids:
             logger.error(
                 "Club access configuration error: transfers are enabled without admin chats, transfers are paused",
+            )
+            return False
+        if mode == "live" and self.settings.booking_service_user_id is None:
+            logger.error(
+                "Club access configuration error: transfers are enabled without a booking service user, "
+                "transfers are paused",
             )
             return False
         return True
@@ -1269,10 +1273,8 @@ class ClubAccessController(IClubAccessController):
             logger.error(f"Unfinished transfers were not read: {type(error).__name__}")  # noqa: TRY400
             unfinished = []
         attempts = [item for item in unfinished if item.status == "open"][:batch]
-        reassigned = await self._upcoming_first(
-            now=now,
-            rows=[item for item in unfinished if item.status != "open"][: batch * EXAMINED_PER_BATCH],
-        )
+        # The starts of every unfinished row come from one query, so rows past their start cannot hide the others.
+        reassigned = await self._upcoming_first(now=now, rows=[item for item in unfinished if item.status != "open"])
         for transfer in (*attempts, *reassigned[:batch]):
             if not await self._keep_lock():
                 return counts
@@ -1307,7 +1309,7 @@ class ClubAccessController(IClubAccessController):
     async def _upcoming_first(self, *, now: datetime, rows: list[ClubTransferDTO]) -> list[ClubTransferDTO]:
         """Rows before their consultation go first, so rows past the start (waiting on an alert) cannot starve them.
 
-        The transfer row holds no start, so the starts of all examined rows come from one query; a booking that is
+        The transfer row holds no start, so the starts of all given rows come from one query; a booking that is
         missing or cannot be read counts as past, its row needs the give-up path anyway. Order inside each group
         stays as stored.
         """
