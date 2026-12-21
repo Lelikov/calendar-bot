@@ -389,3 +389,20 @@ async def test_failures_of_reassign_name_the_booking_but_not_the_token(capsys: p
     output = capsys.readouterr()
     assert "booking-1" in output.out + output.err
     assert "svc-secret" not in output.out + output.err
+
+
+async def test_the_client_uses_the_fork_timeout_and_not_the_club_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    real = httpx.AsyncClient
+
+    class Spy(real):  # type: ignore[misc, valid-type]
+        def __init__(self, **kwargs: Any) -> None:
+            seen.append(kwargs["timeout"])
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", Spy)
+    client = _client(_answer(_body()), booking_service_timeout_seconds=45, club_access_timeout_seconds=2)
+
+    await _reassign(client)
+
+    assert seen == [45]

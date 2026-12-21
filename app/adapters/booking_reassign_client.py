@@ -164,7 +164,7 @@ class BookingReassignClient(IBookingReassignClient):
             raise _fail("Booking service URL or token is not set", booking_uid=booking_uid)
         try:
             async with httpx.AsyncClient(
-                timeout=self.settings.club_access_timeout_seconds,
+                timeout=self.settings.booking_service_timeout_seconds,
                 transport=self.transport,
             ) as client:
                 response = await client.request(

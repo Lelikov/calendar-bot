@@ -483,7 +483,7 @@ async def test_tick_35_seconds_after_deadline_keeps_booking_and_alerts_once(env:
     assert env.row().closed_reason == "deadline_missed"
     assert len(env.admin_texts()) == 1
     assert "не передана до срока" in env.admin_texts()[0]
-    assert len(env.to_chat(1)) == 1
+    assert len(env.to_chat(1)) == 2  # the warning, then the notice that the booking stays
 
 
 async def test_point_check_paid_against_an_unpaid_snapshot_skips_the_booking_and_keeps_the_row(
@@ -1603,12 +1603,12 @@ async def test_a_closing_alert_is_owed_after_the_closing_tick(env: TransferEnv) 
 
     await env.tick(late)
     assert env.row().closed_reason == "deadline_missed"
-    assert env.row().admin_alerts == ()
+    assert env.row().admin_alerts == ("keep_notice",)  # only the message to the psychologist got through
     await env.tick(late + MINUTE)
     await env.tick(late + 2 * MINUTE)
 
     assert len(env.admin_texts()) == 2
-    assert env.row().admin_alerts == ("deadline_missed",)
+    assert env.row().admin_alerts == ("keep_notice", "deadline_missed")
 
 
 async def test_owed_alerts_of_existing_rows_are_delivered_in_dry_mode() -> None:
@@ -1696,7 +1696,7 @@ async def test_switch_off_then_switched_on_again_warns_again(env: TransferEnv) -
     result = await env.tick(NOW + 2 * MINUTE)
 
     assert result["club_warned"] == 1
-    assert len(env.to_chat(1)) == 2
+    assert len(env.to_chat(1)) == 3  # the warning, the notice that the booking stays, the new warning
     assert (env.row().closed_at, env.row().admin_alerts) == (None, ())
 
 
@@ -1711,7 +1711,7 @@ async def test_unlinked_then_relinked_user_is_decided_afresh(env: TransferEnv) -
     assert env.row().closed_at is None
 
 
-@pytest.mark.parametrize("reason", ["transferred", "commercial", "not_permitted", "deadline_missed"])
+@pytest.mark.parametrize("reason", ["transferred", "commercial", "not_permitted", "deadline_missed", "booking_gone"])
 async def test_other_closings_are_final(env: TransferEnv, reason: str) -> None:
     env.book()
     await env.tick()

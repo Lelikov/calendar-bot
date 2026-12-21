@@ -38,7 +38,7 @@ from app.controllers.club_access_rules import (
     unpaid_now,
     unpaid_reason,
 )
-from app.controllers.club_transfer import ALERT_KEY_PREFIX
+from app.controllers.club_transfer import ALERT_KEY_PREFIX, ALERT_TTL_SECONDS
 from app.dtos import (
     BookingDTO,
     ClubAccessDTO,
@@ -74,7 +74,9 @@ LOCK_KEY = "club:access_step"
 LOCK_TTL_SECONDS = 120
 LAST_FRESH_SNAPSHOT_KEY = "club:last_fresh_snapshot"
 FIRST_RUN_KEY = "club:first_run"
-# One alert per episode; the key is also reset explicitly when the episode ends, the TTL only bounds a lost reset.
+# An alert of an episode that ends and may come back (stale snapshot, limit, one booking's "no candidate"): the key is
+# reset explicitly when the episode ends, the TTL only bounds a lost reset, so a day is enough. An alert about one
+# transfer attempt (`club_transfer.ALERT_TTL_SECONDS`, a week) has no end to reset it, so it must outlive the attempt.
 ALERT_EPISODE_TTL_SECONDS = 24 * 60 * 60
 # A message about a lock that does not get through is retried this long, then the admins are told once.
 LOCK_NOTICE_GIVE_UP = timedelta(hours=24)
@@ -85,6 +87,8 @@ UNLINKED_REASON = "unlinked"
 # A booking row closed for one of these reasons is a decision that no longer holds: when the consultation is unpaid
 # again it is decided afresh. The other closing reasons are final.
 REOPEN_REASONS = ("paid", "switch_off", "unlinked")
+# The consultation is over, cancelled or no longer with the psychologist: the row is closed silently and for good.
+BOOKING_GONE_REASON = "booking_gone"
 
 Mode = Literal["off", "dry", "live"]
 # The modes a tick that works has: `off` never gets past the first line of `run`.
@@ -146,7 +150,8 @@ class ClubPlan:
     existing `club_access_user` rows plus the new ones of `new_state_rows` (as they are after applying).
     `new_state_rows` is bookkeeping: created before a user's window write, not counted toward the limit.
     `transfers` holds only the attempts to hand a booking over (counted toward the limit); `transfer_notes` holds the
-    other transfer decisions (warnings, keep notices, closures), which are not counted.
+    other transfer decisions (warnings, keep notices, closures), which are not counted. `gone_rows` are open rows
+    whose consultation is over, cancelled or with another psychologist: closed silently, not counted.
     `due_total` counts every due hand-over of the tick before the per-tick cap and feeds the hand-over breaker.
     `locks` holds the new locks (counted toward the limit); `unlocks` holds the unlocks and the state-only
     reconciliations (not counted: they are the safe direction, and a renewal day must not keep paid psychologists
@@ -161,6 +166,7 @@ class ClubPlan:
     cleanups: list[ClubUserStateDTO] = field(default_factory=list)
     transfers: list[PlannedTransfer] = field(default_factory=list)
     transfer_notes: list[PlannedTransfer] = field(default_factory=list)
+    gone_rows: list[ClubBookingStateDTO] = field(default_factory=list)
     due_total: int = 0
     locks: list[PlannedLock] = field(default_factory=list)
     unlocks: list[PlannedLock] = field(default_factory=list)
@@ -245,6 +251,8 @@ class ClubAccessController(IClubAccessController):
         self._recovered: set[str] = set()
         # Organizer bookings read in this tick's planning, so a psychologist's bookings are read once.
         self._organizer_bookings_read: dict[tuple[int, datetime], list[BookingDTO]] = {}
+        # Open booking rows read in this tick's planning, by lower-case booking user uuid.
+        self._open_rows_read: dict[str, list[ClubBookingStateDTO]] = {}
 
     async def run(self, *, now: datetime) -> dict[str, int]:
         counts = dict.fromkeys(CLUB_RESULT_KEYS, 0)
@@ -293,7 +301,19 @@ class ClubAccessController(IClubAccessController):
                 "transfers are paused",
             )
             return False
+        if mode == "live" and not self._fork_configured():
+            logger.error(
+                "Club access configuration error: transfers are enabled without a booking service URL or token, "
+                "transfers are paused",
+            )
+            return False
         return True
+
+    def _fork_configured(self) -> bool:
+        """Apply the fork client's own test: a blank address, or a token that cannot go into a header, is unset."""
+        secret = self.settings.booking_service_token
+        token = secret.get_secret_value().strip() if secret is not None else ""
+        return bool(self.settings.booking_service_url.strip()) and bool(token) and token.isascii()
 
     async def _acquire_lock(self) -> str | None:
         try:
@@ -331,6 +351,7 @@ class ClubAccessController(IClubAccessController):
     async def _tick(self, *, mode: WorkMode, now: datetime, counts: dict[str, int]) -> None:
         self._recovered.clear()
         self._organizer_bookings_read.clear()
+        self._open_rows_read.clear()
         try:
             await self._tick_steps(mode=mode, now=now, counts=counts)
         except Exception:
@@ -346,14 +367,23 @@ class ClubAccessController(IClubAccessController):
             logger.error(f"Club access alerts of booking rows failed: {type(error).__name__}")  # noqa: TRY400
 
     async def _tick_steps(self, *, mode: WorkMode, now: datetime, counts: dict[str, int]) -> None:
+        transfers_on = self.settings.club_access_transfers_enabled
         transfers_enabled = self._transfers_enabled(mode=mode)
+        # On but paused by a configuration error: no new decision, no attempt, but what was promised is still closed.
+        paused = transfers_on and not transfers_enabled
         snapshot = await self._read_snapshot(mode=mode, now=now)
         # Commands already sent must be brought to an end even when the club is silent.
         self._add(counts, await self._recover_transfers(mode=mode, now=now))
         if snapshot is None:
             return
 
-        plan = await self._plan(mode=mode, now=now, snapshot=snapshot, transfers_enabled=transfers_enabled)
+        plan = await self._plan(
+            mode=mode,
+            now=now,
+            snapshot=snapshot,
+            transfers_enabled=transfers_enabled,
+            closure_only=paused,
+        )
         limit = self.settings.club_access_max_changes_per_tick
         if plan.change_count > limit:
             await self._alert_once(
@@ -387,7 +417,9 @@ class ClubAccessController(IClubAccessController):
                     windows_incomplete=windows_incomplete,
                 ),
             )
-        if not self.settings.club_access_transfers_enabled:
+        elif paused:
+            self._add(counts, await self._close_while_paused(mode=mode, now=now, plan=plan))
+        if not transfers_on:
             self._add(counts, await self._handle_switch_off(mode=mode, now=now, plan=plan))
         if self.settings.club_access_locks_enabled:
             self._add(counts, await self._apply_locks(mode=mode, now=now, plan=plan))
@@ -474,6 +506,7 @@ class ClubAccessController(IClubAccessController):
         now: datetime,
         snapshot: ClubSnapshotDTO,
         transfers_enabled: bool,
+        closure_only: bool = False,
     ) -> ClubPlan:
         service_user_id = self.settings.booking_service_user_id
         state_rows = {row.booking_user_uuid.lower(): row for row in await self.state_db.users()}
@@ -523,8 +556,12 @@ class ClubAccessController(IClubAccessController):
         transfers: list[PlannedTransfer] = []
         due_total = 0
         transfer_notes: list[PlannedTransfer] = []
-        if transfers_enabled:
-            planned = await self._plan_transfers(mode=mode, now=now, items=items, users=users, state_rows=all_rows)
+        gone_rows: list[ClubBookingStateDTO] = []
+        if transfers_enabled or closure_only:
+            planned = await self._plan_transfers(mode=mode, now=now, items=items, users=users)
+            if closure_only:
+                planned = [item for item in planned if item.kind == "late"]
+            gone_rows = await self._plan_gone_rows(now=now, items=items, users=users)
             # Only an attempt to hand a booking over is a change that counts toward the limit.
             due = sorted((item for item in planned if item.kind == "due"), key=lambda item: item.booking.start_time)
             # The earliest consultations first; the rest is planned again on the next tick.
@@ -534,7 +571,7 @@ class ClubAccessController(IClubAccessController):
         locks: list[PlannedLock] = []
         unlocks: list[PlannedLock] = []
         if self.settings.club_access_locks_enabled:
-            planned_locks = await self._plan_locks(mode=mode, now=now, items=items, users=users, state_rows=all_rows)
+            planned_locks = await self._plan_locks(now=now, items=items, users=users, state_rows=all_rows)
             unlocks = [item for item in planned_locks if item.kind == "unlock"]
             locks = [item for item in planned_locks if item.kind == "lock"]
             if locks and not self._locks_allowed(mode=mode):
@@ -548,6 +585,7 @@ class ClubAccessController(IClubAccessController):
             cleanups=cleanups,
             transfers=transfers,
             transfer_notes=transfer_notes,
+            gone_rows=gone_rows,
             due_total=due_total,
             locks=locks,
             unlocks=unlocks,
@@ -617,14 +655,12 @@ class ClubAccessController(IClubAccessController):
         now: datetime,
         items: dict[str, ClubAccessDTO],
         users: dict[str, ClubUserDTO],
-        state_rows: dict[str, ClubUserStateDTO],
     ) -> list[PlannedTransfer]:
         """Every transfer decision this tick could act on; reads only, called only when transfers are on.
 
         The organizer bookings of a psychologist are read once, here. Without the fork's migration (no assignment
         version) nothing is planned at all: no warning, no attempt, no closure, and one error line per tick.
         """
-        del state_rows
         timings = self._timings()
         planned: list[PlannedTransfer] = []
         missing_version = False
@@ -652,6 +688,42 @@ class ClubAccessController(IClubAccessController):
             return []
         return planned
 
+    async def _plan_gone_rows(
+        self,
+        *,
+        now: datetime,
+        items: dict[str, ClubAccessDTO],
+        users: dict[str, ClubUserDTO],
+    ) -> list[ClubBookingStateDTO]:
+        """Open rows whose consultation is not among the psychologist's accepted, unfinished ones any more.
+
+        The read holds only those, so any other open row is over, cancelled or with someone else. A psychologist
+        whose bookings carry no assignment version is skipped (the fork's migration is missing, nothing is decided).
+        """
+        gone: list[ClubBookingStateDTO] = []
+        for key in sorted(items):
+            user = users[key]
+            try:
+                rows = await self._open_rows(user=user)
+                if not rows:
+                    continue
+                bookings = await self._organizer_bookings(user=user, now=now)
+            except Exception as error:  # noqa: BLE001
+                logger.error(f"Open rows of booking user {user.uuid} were not checked: {type(error).__name__}")  # noqa: TRY400
+                continue
+            if any(booking.assignment_version is None for booking in bookings):
+                continue
+            present = {booking.uid for booking in bookings}
+            gone.extend(row for row in rows if row.booking_uid not in present)
+        return gone
+
+    async def _open_rows(self, *, user: ClubUserDTO) -> list[ClubBookingStateDTO]:
+        """Read the open booking rows of a psychologist once per tick."""
+        key = user.uuid.lower()
+        if key not in self._open_rows_read:
+            self._open_rows_read[key] = await self.state_db.open_booking_states(booking_user_uuid=key)
+        return self._open_rows_read[key]
+
     async def _plan_user_transfers(
         self,
         *,
@@ -661,7 +733,7 @@ class ClubAccessController(IClubAccessController):
         user: ClubUserDTO,
     ) -> tuple[list[PlannedTransfer], bool]:
         has_window = access.unpaid_from is not None or access.freeze_starts_at is not None
-        if not has_window and not await self.state_db.open_booking_states(booking_user_uuid=user.uuid.lower()):
+        if not has_window and not await self._open_rows(user=user):
             return [], False
         bookings = await self._organizer_bookings(user=user, now=now)
         stored = await self.state_db.booking_states(booking_uids=[booking.uid for booking in bookings])
@@ -800,7 +872,6 @@ class ClubAccessController(IClubAccessController):
     async def _plan_locks(
         self,
         *,
-        mode: WorkMode,
         now: datetime,
         items: dict[str, ClubAccessDTO],
         users: dict[str, ClubUserDTO],
@@ -811,7 +882,6 @@ class ClubAccessController(IClubAccessController):
         Only a psychologist who has lost access now can need a lock, and only then are their bookings read.
         A lock that is not ours (set by hand, or by an earlier crash before our state write) is never touched.
         """
-        del mode
         planned: list[PlannedLock] = []
         for key in sorted(items):
             user = users[key]
@@ -946,7 +1016,15 @@ class ClubAccessController(IClubAccessController):
 
     # Alerts: one per episode.
 
-    async def _alert_once(self, *, mode: WorkMode, kind: AlertKind, episode_key: str, **details: str) -> bool:
+    async def _alert_once(
+        self,
+        *,
+        mode: WorkMode,
+        kind: AlertKind,
+        episode_key: str,
+        ttl_seconds: int = ALERT_EPISODE_TTL_SECONDS,
+        **details: str,
+    ) -> bool:
         """Send the alert to the admins unless this episode has had one; a failed delivery is retried next tick.
 
         Returns True when the admins have been told (now or earlier in the episode).
@@ -966,7 +1044,7 @@ class ClubAccessController(IClubAccessController):
             if not delivered:
                 logger.warning(f"Club access alert {kind} was not delivered, it is retried on the next tick")
                 return False
-            await self.cache.set(key, "1", ttl_seconds=ALERT_EPISODE_TTL_SECONDS)
+            await self.cache.set(key, "1", ttl_seconds=ttl_seconds)
         except Exception as error:  # noqa: BLE001
             logger.error(f"Club access alert {kind} failed: {type(error).__name__}")  # noqa: TRY400
             return False
@@ -1058,16 +1136,9 @@ class ClubAccessController(IClubAccessController):
     ) -> dict[str, int]:
         """Step 7, transfers on: closures, then first decisions, then attempts (only if the windows are complete)."""
         counts = {"club_warned": 0, "club_transferred": 0}
-        closures = [note for note in plan.transfer_notes if note.kind in ("paid", "late")]
         decisions = [note for note in plan.transfer_notes if note.kind in ("warn", "keep")]
-        if closures:
-            if not await self._keep_lock():
-                return counts
-            for note in closures:
-                await self._safely(
-                    booking_uid=note.booking.uid,
-                    action=self._close_promised(mode=mode, now=now, note=note),
-                )
+        if not await self._apply_closures(mode=mode, now=now, plan=plan):
+            return counts
         if decisions:
             if not await self._keep_lock():
                 return counts
@@ -1085,6 +1156,52 @@ class ClubAccessController(IClubAccessController):
             return counts
         counts["club_transferred"] += await self._run_attempts(mode=mode, notes=plan.transfers)
         return counts
+
+    async def _apply_closures(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> bool:
+        """Close the promises that were kept or missed and the rows whose booking is gone; False: the lock is lost."""
+        closures = [note for note in plan.transfer_notes if note.kind in ("paid", "late")]
+        if not closures and not plan.gone_rows:
+            return True
+        if not await self._keep_lock():
+            return False
+        for note in closures:
+            await self._safely(
+                booking_uid=note.booking.uid,
+                action=self._close_promised(mode=mode, now=now, note=note),
+            )
+        for row in plan.gone_rows:
+            await self._safely(
+                booking_uid=row.booking_uid,
+                booking_user_uuid=row.booking_user_uuid,
+                action=self._close_gone(mode=mode, now=now, row=row),
+            )
+        return True
+
+    async def _close_while_paused(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> dict[str, int]:
+        """Transfers are on but paused by a configuration error: no decision and no attempt, the closures still run."""
+        await self._apply_closures(mode=mode, now=now, plan=plan)
+        return {"club_warned": 0, "club_transferred": 0}
+
+    async def _close_gone(self, *, mode: WorkMode, now: datetime, row: ClubBookingStateDTO) -> int:
+        """Close, silently and for good, an open row whose consultation is over, cancelled or with someone else.
+
+        A hand-over of the booking that is not finished yet keeps the row: recovery closes it as `transferred`.
+        """
+        uid = row.booking_uid
+        if mode == "dry":
+            logger.info(f"Club access dry run: close_booking_state {BOOKING_GONE_REASON} of booking {uid}")
+            return 0
+        if await self.state_db.open_transfer_for_booking(booking_uid=uid) is not None:
+            return 0
+        if await self.state_db.unfinished_transfers_for_booking(booking_uid=uid):
+            return 0
+        await self._close_booking_row(
+            booking_uid=uid,
+            user_uuid=row.booking_user_uuid,
+            reason=BOOKING_GONE_REASON,
+            now=now,
+        )
+        return 0
 
     async def _transfers_within_limit(self, *, mode: WorkMode, plan: ClubPlan) -> bool:
         """Breaker for hand-overs: more due attempts than the change limit pause all of them for this tick."""
@@ -1421,6 +1538,10 @@ class ClubAccessController(IClubAccessController):
                 booking_uid=transfer.booking_uid,
                 action=self._recover_one(now=now, transfer=transfer),
             )
+            await self._safely(
+                booking_uid=transfer.booking_uid,
+                action=self._alert_if_unanswered(transfer=transfer),
+            )
         try:
             pending = (await self.state_db.pending_reassigns())[:batch]
         except Exception as error:  # noqa: BLE001
@@ -1499,6 +1620,37 @@ class ClubAccessController(IClubAccessController):
             return 0
         return await self._settle(now=now, transfer=transfer, outcome=answer, command=False)
 
+    async def _alert_if_unanswered(self, *, transfer: ClubTransferDTO) -> int:
+        """Tell the admins, once per attempt, that a hand-over is still unresolved past its deadline.
+
+        Unresolved: the attempt is still open (the fork does not answer, or only with errors), or the fork said
+        `reassigned` without naming the new psychologist. The attempt stays as it is and recovery goes on asking;
+        the deadline is the one planning uses (`start - deadline`), judged on a fresh clock.
+        """
+        current = await self.state_db.transfer_by_key(attempt_key=transfer.attempt_key)
+        if current is None or current.completed_at is not None:
+            return 0
+        no_target = current.status == "reassigned" and (current.to_user_uuid is None or current.result_version is None)
+        if current.status != "open" and not no_target:
+            return 0
+        starts = await self.booking_db.get_booking_starts(booking_uids=[current.booking_uid])
+        known = starts.get(current.booking_uid)
+        if known is None:
+            return 0
+        start = known[0]
+        if self.clock() < start - timedelta(hours=self.settings.club_access_transfer_deadline_hours):
+            return 0
+        await self._alert_once(
+            mode="live",
+            kind="transfer_incomplete",
+            episode_key=f"transfer_incomplete:{current.attempt_key}",
+            ttl_seconds=ALERT_TTL_SECONDS,
+            booking_uid=current.booking_uid,
+            attempt_key=current.attempt_key,
+            start=start.isoformat(),
+        )
+        return 0
+
     async def _recover_pending(self, *, row: PendingReassignDTO) -> int:
         """Handle a change of psychologist that was deferred because the club step was busy with the booking.
 
@@ -1551,10 +1703,19 @@ class ClubAccessController(IClubAccessController):
                 continue
             try:
                 rows = await self.state_db.open_booking_states(booking_user_uuid=plan.state_rows[key].booking_user_uuid)
+                present = await self._present_bookings(now=now, plan=plan, key=key) if rows else None
             except Exception as error:  # noqa: BLE001
                 logger.error(f"Open booking rows of {key} were not read: {type(error).__name__}")  # noqa: TRY400
                 continue
             for row in rows:
+                if present is not None and row.booking_uid not in present:
+                    # Over, cancelled or with someone else: nothing to alert about, the row is just done.
+                    await self._safely(
+                        booking_uid=row.booking_uid,
+                        booking_user_uuid=row.booking_user_uuid,
+                        action=self._close_gone(mode=mode, now=now, row=row),
+                    )
+                    continue
                 if row.decision != "transfer":
                     continue
                 await self._safely(
@@ -1562,6 +1723,13 @@ class ClubAccessController(IClubAccessController):
                     action=self._switch_off_one(mode=mode, now=now, row=row),
                 )
         return {"club_warned": 0, "club_transferred": 0}
+
+    async def _present_bookings(self, *, now: datetime, plan: ClubPlan, key: str) -> set[str] | None:
+        """Uids of the psychologist's accepted consultations that are not over; None when the user is not read."""
+        user = plan.users.get(key)
+        if user is None:
+            return None
+        return {booking.uid for booking in await self._organizer_bookings(user=user, now=now)}
 
     async def _switch_off_one(self, *, mode: WorkMode, now: datetime, row: ClubBookingStateDTO) -> int:
         if mode == "dry":

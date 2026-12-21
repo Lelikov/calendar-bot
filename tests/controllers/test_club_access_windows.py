@@ -105,6 +105,8 @@ class Env:
             "club_access_windows_enabled": True,
             "admin_chat_ids": [ADMIN_CHAT],
             "booking_service_user_id": 900,
+            "booking_service_url": "https://booking.test",
+            "booking_service_token": "svc-secret",
         }
         values.update(settings)
         self.settings = make_settings(**values)
@@ -791,6 +793,15 @@ async def test_transfers_switched_off_with_promised_transfers_runs_switch_off_ha
         ),
     )
     await env.add_open_booking(1, "b2")  # a keep row stays as it is
+    for booking_uid in ("b1", "b2"):  # both consultations are still the psychologist's
+        env.booking_db.bookings.append(
+            make_booking(
+                uid=booking_uid,
+                user_id=1,
+                start_time=NOW + timedelta(hours=40),
+                end_time=NOW + timedelta(hours=41),
+            ),
+        )
     env.snapshot(make_access(1))
 
     await env.run()
@@ -799,8 +810,10 @@ async def test_transfers_switched_off_with_promised_transfers_runs_switch_off_ha
     promised = env.state_db.booking_rows[("b1", uid(1))]
     assert (promised.closed_reason, promised.closed_at) == ("switch_off", NOW)
     assert env.state_db.booking_rows[("b2", uid(1))].closed_at is None
-    assert len(env.alerts()) == 1
-    assert "b1" in env.alerts()[0]
+    admin_texts = [message.text for message in env.notifications.sent if message.chat_id == ADMIN_CHAT]
+    assert len(admin_texts) == 1
+    assert "b1" in admin_texts[0]
+    assert len(env.alerts()) == 2  # and the psychologist was told the consultation stays
     assert env.reassign.calls == []
 
 
@@ -1093,13 +1106,14 @@ async def test_planning_seams_are_pure_and_get_the_normalised_inputs() -> None:
 
     await env.run()
 
+    assert set(plan_transfers.await_args.kwargs) == {"mode", "now", "items", "users"}
+    assert set(plan_locks.await_args.kwargs) == {"now", "items", "users", "state_rows"}
+    assert plan_transfers.await_args.kwargs["mode"] == "live"
+    assert list(plan_locks.await_args.kwargs["state_rows"]) == [uid(1)]
     for mock in (plan_transfers, plan_locks):
         kwargs = mock.await_args.kwargs
-        assert set(kwargs) == {"mode", "now", "items", "users", "state_rows"}
-        assert kwargs["mode"] == "live"
         assert kwargs["items"][uid(1)].unpaid_from == MILLI
         assert list(kwargs["users"]) == [uid(1)]
-        assert list(kwargs["state_rows"]) == [uid(1)]
         assert env.window_writes == [1]
 
 

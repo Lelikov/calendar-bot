@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     booking_service_user_id: int | None = None
     booking_service_url: str = ""
     booking_service_token: SecretStr | None = None
+    # Timeout of one call to the booking system's reassign endpoint: it looks for a candidate and moves the booking, so
+    # it needs more than the club's quick read (`club_access_timeout_seconds`).
+    booking_service_timeout_seconds: float = Field(default=30, ge=1, le=120)
 
     @property
     def zoom_repair_created_since(self) -> datetime:
