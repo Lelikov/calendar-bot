@@ -161,6 +161,25 @@ async def test_get_unlocked_booking_users_filters_on_locked_flag() -> None:
     assert user.locked is False
 
 
+async def test_get_unlocked_user_contacts_selects_only_id_uuid_email_and_name() -> None:
+    sql = FakeSqlExecutor(
+        fetch_all_result=[{"id": 7, "uuid": _Uuid(), "email": "jane@example.test", "name": "Jane"}],
+    )
+
+    [user] = await BookingDatabaseAdapter(sql).get_unlocked_user_contacts()
+
+    [(query, values)] = sql.fetch_all_calls
+    assert values == {}
+    assert "SELECT id, uuid, email, name" in query
+    assert "locked = FALSE" in query
+    assert "ORDER BY id" in query
+    # The export must run before the fork's club migration: no club column may be named.
+    assert "club" not in query.lower()
+    assert "lockedby" not in query.lower()
+    assert "timezone" not in query.lower()
+    assert (user.id, user.uuid, user.email, user.name) == (7, "from-uuid-object", "jane@example.test", "Jane")
+
+
 async def test_get_organizer_bookings_query_and_parameters() -> None:
     sql = FakeSqlExecutor(fetch_all_result=[{**BASE_BOOKING_ROW, "assignmentVersion": 4}])
 

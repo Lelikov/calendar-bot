@@ -1,6 +1,7 @@
 """Print booking users as CSV for the club admin page's import: `email,booking_user_uuid,name`.
 
-Read-only: nothing is written anywhere but stdout. Logs and messages go to stderr and never carry e-mails or names.
+Read-only: nothing is written anywhere but stdout. It reads only id, uuid, e-mail and name, so it runs before the
+Cal.com fork's club migration is applied. Logs and messages go to stderr and never carry e-mails or names.
 Usage: `python -m scripts.export_booking_users > booking_users.csv`.
 """
 
@@ -13,7 +14,7 @@ import sys
 import structlog
 from dishka import Scope, make_async_container
 
-from app.dtos import ClubUserDTO
+from app.dtos import BookingUserContactDTO
 from app.interfaces import IBookingDatabaseAdapter
 from app.ioc import AppProvider
 from app.settings import Settings
@@ -28,7 +29,7 @@ def safe_name(name: str) -> str:
     return f"'{name}" if name.startswith(FORMULA_PREFIXES) else name
 
 
-def render_csv(users: list[ClubUserDTO], *, service_user_id: int | None) -> tuple[str, int]:
+def render_csv(users: list[BookingUserContactDTO], *, service_user_id: int | None) -> tuple[str, int]:
     """Return the CSV text and the count of users skipped for a missing e-mail or uuid."""
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
@@ -45,7 +46,7 @@ def render_csv(users: list[ClubUserDTO], *, service_user_id: int | None) -> tupl
 
 
 async def export_users(db: IBookingDatabaseAdapter, *, service_user_id: int | None) -> tuple[str, int]:
-    return render_csv(await db.get_unlocked_booking_users(), service_user_id=service_user_id)
+    return render_csv(await db.get_unlocked_user_contacts(), service_user_id=service_user_id)
 
 
 async def run() -> tuple[str, int]:

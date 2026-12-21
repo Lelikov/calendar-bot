@@ -93,6 +93,16 @@ class UserDTO:
 
 
 @dataclass(frozen=True, slots=True)
+class BookingUserContactDTO:
+    """The four columns of a booking user that exist without the fork's club migration."""
+
+    id: int
+    uuid: str
+    email: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
 class ClubUserDTO:
     """A booking user with the club columns of the Cal.com fork; the windows are aware UTC."""
 

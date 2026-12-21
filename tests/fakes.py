@@ -13,6 +13,7 @@ from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
     AttendeeBookingDTO,
     BookingDTO,
+    BookingUserContactDTO,
     CancellationRefund,
     ClubAccessDTO,
     ClubBookingStateDTO,
@@ -688,6 +689,14 @@ class FakeBookingDb(IBookingDatabaseAdapter):
     async def get_unlocked_booking_users(self) -> list[ClubUserDTO]:
         await asyncio.sleep(0)
         return [replace(user) for user in self._sorted_users() if not user.locked]
+
+    async def get_unlocked_user_contacts(self) -> list[BookingUserContactDTO]:
+        await asyncio.sleep(0)
+        return [
+            BookingUserContactDTO(id=user.id, uuid=user.uuid, email=user.email, name=user.name)
+            for user in self._sorted_users()
+            if not user.locked
+        ]
 
     async def set_club_windows(
         self,

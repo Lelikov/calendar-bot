@@ -1,12 +1,11 @@
 import csv
 import io
 from collections.abc import Iterator
-from unittest.mock import AsyncMock
 
 import pytest
 import structlog
 
-from app.dtos import ClubUserDTO
+from app.dtos import BookingUserContactDTO
 from scripts import export_booking_users
 from scripts.export_booking_users import export_users, render_csv
 
@@ -21,23 +20,15 @@ def restore_structlog() -> Iterator[None]:
     structlog.reset_defaults()
 
 
-def make_club_user(**overrides: object) -> ClubUserDTO:
+def make_club_user(**overrides: object) -> BookingUserContactDTO:
     defaults: dict[str, object] = {
         "id": 1,
         "uuid": UUID,
         "name": "Anna Petrova",
         "email": "anna@example.test",
-        "time_zone": "Europe/Moscow",
-        "telegram_chat_id": None,
-        "locked": False,
-        "locked_by_admin": False,
-        "locked_by_club": False,
-        "club_unpaid_from": None,
-        "club_freeze_start": None,
-        "club_freeze_end": None,
     }
     defaults.update(overrides)
-    return ClubUserDTO(**defaults)  # type: ignore[arg-type]
+    return BookingUserContactDTO(**defaults)  # type: ignore[arg-type]
 
 
 def parse(text: str) -> list[list[str]]:
@@ -96,13 +87,32 @@ def test_user_without_email_or_uuid_is_skipped_and_counted() -> None:
     assert skipped == 2
 
 
-async def test_export_users_reads_unlocked_users_only() -> None:
-    db = AsyncMock()
-    db.get_unlocked_booking_users.return_value = [make_club_user()]
+class ContactsOnlyDb:
+    """A database that has no club columns yet: anything but the contacts read fails, like the SQL would."""
 
-    text, skipped = await export_users(db, service_user_id=None)
+    def __init__(self, users: list[BookingUserContactDTO]) -> None:
+        self.users = users
+        self.reads = 0
 
-    db.get_unlocked_booking_users.assert_awaited_once_with()
+    async def get_unlocked_user_contacts(self) -> list[BookingUserContactDTO]:
+        self.reads += 1
+        return self.users
+
+    async def get_unlocked_booking_users(self) -> None:
+        msg = 'column "lockedByClub" does not exist'
+        raise AssertionError(msg)
+
+    async def get_club_users(self, **_: object) -> None:
+        msg = 'column "lockedByClub" does not exist'
+        raise AssertionError(msg)
+
+
+async def test_export_users_reads_the_contacts_of_unlocked_users_without_the_club_columns() -> None:
+    db = ContactsOnlyDb([make_club_user()])
+
+    text, skipped = await export_users(db, service_user_id=None)  # type: ignore[arg-type]
+
+    assert db.reads == 1
     assert text.startswith("email,booking_user_uuid,name\n")
     assert skipped == 0
 

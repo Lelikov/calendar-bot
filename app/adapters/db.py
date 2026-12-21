@@ -7,6 +7,7 @@ from app.dtos import (
     AttendeeBookingDTO,
     BookingClientDTO,
     BookingDTO,
+    BookingUserContactDTO,
     ClubUserDTO,
     EventTypeLicenseDTO,
     UserDTO,
@@ -253,6 +254,20 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
         """
         rows = await self.sql.fetch_all(query, {})
         return [_fill_club_user_dto(row) for row in rows]
+
+    async def get_unlocked_user_contacts(self) -> list[BookingUserContactDTO]:
+        """Read id, uuid, e-mail and name only: the export of users runs before the fork's club migration."""
+        query = """
+            SELECT id, uuid, email, name
+            FROM users
+            WHERE locked = FALSE
+            ORDER BY id
+        """
+        rows = await self.sql.fetch_all(query, {})
+        return [
+            BookingUserContactDTO(id=row["id"], uuid=str(row["uuid"]), email=row["email"], name=row["name"])
+            for row in rows
+        ]
 
     async def set_club_windows(
         self,

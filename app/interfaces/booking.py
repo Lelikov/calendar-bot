@@ -9,6 +9,7 @@ if TYPE_CHECKING:
         AttendeeBookingDTO,
         BookingDTO,
         BookingEventDTO,
+        BookingUserContactDTO,
         ClubUserDTO,
         EventTypeLicenseDTO,
         UserDTO,
@@ -63,6 +64,10 @@ class IBookingDatabaseAdapter(Protocol):
     async def get_organizer_bookings(self, *, user_id: int, ends_after: datetime.datetime) -> list[BookingDTO]: ...
 
     async def get_unlocked_booking_users(self) -> list[ClubUserDTO]: ...
+
+    async def get_unlocked_user_contacts(self) -> list[BookingUserContactDTO]:
+        """Return id, uuid, e-mail and name of every unlocked user, with no club column (works before the migration)."""
+        ...
 
 
 class IBookingController(Protocol):

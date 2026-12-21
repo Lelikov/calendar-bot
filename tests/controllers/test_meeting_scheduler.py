@@ -1072,6 +1072,26 @@ async def test_failing_club_step_does_not_block_other_steps(env: Env) -> None:
     assert {key: result[key] for key in CLUB_RESULT_KEYS} == CLUB_ZEROS
 
 
+async def test_a_failing_club_step_is_logged_with_the_exception_type_only(env: Env) -> None:
+    env.club_access.run.side_effect = RuntimeError("secret@example.test refused")
+
+    with capture_logs() as logs:
+        await env.scheduler.tick(now=at(10, 0))
+
+    [failure] = [log for log in logs if "club" in log["event"] and log["log_level"] == "error"]
+    assert "RuntimeError" in failure["event"]
+    assert "exc_info" not in failure
+    assert "secret@example.test" not in repr(logs)
+
+
+async def test_a_failed_license_check_still_runs_the_club_step(env: Env) -> None:
+    env.booking_db.get_zoom_license_limits.side_effect = RuntimeError("license check is down")
+
+    await env.scheduler.tick(now=at(10, 0))
+
+    env.club_access.run.assert_awaited_once_with(now=at(10, 0))
+
+
 async def test_failing_repair_step_does_not_block_club(env: Env) -> None:
     env.zoom_db.get_booking_uids_needing_repair = AsyncMock(side_effect=RuntimeError("db is down"))
     env.club_access.run.return_value = {**CLUB_ZEROS, "club_windows": 2}

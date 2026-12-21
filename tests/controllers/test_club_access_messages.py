@@ -238,3 +238,21 @@ def test_admin_alert_renders_unknown_reason_as_unknown() -> None:
 
 def test_late_alert_wording() -> None:
     assert "Просрочка обнаружена слишком поздно" in admin_alert(kind="late")
+
+
+def test_the_switch_off_alert_speaks_about_hand_overs_not_about_the_club_step() -> None:
+    text = admin_alert(kind="switch_off", booking_uid="b1")
+
+    assert "Передачи консультаций выключены" in text
+    assert "незавершённые передачи" in text
+    assert "Клубный шаг" not in text
+
+
+def test_the_limit_alert_names_what_is_paused_and_what_goes_on() -> None:
+    text = admin_alert(kind="limit_exceeded", count="12", limit="10")
+
+    for paused in ("записи окон", "предупреждения", "передачи", "очистка отвязанных", "новые блокировки"):
+        assert paused in text
+    assert "приостановлены" in text
+    assert "снятие блокировок и очистка окон продолжаются" in text
+    assert "count=12" in text

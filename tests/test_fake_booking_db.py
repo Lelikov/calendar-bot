@@ -68,6 +68,16 @@ async def test_get_unlocked_booking_users_skips_locked() -> None:
     assert [u.id for u in await db.get_unlocked_booking_users()] == [2]
 
 
+async def test_get_unlocked_user_contacts_skips_locked_and_keeps_four_fields() -> None:
+    db = FakeBookingDb()
+    db.add_user(_user(1, locked_by_club=True))
+    db.add_user(_user(2))
+
+    [contact] = await db.get_unlocked_user_contacts()
+
+    assert (contact.id, contact.uuid, contact.email, contact.name) == (2, "uuid-2", "u2@example.test", "Jane")
+
+
 async def test_set_club_windows_replaces_all_three_and_keeps_microseconds() -> None:
     db = FakeBookingDb()
     db.add_user(_user(1, club_unpaid_from=T0, locked_by_club=True))

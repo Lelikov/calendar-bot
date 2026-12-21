@@ -154,8 +154,9 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         # to work; with the club off it returns zero counters. A failure here leaves the zeros in the result.
         try:
             result.update(await self.club_access.run(now=now))
-        except Exception:
-            logger.exception("Meeting scheduler step club failed")
+        except Exception as error:  # noqa: BLE001
+            # The class name only: the message of a database or network error may carry data about people.
+            logger.error(f"Meeting scheduler step club failed: {type(error).__name__}")  # noqa: TRY400
         logger.info(f"Meeting scheduler tick done: {result}")
         return result
 

@@ -1,13 +1,17 @@
 """The club access step: one minute tick that brings booking users in line with the club's subscription data.
 
-The tick reads a snapshot from the club, writes the club windows (unpaid-from, freeze start and end) onto booking
-users, cleans up users the club no longer links, enforces a per-tick change limit and supports a dry run.
-Planning only reads; applying writes; the change limit sits between them, so a tick over the limit writes nothing.
-Warnings, transfers and locks plug in through the private seams below (their bodies belong to later tasks): each
-has a pure planning seam called inside `_plan`, so its changes count toward the limit, and an applying seam that
-only carries out what the plan holds.
+Order of a tick: the snapshot is read; commands already sent are finished first (recovery, also when the snapshot
+failed); planning only reads and builds a `ClubPlan`; the change limit sits between planning and applying, so a tick
+over the limit writes no new window, hand-over or lock. What applying does, in order: create state rows, clear and
+write windows, clean up users the club no longer links, close rows (promises that were kept or missed, bookings that
+are gone), warn and hand over, release and set locks, finish the messages a lock still owes. Alerts owed by booking
+rows go out last and are durable (`ClubAlertDelivery`).
 
-The bot sets and clears only the club lock reason (`set_locked_by_club`); it never writes `locked` or `lockedByAdmin`.
+The safe direction (a paid psychologist is unlocked and their windows are cleared) runs whatever its switch says and
+does not count toward the limit, as long as the step is live. A dry tick only logs and decides nothing new.
+
+The bot sets and clears only the club lock reason (`set_locked_by_club`) and the three club window columns; it never
+writes `locked` or `lockedByAdmin`.
 """
 
 import time
@@ -1111,7 +1115,7 @@ class ClubAccessController(IClubAccessController):
             return
         await self.cache.delete(f"{ALERT_KEY_PREFIX}{episode_key}")
 
-    # Applying: transfers (task 8). Every step is restartable: the state row is written before the call it guards
+    # Applying: transfers. Every step is restartable: the state row is written before the call it guards
     # (an attempt), or the mark comes after the action it records (a message), and the booking system decides
     # what an attempt did.
 
@@ -1750,6 +1754,8 @@ class ClubAccessController(IClubAccessController):
 
     async def _handle_switch_off(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> dict[str, int]:
         """Step 7, transfers off: close the promised transfers; open attempts are left to recovery.
+
+        A row whose consultation is over, cancelled or with someone else is closed silently as `booking_gone`.
 
         Runs only when `club_access_transfers_enabled` itself is off, never for a mere configuration error.
         """
