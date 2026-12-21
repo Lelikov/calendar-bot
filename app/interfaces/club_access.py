@@ -124,8 +124,9 @@ class IClubAccessStateDb(Protocol):
         booking_user_uuid: str,
         reason: str,
         now: datetime,
+        detail: str | None = None,
     ) -> None:
-        """Close the row; a closed row keeps its first reason and time."""
+        """Close the row; a closed row keeps its first reason, detail and time."""
         ...
 
     async def unfinished_transfers(self) -> list[ClubTransferDTO]:

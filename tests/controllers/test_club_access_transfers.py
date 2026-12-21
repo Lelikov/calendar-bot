@@ -4,6 +4,7 @@ Scenarios that begin with a reassignment webhook seed the state the webhook hand
 stored rows): the handler's club branches belong to a later task. They are marked "seeded webhook" below.
 """
 
+import asyncio
 import itertools
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -25,6 +26,7 @@ from app.controllers.notification_format import format_participant_time
 from app.dtos import (
     BookingDTO,
     ClubAccessDTO,
+    ClubBookingStateDTO,
     ClubTransferDTO,
     NewOrganizerDeliveryDTO,
     PublishedLinkDTO,
@@ -479,17 +481,34 @@ async def test_tick_35_seconds_after_deadline_keeps_booking_and_alerts_once(env:
     assert len(env.to_chat(1)) == 1
 
 
-async def test_payment_seen_by_point_check_cancels_transfer(env: TransferEnv) -> None:
+async def test_point_check_paid_against_an_unpaid_snapshot_skips_the_booking_and_keeps_the_row(
+    env: TransferEnv,
+) -> None:
     due = await warn_and_get_due(env)
     env.checks[1] = replace(env.accesses[1], unpaid_from=None)
 
-    await env.tick(due)
+    with capture_logs() as logs:
+        await env.tick(due)
+        await env.tick(due + MINUTE)
 
     assert env.fork_calls() == []
     assert env.state_db.transfers == {}
-    assert env.row().closed_reason == "paid"
-    assert len(env.to_chat(1)) == 1
+    assert env.row().closed_at is None
+    assert len(env.to_chat(1)) == 1  # no new warning
     assert env.admin_texts() == []
+    assert any(log["log_level"] == "warning" and "point check says paid" in log["event"].lower() for log in logs)
+    assert any(log.get("booking_uid") == "b1" and log.get("booking_user_uuid") == uid(1) for log in logs)
+
+
+async def test_the_deadline_still_closes_a_row_the_point_check_keeps_open(env: TransferEnv) -> None:
+    due = await warn_and_get_due(env)
+    env.checks[1] = replace(env.accesses[1], unpaid_from=None)
+    await env.tick(due)
+
+    await env.tick(hours(26) + timedelta(seconds=35))
+
+    assert env.row().closed_reason == "deadline_missed"
+    assert env.fork_calls() == []
 
 
 async def test_failed_point_check_skips_the_attempt(env: TransferEnv) -> None:
@@ -1303,6 +1322,18 @@ async def test_blocked_previous_notice_does_not_hold_zoom_and_new_host_and_is_gi
     assert (stored.previous_notified_at, stored.completed_at) == (None, None)
     assert env.admin_texts() == []
 
+    env.notifications.script_send_to_chat("failed")
+    zoom_calls = list(env.meeting.calls)
+    between = await env.tick(NOW + MINUTE)
+
+    assert between["club_transferred"] == 0
+    assert len(env.to_chat(1)) == 2  # only the previous notice is retried
+    assert len(env.notifications.new_organizer_calls) == 1
+    assert [call for call in env.meeting.calls if call[0] == "reassign_organizer_locked"] == [
+        call for call in zoom_calls if call[0] == "reassign_organizer_locked"
+    ]
+    assert env.admin_texts() == []
+
     after_start = hours(50) + MINUTE
     second = await env.tick(after_start)
     third = await env.tick(after_start + MINUTE)
@@ -1311,7 +1342,7 @@ async def test_blocked_previous_notice_does_not_hold_zoom_and_new_host_and_is_gi
     assert third["club_transferred"] == 0
     stored = env.state_db.transfers["b1:seed"]
     assert (stored.previous_notified_at is not None, stored.completed_at is not None) == (True, True)
-    assert len(env.to_chat(1)) == 1  # sent (and failed) once, never again
+    assert len(env.to_chat(1)) == 2  # nothing is sent after the start
     assert len(env.admin_texts()) == 1
     assert "attempt_key=b1:seed" in env.admin_texts()[0]
     assert len(env.notifications.new_organizer_calls) == 1
@@ -1329,6 +1360,7 @@ async def test_missing_notices_are_given_up_for_a_cancelled_booking(env: Transfe
     assert env.to_chat(1) == []
     assert env.notifications.new_organizer_calls == []
     assert len(env.admin_texts()) == 1
+    assert "проверьте вручную" in env.admin_texts()[0]
 
 
 async def test_identity_mismatch_alerts_once_retries_before_the_start_and_closes_after_it(env: TransferEnv) -> None:
@@ -1495,19 +1527,23 @@ async def test_attempt_is_stamped_with_the_fresh_clock(env: TransferEnv) -> None
 
 
 async def test_unpaid_then_paid_then_unpaid_again_warns_again_and_transfers(env: TransferEnv) -> None:
-    await warn_and_get_due(env)
+    first_due = await warn_and_get_due(env)
     env.pay(1)
     await env.tick(NOW + MINUTE)
     assert env.row().closed_reason == "paid"
     unpay(env, 1)
+    again = hours(21)
 
-    result = await env.tick(NOW + 2 * MINUTE)
+    result = await env.tick(again)
 
     assert result["club_warned"] == 1
     assert len(env.to_chat(1)) == 2
-    assert (env.row().closed_at, env.row().decision, env.row().transfer_not_before) == (None, "transfer", hours(20))
+    row = env.row()
+    assert (row.closed_at, row.decision) == (None, "transfer")
+    assert row.transfer_not_before != first_due  # recomputed from the new warning, not kept from the first one
+    assert row.transfer_not_before > again  # now plus the minimum wait, past the first window opening
     env.hand_over()
-    done = await env.tick(hours(20))
+    done = await env.tick(row.transfer_not_before)
     assert done["club_transferred"] == 1
 
 
@@ -1596,17 +1632,204 @@ async def test_pending_row_is_kept_while_the_zoom_step_fails_and_cleared_after_s
     assert await env.state_db.pending_reassigns() == []
 
 
-async def test_pending_row_is_cleared_with_one_alert_once_the_consultation_has_started(env: TransferEnv) -> None:
+async def test_pending_row_after_the_start_alerts_once_without_touching_zoom(env: TransferEnv) -> None:
     env.book(owner=2, version=5)
     await env.state_db.defer_reassign(booking_uid="b1", assignment_version=5, now=NOW)
-    env.booking_controller.handle_reassigned_for_current.return_value = False
 
     await env.tick(hours(50) + MINUTE)
     await env.tick(hours(50) + 2 * MINUTE)
 
     assert await env.state_db.pending_reassigns() == []
+    texts = env.admin_texts()
+    assert len(texts) == 1
+    assert "check" in texts[0].lower() or "проверьте вручную" in texts[0]
+    assert "booking_uid=b1" in texts[0]
+    assert "start=" in texts[0]
+    env.booking_controller.handle_reassigned_for_current.assert_not_awaited()
+
+
+async def test_pending_row_after_the_start_stays_while_the_alert_is_not_delivered(env: TransferEnv) -> None:
+    env.book(owner=2, version=5)
+    await env.state_db.defer_reassign(booking_uid="b1", assignment_version=5, now=NOW)
+    env.notifications.script_send_to_chat("failed")
+
+    await env.tick(hours(50) + MINUTE)
+    assert len(await env.state_db.pending_reassigns()) == 1
+
+    await env.tick(hours(50) + 2 * MINUTE)
+    await env.tick(hours(50) + 3 * MINUTE)
+
+    assert await env.state_db.pending_reassigns() == []
+    assert len(env.admin_texts()) == 2  # the failed delivery and the one that arrived
+    env.booking_controller.handle_reassigned_for_current.assert_not_awaited()
+
+
+# Fix round 2
+
+
+async def _seed_unfinished_after_the_start(env: TransferEnv) -> None:
+    """Seed a transfer whose Zoom step and notices are all missing (the tests then tick past the start)."""
+    env.book(owner=2, version=4)
+    await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4)
+
+
+async def test_give_up_alert_that_fails_leaves_the_transfer_open_and_the_next_tick_completes_it(
+    env: TransferEnv,
+) -> None:
+    await _seed_unfinished_after_the_start(env)
+    started = hours(50) + MINUTE
+    env.notifications.script_send_to_chat("failed")
+
+    first = await env.tick(started)
+
+    assert first["club_transferred"] == 0
+    assert env.state_db.transfers["b1:seed"].completed_at is None
+
+    second = await env.tick(started + MINUTE)
+    third = await env.tick(started + 2 * MINUTE)
+
+    assert (second["club_transferred"], third["club_transferred"]) == (1, 0)
+    assert env.state_db.transfers["b1:seed"].completed_at is not None
+    assert len(env.admin_texts()) == 2  # one lost, one delivered; nothing more once it was delivered
+
+
+async def test_no_zoom_call_and_no_message_after_the_start(env: TransferEnv) -> None:
+    await _seed_unfinished_after_the_start(env)
+
+    await env.tick(hours(50) + MINUTE)
+
+    assert [call for call in env.meeting.calls if call[0] == "reassign_organizer_locked"] == []
+    assert env.to_chat(1) == []
+    assert env.notifications.new_organizer_calls == []
     assert len(env.admin_texts()) == 1
-    env.booking_controller.handle_reassigned_for_current.assert_awaited_once()
+    assert "attempt_key=b1:seed" in env.admin_texts()[0]
+    assert "start=" in env.admin_texts()[0]
+    assert env.state_db.transfers["b1:seed"].completed_at is not None
+
+
+async def test_gone_booking_gives_one_incomplete_alert_and_completes(env: TransferEnv) -> None:
+    await _seed_unfinished_after_the_start(env)
+    env.booking_db.bookings.remove(env.booking())
+
+    await env.tick()
+    await env.tick(NOW + MINUTE)
+
+    assert len(env.admin_texts()) == 1
+    assert "проверьте вручную" in env.admin_texts()[0]
+    assert env.state_db.transfers["b1:seed"].completed_at is not None
+
+
+async def test_gone_booking_stays_open_while_its_alert_is_not_delivered(env: TransferEnv) -> None:
+    await _seed_unfinished_after_the_start(env)
+    env.booking_db.bookings.remove(env.booking())
+    env.notifications.script_send_to_chat("failed")
+
+    await env.tick()
+    assert env.state_db.transfers["b1:seed"].completed_at is None
+    await env.tick(NOW + MINUTE)
+
+    assert env.state_db.transfers["b1:seed"].completed_at is not None
+
+
+async def test_identity_mismatch_after_the_start_stays_open_until_the_alert_is_delivered(env: TransferEnv) -> None:
+    env.person(3, unpaid=False)
+    env.book(owner=3, version=4)
+    await env.seed_transfer(status="reassigned", to_user_uuid=uid(2), result_version=4)
+    env.notifications.script_send_to_chat("failed")
+    started = hours(50) + MINUTE
+
+    await env.tick(started)
+    assert env.state_db.transfers["b1:seed"].completed_at is None
+    await env.tick(started + MINUTE)
+
+    assert env.state_db.transfers["b1:seed"].completed_at is not None
+    assert env.meeting.calls == []
+
+
+# Alert details and the alerts pass
+
+
+async def test_deadline_missed_alert_carries_start_and_the_reason(env: TransferEnv) -> None:
+    await warn_and_get_due(env)
+
+    await env.tick(hours(26) + timedelta(seconds=35))
+
+    [text] = env.admin_texts()
+    assert "start=" in text
+    assert "reason=unpaid" in text
+    assert env.row().closed_detail == "unpaid"
+
+
+async def test_too_late_refusal_alert_carries_start_and_the_reason(env: TransferEnv) -> None:
+    due = await warn_and_get_due(env)
+    env.reassign.script_reassign(refused("too_late"))
+
+    await env.tick(due)
+
+    [text] = env.admin_texts()
+    assert "start=" in text
+    assert "reason=too_late" in text
+
+
+async def test_closing_and_keep_alerts_carry_the_start() -> None:
+    env = TransferEnv()
+    env.person(1)
+    env.book(event_type_id=COMMERCIAL)
+
+    await env.tick()
+
+    [text] = env.admin_texts()
+    assert "start=" in text
+    assert "reason" not in text.replace("booking_uid", "")
+
+
+async def test_switch_off_alert_carries_the_start(env: TransferEnv) -> None:
+    await warn_and_get_due(env)
+    env.settings.club_access_transfers_enabled = False
+
+    await env.tick(NOW + MINUTE)
+
+    [text] = env.admin_texts()
+    assert "start=" in text
+
+
+async def test_an_open_row_older_than_48_hours_still_gets_its_alert() -> None:
+    env = TransferEnv()
+    env.person(1, unpaid=False)
+    env.book()
+    await env.state_db.insert_booking_state(
+        state=ClubBookingStateDTO(
+            booking_uid="b1",
+            booking_user_uuid=uid(1),
+            decision="keep",
+            first_message_at=NOW - timedelta(days=5),
+            message_delivered=True,
+        ),
+    )
+
+    await env.tick()
+
+    assert len(env.admin_texts()) == 1
+
+
+async def test_a_cancelled_tick_sends_no_alerts_and_an_ordinary_failure_still_does(env: TransferEnv) -> None:
+    env.book(event_type_id=COMMERCIAL)
+    env.notifications.script_send_to_chat("delivered", "failed")  # the keep notice, then the lost admin alert
+    await env.tick()
+    assert env.row().admin_alerts == ()
+    sent = len(env.notifications.sent)
+
+    env.controller._plan = AsyncMock(side_effect=asyncio.CancelledError)  # type: ignore[method-assign]  # noqa: SLF001
+    with pytest.raises(asyncio.CancelledError):
+        await env.tick(NOW + MINUTE)
+
+    assert len(env.notifications.sent) == sent
+
+    env.controller._plan = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]  # noqa: SLF001
+    await env.tick(NOW + 2 * MINUTE)
+
+    assert len(env.notifications.sent) == sent + 1
+    assert env.row().admin_alerts == ("commercial",)
 
 
 # Load control

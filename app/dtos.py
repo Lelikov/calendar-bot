@@ -459,6 +459,7 @@ class ClubBookingStateDTO:
     admin_alerts: tuple[str, ...] = ()
     closed_at: datetime | None = None
     closed_reason: str | None = None
+    closed_detail: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from app.adapters.booking_reassign_client import ALLOWED_OUTCOMES, check_attempt_key, check_expected_start
+from app.adapters.club_access_state import RECENT_BOOKING_LIMIT
 from app.clients.zoom_client.exceptions import ZoomNotFoundError
 from app.dtos import (
     AttendeeBookingDTO,
@@ -849,17 +850,18 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
             admin_alerts=(),
             closed_at=None,
             closed_reason=None,
+            closed_detail=None,
         )
         return True
 
     async def recent_booking_states(self, *, since: datetime) -> list[ClubBookingStateDTO]:
         await asyncio.sleep(0)
         moment = _require_aware(since)
-        return [
-            row
-            for _, row in sorted(self.booking_rows.items())
-            if row.first_message_at >= moment or (row.closed_at is not None and row.closed_at >= moment)
-        ]
+        rows = [row for _, row in sorted(self.booking_rows.items()) if row.closed_at is None or row.closed_at >= moment]
+        # Same order and bound as the adapter: newest touched first, ties by the key.
+        rows.sort(key=lambda row: (row.booking_uid, row.booking_user_uuid))
+        rows.sort(key=lambda row: row.closed_at or row.first_message_at, reverse=True)
+        return rows[:RECENT_BOOKING_LIMIT]
 
     async def add_admin_alert(self, *, booking_uid: str, booking_user_uuid: str, alert: str) -> bool:
         await asyncio.sleep(0)
@@ -877,6 +879,7 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
         booking_user_uuid: str,
         reason: str,
         now: datetime,
+        detail: str | None = None,
     ) -> None:
         await asyncio.sleep(0)
         moment = _require_aware(now)
@@ -884,7 +887,7 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
         row = self.booking_rows.get(key)
         if row is None or row.closed_at is not None:
             return
-        self.booking_rows[key] = replace(row, closed_at=moment, closed_reason=reason)
+        self.booking_rows[key] = replace(row, closed_at=moment, closed_reason=reason, closed_detail=detail)
 
     async def unfinished_transfers(self) -> list[ClubTransferDTO]:
         await asyncio.sleep(0)

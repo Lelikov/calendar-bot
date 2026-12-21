@@ -292,8 +292,11 @@ class ClubAccessController(IClubAccessController):
         self._recovered.clear()
         try:
             await self._tick_steps(mode=mode, now=now, counts=counts)
-        finally:
+        except Exception:
+            # An ordinary failure of a step still lets the owed alerts out; a cancellation (a BaseException) does not.
             await self._deliver_owed_alerts(mode=mode, now=now)
+            raise
+        await self._deliver_owed_alerts(mode=mode, now=now)
 
     async def _deliver_owed_alerts(self, *, mode: WorkMode, now: datetime) -> None:
         try:
@@ -821,15 +824,18 @@ class ClubAccessController(IClubAccessController):
 
     # Alerts: one per episode.
 
-    async def _alert_once(self, *, mode: WorkMode, kind: AlertKind, episode_key: str, **details: str) -> None:
-        """Send the alert to the admins unless this episode has had one; a failed delivery is retried next tick."""
+    async def _alert_once(self, *, mode: WorkMode, kind: AlertKind, episode_key: str, **details: str) -> bool:
+        """Send the alert to the admins unless this episode has had one; a failed delivery is retried next tick.
+
+        Returns True when the admins have been told (now or earlier in the episode).
+        """
         if mode == "dry":
             logger.info(f"Club access dry run: alert {kind}")
-            return
+            return True
         key = f"{ALERT_KEY_PREFIX}{episode_key}"
         try:
             if await self.cache.get(key) is not None:
-                return
+                return True
             text = admin_alert(kind=kind, **details)
             delivered = False
             for chat_id in self.settings.admin_chat_ids:
@@ -837,10 +843,12 @@ class ClubAccessController(IClubAccessController):
                 delivered = delivered or outcome == "delivered"
             if not delivered:
                 logger.warning(f"Club access alert {kind} was not delivered, it is retried on the next tick")
-                return
+                return False
             await self.cache.set(key, "1", ttl_seconds=ALERT_EPISODE_TTL_SECONDS)
         except Exception as error:  # noqa: BLE001
             logger.error(f"Club access alert {kind} failed: {type(error).__name__}")  # noqa: TRY400
+            return False
+        return True
 
     async def _reset_episode(self, *, mode: WorkMode, episode_key: str) -> None:
         if mode == "dry":
@@ -877,12 +885,21 @@ class ClubAccessController(IClubAccessController):
             details["reason"] = reason
         await self._alert_once(mode=mode, kind=kind, episode_key=f"{kind}:{booking_uid}", **details)
 
-    async def _close_booking_row(self, *, booking_uid: str, user_uuid: str, reason: str, now: datetime) -> None:
+    async def _close_booking_row(
+        self,
+        *,
+        booking_uid: str,
+        user_uuid: str,
+        reason: str,
+        now: datetime,
+        detail: str | None = None,
+    ) -> None:
         await self.state_db.close_booking_state(
             booking_uid=booking_uid,
             booking_user_uuid=user_uuid.lower(),
             reason=reason,
             now=now,
+            detail=detail,
         )
         # A closed row ends the booking's alert episodes.
         for kind in BOOKING_ALERT_KINDS:
@@ -979,7 +996,14 @@ class ClubAccessController(IClubAccessController):
             return 0
         if await self.state_db.open_transfer_for_booking(booking_uid=booking.uid) is not None:
             return 0
-        await self._close_booking_row(booking_uid=booking.uid, user_uuid=user.uuid, reason=reason, now=now)
+        detail = note.reason if reason == "deadline_missed" else None
+        await self._close_booking_row(
+            booking_uid=booking.uid,
+            user_uuid=user.uuid,
+            reason=reason,
+            now=now,
+            detail=detail,
+        )
         return 0
 
     def _first_text(self, *, note: PlannedTransfer) -> str:
@@ -1058,7 +1082,7 @@ class ClubAccessController(IClubAccessController):
         fresh = self.clock()
         if not await self._still_in_window(now=fresh, note=note):
             return 0
-        if not await self._still_unpaid(now=fresh, note=note):
+        if not await self._still_unpaid(note=note):
             return 0
         version = booking.assignment_version
         if version is None:
@@ -1113,11 +1137,12 @@ class ClubAccessController(IClubAccessController):
                 user_uuid=note.user.uuid,
                 reason="deadline_missed",
                 now=now,
+                detail=note.reason,
             )
         return due == "due"
 
-    async def _still_unpaid(self, *, now: datetime, note: PlannedTransfer) -> bool:
-        """Point-check the club just before an attempt; a paid booking closes its row, a silent club skips the tick."""
+    async def _still_unpaid(self, *, note: PlannedTransfer) -> bool:
+        """Point-check the club just before an attempt; anything but "still unpaid" skips this booking this tick."""
         booking, user = note.booking, note.user
         try:
             access = await self.club_client.check(booking_user_uuid=user.uuid)
@@ -1135,7 +1160,13 @@ class ClubAccessController(IClubAccessController):
             )
             return False
         if unpaid_reason(start=booking.start_time, access=_normalised(access)) is None:
-            await self._close_booking_row(booking_uid=booking.uid, user_uuid=user.uuid, reason="paid", now=now)
+            # The snapshot of this tick said unpaid: the two answers of the club disagree. The row is closed as
+            # paid only by planning, when the snapshot itself stops showing the booking as unpaid.
+            logger.warning(
+                "Club point check says paid while the snapshot says unpaid, the booking is skipped this tick",
+                booking_uid=booking.uid,
+                booking_user_uuid=user.uuid,
+            )
             return False
         return True
 
@@ -1202,7 +1233,13 @@ class ClubAccessController(IClubAccessController):
             return 0
         # The alerts of these closings are owed by the row and sent by the delivery pass of the tick.
         if reason == "too_late":
-            await self._close_booking_row(booking_uid=uid, user_uuid=user_uuid, reason="deadline_missed", now=now)
+            await self._close_booking_row(
+                booking_uid=uid,
+                user_uuid=user_uuid,
+                reason="deadline_missed",
+                now=now,
+                detail="too_late",
+            )
             return 0
         if reason in ("commercial", "not_permitted"):
             await self._close_booking_row(booking_uid=uid, user_uuid=user_uuid, reason=reason, now=now)
@@ -1309,24 +1346,27 @@ class ClubAccessController(IClubAccessController):
             logger.error("Booking database has no assignment version, deferred reassignment is left", booking_uid=uid)
             return 0
         own = await self.state_db.transfer_by_result(booking_uid=uid, result_version=version)
-        completed = 0
-        handled = True
         if own is not None:
             completed = int(await self.transfer_completer.complete_transfer(attempt_key=own.attempt_key))
-        else:
-            handled = bool(await self.booking_controller.handle_reassigned_for_current(booking_uid=uid))
-        if not handled:
-            if self.clock() < booking.start_time:
-                logger.warning("Zoom step of a deferred reassignment failed, it is retried", booking_uid=uid)
-                return 0
-            await self._alert_once(
+            await self.state_db.clear_pending_reassign(booking_uid=uid, processed_version=version)
+            return completed
+        if self.clock() >= booking.start_time:
+            # Zoom is not touched once the consultation has started: the admins are told to check by hand, and the
+            # row is cleared only after they were (a failed delivery leaves it for the next tick).
+            told = await self._alert_once(
                 mode="live",
-                kind="undelivered",
+                kind="transfer_incomplete",
                 episode_key=f"pending:{uid}",
                 booking_uid=uid,
+                start=booking.start_time.isoformat(),
             )
+            if not told:
+                return 0
+        elif not await self.booking_controller.handle_reassigned_for_current(booking_uid=uid):
+            logger.warning("Zoom step of a deferred reassignment failed, it is retried", booking_uid=uid)
+            return 0
         await self.state_db.clear_pending_reassign(booking_uid=uid, processed_version=version)
-        return completed
+        return 0
 
     async def _handle_switch_off(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> dict[str, int]:
         """Step 7, transfers off: close the promised transfers; open attempts are left to recovery.

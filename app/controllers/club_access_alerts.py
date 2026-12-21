@@ -76,10 +76,9 @@ class ClubAlertDelivery:
                 )
 
     async def _deliver_row(self, *, row: ClubBookingStateDTO) -> None:
-        booking: BookingDTO | None = None
+        # Every alert names the consultation's start, so the booking is read for each row.
+        booking = await self.booking_db.get_booking(row.booking_uid)
         for owed in owed_kinds(row=row):
-            if owed == "keep":
-                booking = booking or await self.booking_db.get_booking(row.booking_uid)
             kind = self._kind(owed=owed, booking=booking)
             text = admin_alert(kind=kind, **self._details(row=row, booking=booking, kind=kind))
             if not await self._send(text=text):
@@ -104,6 +103,8 @@ class ClubAlertDelivery:
             details["start"] = booking.start_time.isoformat()
         if kind in REASON_DETAIL_KINDS and row.closed_reason == kind:
             details["reason"] = kind
+        if kind == "deadline_missed" and row.closed_detail is not None:
+            details["reason"] = row.closed_detail
         return details
 
     async def _send(self, *, text: str) -> bool:

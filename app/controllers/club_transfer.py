@@ -80,6 +80,8 @@ class ClubTransferCompleter(IClubTransferCompleter):
         booking = await self.booking_db.get_booking(booking_uid)
         if booking is None:
             logger.warning("Booking of a finished transfer is gone, nothing is left to do", booking_uid=booking_uid)
+            if not await self._alert(transfer=transfer, booking_uid=booking_uid, start=None):
+                return False
             await self.state_db.skip_stale_transfer(attempt_key=attempt_key)
             await self.state_db.complete_transfer(attempt_key=attempt_key, now=self.clock())
             return True
@@ -93,8 +95,9 @@ class ClubTransferCompleter(IClubTransferCompleter):
         booking_uid = booking.uid
         if transfer.result_version is None:
             return False
-        # Once the consultation has started (or the booking is cancelled) nobody gains by more retries: what is
-        # still missing is given up, with one alert, so a stuck transfer can never hold the recovery forever.
+        # Once the consultation has started (or the booking is cancelled) nobody gains by more retries and Zoom is
+        # not touched any more: what is missing is given up, with one alert, so a stuck transfer can never hold the
+        # recovery forever. The alert must reach the admins before the transfer is closed.
         give_up = booking.status != ACCEPTED_BOOKING_STATUS or self.clock() >= booking.start_time
         if version < transfer.result_version:
             logger.error("Booking is older than the transfer result, transfer is left", booking_uid=booking_uid)
@@ -107,55 +110,81 @@ class ClubTransferCompleter(IClubTransferCompleter):
                 return await self._stuck(transfer=transfer, booking=booking, give_up=give_up)
 
         if give_up:
-            transfer = await self._give_up_notices(transfer=transfer, booking=booking)
+            return await self._complete_after_start(transfer=transfer, booking=booking, version=version, user=new_user)
         # A failed notice does not hold the other steps back; only the completion waits for it.
         transfer = await self._notify_previous(transfer=transfer, booking=booking)
         if version > transfer.result_version:
             return await self._complete_stale(transfer=transfer, booking=booking, version=version)
         if new_user is None:
             return False
-        return await self._complete_current(transfer=transfer, booking=booking, new_user=new_user, give_up=give_up)
+        return await self._complete_current(transfer=transfer, booking=booking, new_user=new_user)
 
-    async def _stuck(self, *, transfer: ClubTransferDTO, booking: BookingDTO, give_up: bool) -> bool:
-        """Handle a transfer that cannot go on (wrong organizer, older booking); closed only after the start."""
-        await self._alert(transfer=transfer, booking=booking)
-        if not give_up:
-            return False
-        transfer = await self._give_up_notices(transfer=transfer, booking=booking, alert=False)
-        return await self._skip_gone(transfer=transfer)
-
-    async def _give_up_notices(
+    async def _complete_after_start(
         self,
         *,
         transfer: ClubTransferDTO,
         booking: BookingDTO,
-        alert: bool = True,
-    ) -> ClubTransferDTO:
-        """Mark every missing notice as done without sending it; one alert when something was given up."""
-        given_up = False
+        version: int,
+        user: ClubUserDTO | None,
+    ) -> bool:
+        """Close a transfer for a consultation that started or was cancelled: no Zoom call, no more messages."""
+        newer = version > (transfer.result_version or 0)
+        stale = newer or transfer.skipped_stale
+        if newer and not transfer.skipped_stale and not await self._owned_by_bot(booking=booking, version=version):
+            await self.state_db.defer_reassign(booking_uid=booking.uid, assignment_version=version, now=self.clock())
+        service = user is not None and self._is_service_user(user.id)
+        missing = transfer.previous_notified_at is None or not (
+            stale
+            or service
+            or (
+                transfer.zoom_done_at is not None
+                and transfer.new_notified_at is not None
+                and transfer.new_emailed_at is not None
+            )
+        )
+        if missing and not await self._alert(transfer=transfer, booking_uid=booking.uid, start=booking.start_time):
+            return False
+        return await self._close_given_up(transfer=transfer)
+
+    async def _close_given_up(self, *, transfer: ClubTransferDTO) -> bool:
+        """Mark the notices that are still missing as given up (nothing is sent) and complete the transfer."""
         for field in ("previous_notified_at", "new_notified_at", "new_emailed_at"):
             if getattr(transfer, field) is None:
                 transfer = await self._mark(transfer=transfer, field=field)
-                given_up = True
-        if given_up and alert:
-            await self._alert(transfer=transfer, booking=booking)
-        return transfer
+        return await self._skip_gone(transfer=transfer)
 
-    async def _alert(self, *, transfer: ClubTransferDTO, booking: BookingDTO) -> None:
-        """Tell the admins once per transfer that a notice of it will not be delivered or the transfer is stuck."""
-        key = f"{ALERT_KEY_PREFIX}undelivered:{transfer.attempt_key}"
+    async def _stuck(self, *, transfer: ClubTransferDTO, booking: BookingDTO, give_up: bool) -> bool:
+        """Handle a transfer that cannot go on (wrong organizer, older booking); closed only after the start."""
+        told = await self._alert(transfer=transfer, booking_uid=booking.uid, start=booking.start_time)
+        if not give_up or not told:
+            return False
+        return await self._close_given_up(transfer=transfer)
+
+    async def _alert(self, *, transfer: ClubTransferDTO, booking_uid: str, start: datetime | None) -> bool:
+        """Tell the admins once per transfer that it was not completed; True when they were told (now or before)."""
+        key = f"{ALERT_KEY_PREFIX}transfer_incomplete:{transfer.attempt_key}"
         try:
             if await self.cache.get(key) is not None:
-                return
-            text = admin_alert(kind="undelivered", booking_uid=booking.uid, attempt_key=transfer.attempt_key)
+                return True
+            details = {"booking_uid": booking_uid, "attempt_key": transfer.attempt_key}
+            if start is not None:
+                details["start"] = start.isoformat()
+            text = admin_alert(kind="transfer_incomplete", **details)
             delivered = False
             for chat_id in self.settings.admin_chat_ids:
                 outcome = await self.notification_controller.send_to_chat(chat_id=chat_id, text=text)
                 delivered = delivered or outcome == "delivered"
-            if delivered:
-                await self.cache.set(key, "1", ttl_seconds=ALERT_TTL_SECONDS)
+            if not delivered:
+                logger.warning(
+                    "Alert about an incomplete transfer was not delivered, it is retried",
+                    booking_uid=booking_uid,
+                )
+                return False
+            await self.cache.set(key, "1", ttl_seconds=ALERT_TTL_SECONDS)
         except Exception as error:  # noqa: BLE001
-            logger.error(f"Alert about a stuck transfer failed: {type(error).__name__}", booking_uid=booking.uid)  # noqa: TRY400
+            logger.error(f"Alert about an incomplete transfer failed: {type(error).__name__}", booking_uid=booking_uid)  # noqa: TRY400
+            return False
+        return True
 
     async def _current_organizer(self, *, booking: BookingDTO, transfer: ClubTransferDTO) -> ClubUserDTO | None:
         """Return the psychologist the result named, only when he really is the booking's organizer now."""
@@ -241,7 +270,6 @@ class ClubTransferCompleter(IClubTransferCompleter):
         transfer: ClubTransferDTO,
         booking: BookingDTO,
         new_user: ClubUserDTO,
-        give_up: bool,
     ) -> bool:
         if self._is_service_user(new_user.id):
             # The booking system's own account never joins Zoom and is never written to: there is nothing to do
@@ -250,20 +278,14 @@ class ClubTransferCompleter(IClubTransferCompleter):
                 if getattr(transfer, field) is None:
                     transfer = await self._mark(transfer=transfer, field=field)
             return await self._finish(transfer=transfer)
-        if booking.status != ACCEPTED_BOOKING_STATUS:
-            return await self._skip_gone(transfer=transfer)
         if transfer.zoom_done_at is None:
             transfer = await self._move_zoom(transfer=transfer, booking=booking)
         if transfer.zoom_done_at is not None and (transfer.new_notified_at is None or transfer.new_emailed_at is None):
             transfer, gone = await self._notify_new(transfer=transfer, booking=booking, new_user=new_user)
             if gone:
-                return await self._skip_gone(transfer=transfer)
-        if await self._finish(transfer=transfer):
-            return True
-        if give_up:
-            # Zoom did not work by the start: it is tried no more, the transfer is closed.
-            return await self._skip_gone(transfer=transfer)
-        return False
+                told = await self._alert(transfer=transfer, booking_uid=booking.uid, start=booking.start_time)
+                return told and await self._skip_gone(transfer=transfer)
+        return await self._finish(transfer=transfer)
 
     async def _skip_gone(self, *, transfer: ClubTransferDTO) -> bool:
         await self.state_db.skip_stale_transfer(attempt_key=transfer.attempt_key)

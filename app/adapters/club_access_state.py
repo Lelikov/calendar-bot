@@ -14,9 +14,12 @@ from app.interfaces.sql import ISqlExecutor
 
 _USER_COLUMNS = "booking_user_uuid, user_id, state_version, locked_by_us, updated_at"
 
+# Rows the alert pass looks at per tick: the open ones and those closed since the cut-off, newest touched first.
+RECENT_BOOKING_LIMIT = 200
+
 _BOOKING_COLUMNS = """
     booking_uid, booking_user_uuid, decision, transfer_not_before, first_message_at, message_delivered,
-    admin_alerts, closed_at, closed_reason
+    admin_alerts, closed_at, closed_reason, closed_detail
 """
 
 _TRANSFER_COLUMNS = """
@@ -159,11 +162,11 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
         query = """
                 INSERT INTO club_access_booking (
                     booking_uid, booking_user_uuid, decision, transfer_not_before, first_message_at,
-                    message_delivered, admin_alerts, closed_at, closed_reason
+                    message_delivered, admin_alerts, closed_at, closed_reason, closed_detail
                 )
                 VALUES (
                     :booking_uid, :booking_user_uuid, :decision, :transfer_not_before, :first_message_at,
-                    :message_delivered, CAST(:admin_alerts AS text[]), :closed_at, :closed_reason
+                    :message_delivered, CAST(:admin_alerts AS text[]), :closed_at, :closed_reason, :closed_detail
                 )
                 ON CONFLICT (booking_uid, booking_user_uuid) DO NOTHING
                 RETURNING 1 AS inserted
@@ -180,6 +183,7 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 "admin_alerts": list(state.admin_alerts),
                 "closed_at": _to_db_or_none(state.closed_at),
                 "closed_reason": state.closed_reason,
+                "closed_detail": state.closed_detail,
             },
         )
         return row is not None
@@ -193,7 +197,8 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                     message_delivered   = :message_delivered,
                     admin_alerts        = '{}',
                     closed_at           = NULL,
-                    closed_reason       = NULL
+                    closed_reason       = NULL,
+                    closed_detail       = NULL
                 WHERE booking_uid = :booking_uid
                   AND booking_user_uuid = :booking_user_uuid
                   AND closed_at IS NOT NULL
@@ -217,10 +222,11 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
     async def recent_booking_states(self, *, since: datetime) -> list[ClubBookingStateDTO]:
         query = f"""
                 SELECT {_BOOKING_COLUMNS} FROM club_access_booking
-                WHERE first_message_at >= :since OR closed_at >= :since
-                ORDER BY first_message_at, booking_uid, booking_user_uuid
+                WHERE closed_at IS NULL OR closed_at >= :since
+                ORDER BY COALESCE(closed_at, first_message_at) DESC, booking_uid, booking_user_uuid
+                LIMIT :limit
                 """  # noqa: S608
-        rows = await self.sql.fetch_all(query, {"since": _to_db(since)})
+        rows = await self.sql.fetch_all(query, {"since": _to_db(since), "limit": RECENT_BOOKING_LIMIT})
         return [self._to_booking(row) for row in rows]
 
     async def add_admin_alert(self, *, booking_uid: str, booking_user_uuid: str, alert: str) -> bool:
@@ -245,10 +251,11 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
         booking_user_uuid: str,
         reason: str,
         now: datetime,
+        detail: str | None = None,
     ) -> None:
         query = """
                 UPDATE club_access_booking
-                SET closed_at = :now, closed_reason = :reason
+                SET closed_at = :now, closed_reason = :reason, closed_detail = :detail
                 WHERE booking_uid = :booking_uid
                   AND booking_user_uuid = :booking_user_uuid
                   AND closed_at IS NULL
@@ -259,6 +266,7 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
                 "booking_uid": booking_uid,
                 "booking_user_uuid": booking_user_uuid,
                 "reason": reason,
+                "detail": detail,
                 "now": _to_db(now),
             },
         )
@@ -454,6 +462,7 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
             admin_alerts=tuple(row["admin_alerts"] or ()),
             closed_at=_utc_or_none(row["closed_at"]),
             closed_reason=row["closed_reason"],
+            closed_detail=row["closed_detail"],
         )
 
     @staticmethod

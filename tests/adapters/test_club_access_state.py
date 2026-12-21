@@ -23,6 +23,7 @@ def _booking_row(**overrides: object) -> dict:
         "admin_alerts": ["a1"],
         "closed_at": None,
         "closed_reason": None,
+        "closed_detail": None,
     }
     row.update(overrides)
     return row
@@ -212,7 +213,23 @@ async def test_close_booking_state_only_when_not_closed() -> None:
 
     query, values = sql.execute_calls[0]
     assert "closed_at IS NULL" in query
-    assert values == {"booking_uid": "b1", "booking_user_uuid": "u1", "reason": "paid", "now": NAIVE}
+    assert values == {"booking_uid": "b1", "booking_user_uuid": "u1", "reason": "paid", "detail": None, "now": NAIVE}
+
+
+async def test_close_booking_state_stores_the_detail() -> None:
+    sql = FakeSqlExecutor()
+
+    await ClubAccessStateDatabaseAdapter(sql).close_booking_state(
+        booking_uid="b1",
+        booking_user_uuid="u1",
+        reason="deadline_missed",
+        now=NOW,
+        detail="freeze",
+    )
+
+    query, values = sql.execute_calls[0]
+    assert "closed_detail = :detail" in query
+    assert values["detail"] == "freeze"
 
 
 async def test_unfinished_transfers_include_reassigned_without_completed_at() -> None:
@@ -468,14 +485,17 @@ async def test_reopen_booking_state_is_false_when_nothing_matched() -> None:
     assert await ClubAccessStateDatabaseAdapter(sql).reopen_booking_state(state=state, reasons=("paid",)) is False
 
 
-async def test_recent_booking_states_selects_by_first_message_or_closing() -> None:
+async def test_recent_booking_states_selects_open_or_recently_closed_newest_first_with_a_limit() -> None:
     sql = FakeSqlExecutor(fetch_all_result=[_booking_row()])
 
     rows = await ClubAccessStateDatabaseAdapter(sql).recent_booking_states(since=NOW)
 
     query, values = sql.fetch_all_calls[0]
-    assert "first_message_at >= :since OR closed_at >= :since" in query
-    assert values == {"since": NAIVE}
+    query = " ".join(query.split())
+    assert "WHERE closed_at IS NULL OR closed_at >= :since" in query
+    assert "ORDER BY COALESCE(closed_at, first_message_at) DESC" in query
+    assert "LIMIT :limit" in query
+    assert values == {"since": NAIVE, "limit": 200}
     assert [row.booking_uid for row in rows] == ["b1"]
 
 
