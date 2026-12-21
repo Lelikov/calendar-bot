@@ -302,6 +302,7 @@ class AppProvider(Provider):
         meeting_log: IMeetingLogController,
         log_db: IMeetingLogDatabaseAdapter,
         dashboard: IMeetingDashboardController,
+        club_access: IClubAccessController,
         settings: Settings,
     ) -> IMeetingSchedulerController:
         return MeetingSchedulerController(
@@ -315,6 +316,7 @@ class AppProvider(Provider):
             meeting_log=meeting_log,
             log_db=log_db,
             dashboard=dashboard,
+            club_access=club_access,
             settings=settings,
         )
 

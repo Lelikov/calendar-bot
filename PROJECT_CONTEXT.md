@@ -33,6 +33,11 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
     (the moment this service started making Zoom meetings; unset, it is `zoom_enabled_since`):
     such bookings are migrated only by this script, so a `failed` one stays without Zoom until the script is re-run.
   - Shipped in the Docker image: `python -m scripts.migrate_to_zoom [--apply]`.
+- `scripts/export_booking_users.py`
+  - `python -m scripts.export_booking_users > users.csv`: read-only CSV (`email,booking_user_uuid,name`, the import format of
+    the club admin page) of `get_unlocked_booking_users()`; the service user is left out, users without e-mail or uuid are
+    skipped and counted on stderr; names starting with `=`, `+`, `-`, `@`, tab or CR get a leading `'`. Nothing is written
+    anywhere else and no row is logged.
 - `scripts/rename_zoom_meetings.py`
   - One-off rename of the Zoom meetings of future bookings to the topic by psychologist and tariff (see
     `MeetingController`); dry run by default, `--apply` to write, safe to re-run. Logic in
@@ -63,7 +68,9 @@ through Dishka DI container (`app/ioc.py`) with `APP` and `REQUEST` scopes.
   - Protected by `admin-api-token` header; called by a minute cron.
   - Runs `MeetingSchedulerController.tick`: closes meetings, cleans up, reads Zoom Dashboard quality, repairs, and
     checks that Cal.com's Zoom license limits (`Team.zoomLicenseLimit`, `EventType.usesZoomLicense`) fit the
-    configured hosts. Answers `{"warned", "closed", "cleaned", "polled", "collected", "repaired"}` counts.
+    configured hosts, then runs the club access step. Answers `{"warned", "closed", "cleaned", "polled", "collected", "repaired"}`
+    plus `CLUB_RESULT_KEYS` (`club_windows`, `club_warned`, `club_transferred`, `club_locked`, `club_unlocked`) counts; counters only,
+    no identifiers; the keys are always present (zeros when the club is off, busy or its step failed).
 - `POST /webhook/zoom`
   - Validates Zoom signature (`x-zm-signature`, HMAC-SHA256 with the webhook secret token), rejects a
     `x-zm-request-timestamp` more than 90 minutes away from now (replay protection; the window covers Zoom's own retries) and answers the
@@ -142,6 +149,11 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - Minute tick: closes meetings at start + 54 min, runs queued cleanups, repairs unpublished/failed meetings
     and alerts admins when something stays stuck. Once-per-key alerts are marked sent only when delivered;
     undelivered "meeting restored" alerts are queued in the cache and retried every tick.
+  - The club access step (`IClubAccessController.run`) is the LAST step of the tick, after the license check, inside the same
+    per-step containment as the others: `except Exception` is logged and leaves the zeros in the result, a failure of any
+    earlier step never stops it, and cancellation is not swallowed. The scheduler does not look at the club switches: the
+    controller alone decides (`CLUB_ACCESS_ENABLED=false` -> zero counters, no calls). No tick-level lock is added; the step
+    has its own lock `club:access_step`.
   - A participant notified without a link ("it comes later"; `BookingController` marks them in the cache) gets the
     link once the repair publishes it: `TriggerEvent.MEETING_LINK_READY`.
   - 5 minutes before a meeting is closed its organizer is told so in Telegram, once
@@ -155,6 +167,11 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - Writes the chronological meeting log (`zoom_meeting_log`); never raises, returns whether the entry was written. An entry without `meeting_row_id`
     gets its owner from `zoom_meeting` by Zoom ID, or from the log itself for a recreated meeting.
 - `ClubAccessController` (`IClubAccessController`)
+  - Switching on, each step only by the owner's word (the previous image stays on the VM with a label): 1) migration
+    `004_club_access.sql` by hand (re-apply it where an earlier version already ran: it adds `closed_detail`); settings go to the
+    infra env file, secrets to the host's secret env file; 2) `CLUB_ACCESS_ENABLED=true` with `CLUB_ACCESS_DRY_RUN=true`, compare the
+    log with the owner's expectations; 3) `CLUB_ACCESS_DRY_RUN=false` and `CLUB_ACCESS_WINDOWS_ENABLED=true`; 4)
+    `CLUB_ACCESS_TRANSFERS_ENABLED=true` (warnings and transfers together); 5) `CLUB_ACCESS_LOCKS_ENABLED=true`.
   - One `run(now)` per tick under the non-blocking lock `club:access_step` (120 s); never raises, returns counts of
     `CLUB_RESULT_KEYS`. Modes: `off` (the tick does nothing at all), `dry`, `live`. Dry mode stops new decisions (no warnings, keep notices,
     attempts, closures by decision, window writes, cleanups or locks; it only logs `Club access dry run: ...`) but never the
