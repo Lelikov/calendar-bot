@@ -1930,3 +1930,13 @@ async def test_published_link_is_gone_for_a_cancelled_booking(env: Env) -> None:
     )
 
     assert link == PublishedLinkDTO("gone", None)
+
+
+async def test_published_link_without_a_short_link_falls_back_to_the_join_url(env: Env) -> None:
+    env.zoom_db.add(make_row(organizer=dataclasses.replace(ORGANIZER, email="new@x")))
+
+    link = await env.controller.published_link_locked(booking=reassigned_booking())
+
+    assert link.state == "ready"
+    assert link.url is not None
+    assert "zoom.test/o" in link.url

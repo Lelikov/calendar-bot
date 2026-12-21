@@ -389,7 +389,10 @@ class MeetingController(IMeetingController):
             return await self.reassign_organizer_locked(booking=current), current
 
     async def reassign_organizer_locked(self, *, booking: BookingDTO) -> str | None:
-        """Do the Zoom part of a reassignment; the caller holds the lock and passes the booking read under it."""
+        """Do the Zoom part of a reassignment; the caller holds the lock and passes the booking read under it.
+
+        The booking's status is not re-checked against Cal.com here beyond what the passed booking says.
+        """
         if booking.user is None:
             logger.error(f"Booking {booking.uid} has no organizer, Zoom registrant is not reassigned")
             return None
@@ -417,8 +420,12 @@ class MeetingController(IMeetingController):
     async def published_link_locked(self, *, booking: BookingDTO) -> PublishedLinkDTO:
         """Whether the booking's current psychologist can already be given a link. Caller holds the booking lock.
 
-        Reads the booking status and the meeting row only: no Zoom call. "ready" needs the row published for the
+        Reads the booking status and the meeting row; no Zoom call. "ready" needs the row published for the
         psychologist the booking has now, so a link of the previous psychologist is never handed to the new one.
+        The link is read from Shortify (bounded by the client's timeout); when Shortify errors or has no such link
+        the join url of the published row is returned instead. A row that is MANUAL, unpublished, missing or
+        registered for someone else is "pending": the repair job may still make it ready, but callers must not
+        wait on "pending" forever.
         """
         if booking.status != ACCEPTED_BOOKING_STATUS:
             return PublishedLinkDTO(state="gone", url=None)
@@ -432,7 +439,7 @@ class MeetingController(IMeetingController):
             or row.organizer.email != booking.user.email
         ):
             return PublishedLinkDTO(state="pending", url=None)
-        url = await self.get_meeting_url(booking)
+        url = await self.get_meeting_url(booking) or await self._url_without_shortener(booking, is_client=False)
         if url is None:
             return PublishedLinkDTO(state="pending", url=None)
         return PublishedLinkDTO(state="ready", url=url)

@@ -261,7 +261,13 @@ class BookingController:
     def _is_service_user(self, user_id: int | None) -> bool:
         return user_id is not None and user_id == self.settings.booking_service_user_id
 
-    async def _notify_previous_organizer(self, *, previous_id: int | None, version: int, current: BookingDTO) -> None:
+    async def _notify_previous_organizer(
+        self,
+        *,
+        previous_id: int | None,
+        version: int | None,
+        current: BookingDTO,
+    ) -> None:
         if previous_id is None or self._is_service_user(previous_id):
             return
         if current.user is not None and previous_id == current.user.id:
@@ -271,7 +277,7 @@ class BookingController:
             return
         await self._notify_once(
             booking=current,
-            key=f"{REASSIGN_PREVIOUS_KEY}:{version}:{previous.id}",
+            key=None if version is None else f"{REASSIGN_PREVIOUS_KEY}:{version}:{previous.id}",
             user=previous,
             trigger_event=TriggerEvent.BOOKING_CANCELLED,
             meeting_url=None,
@@ -282,7 +288,11 @@ class BookingController:
             return
         sent = await self._notify_once(
             booking=current,
-            key=f"{REASSIGN_NEW_KEY}:{current.assignment_version}:{current.user.id}",
+            key=(
+                None
+                if current.assignment_version is None
+                else f"{REASSIGN_NEW_KEY}:{current.assignment_version}:{current.user.id}"
+            ),
             user=current.user,
             trigger_event=TriggerEvent.BOOKING_CREATED,
             meeting_url=meeting_url,
@@ -294,30 +304,44 @@ class BookingController:
         self,
         *,
         booking: BookingDTO,
-        key: str,
+        key: str | None,
         user: UserDTO,
         trigger_event: TriggerEvent,
         meeting_url: str | None,
     ) -> bool:
-        """Send an organizer message unless this key already went out; marked only after the send did not raise.
+        """Send an organizer message unless this key was already claimed; True when it was sent.
 
-        The key carries the assignment version and the user, because a database without the version column reports
-        0 for every reassignment and the version alone would swallow the next one.
+        The key is claimed atomically BEFORE the send: two webhooks for one booking run one after another under
+        the booking lock, but the send happens after the lock, and a check-then-mark would let both send. A send
+        that raises gives the claim back, so a retry can deliver. The key carries the assignment version and the
+        user. No key (no version column in the database) means no dedupe, as before the club work.
         """
-        if await self.notification_state_controller.was_notified(room=booking.uid, key=key):
-            logger.info(f"Reassignment message {key} was already sent")
-            return False
-        await self.notification_controller.notify_organizer(
-            user=user,
-            booking=booking,
-            trigger_event=trigger_event,
-            meeting_url=meeting_url,
-        )
-        await self.notification_state_controller.mark_notified(
+        if key is None:
+            await self.notification_controller.notify_organizer(
+                user=user,
+                booking=booking,
+                trigger_event=trigger_event,
+                meeting_url=meeting_url,
+            )
+            return True
+        won = await self.notification_state_controller.claim_notification(
             room=booking.uid,
             ttl_seconds=meeting_link_ttl_seconds(booking),
             key=key,
         )
+        if not won:
+            logger.info(f"Reassignment message {key} was already sent")
+            return False
+        try:
+            await self.notification_controller.notify_organizer(
+                user=user,
+                booking=booking,
+                trigger_event=trigger_event,
+                meeting_url=meeting_url,
+            )
+        except BaseException:
+            await self.notification_state_controller.release_claim(room=booking.uid, key=key)
+            raise
         return True
 
     async def _handle_cancelled(self, booking_event: BookingEventDTO) -> None:

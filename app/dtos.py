@@ -178,7 +178,8 @@ class ResponseDTO(TypedDict):
 class BookingDTO:
     created_at: datetime
     end_time: datetime
-    assignment_version: int
+    # None while the fork's club migration is not applied: the database has no such column.
+    assignment_version: int | None
     ical_sequence: int
     id: int
     is_recorded: bool

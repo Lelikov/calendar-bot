@@ -1,9 +1,14 @@
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.controllers.booking import CALENDAR_PAY_CANCELLATION_PREFIX, BookingController
-from app.controllers.meet_notification_state import MEETING_LINK_PENDING_KEY, MEETING_LINK_SENT_KEY
+from app.controllers.meet_notification_state import (
+    MEETING_LINK_PENDING_KEY,
+    MEETING_LINK_SENT_KEY,
+    NotificationStateController,
+)
 from app.dtos import (
     BookingDTO,
     BookingEventDTO,
@@ -13,6 +18,7 @@ from app.dtos import (
     TriggerEvent,
 )
 from tests.factories import make_booking, make_settings, make_user
+from tests.fakes import FakeCache
 
 
 def make_event(trigger_event: TriggerEvent, **payload_overrides: object) -> BookingEventDTO:
@@ -41,6 +47,7 @@ class Env:
         self.notifications = AsyncMock()
         self.state = AsyncMock()
         self.state.was_notified.return_value = False
+        self.state.claim_notification.return_value = True
         self.controller = BookingController(
             db=self.db,
             meeting_controller=self.meeting,
@@ -126,8 +133,12 @@ async def test_reassign_failure_still_notifies_organizer(env: Env) -> None:
 
     await env.controller.handle_booking(make_event(TriggerEvent.BOOKING_PAYMENT_INITIATED))
 
-    assert env.notifications.notify_organizer.await_args.kwargs["meeting_url"] is None
-    assert env.notifications.notify_organizer.await_args.kwargs["trigger_event"] == TriggerEvent.BOOKING_CREATED
+    calls = env.notifications.notify_organizer.await_args_list
+    assert [call.kwargs["trigger_event"] for call in calls] == [
+        TriggerEvent.BOOKING_CANCELLED,
+        TriggerEvent.BOOKING_CREATED,
+    ]
+    assert [call.kwargs["meeting_url"] for call in calls] == [None, None]
 
 
 async def test_cancel_failure_does_not_stop_notifications(env: Env) -> None:
@@ -181,50 +192,151 @@ async def test_reminder_without_link_marks_client_pending(env: Env) -> None:
     assert pending_link_rooms(env) == ["booking-uid:client"]
 
 
-def notified_keys(env: Env) -> list[str]:
-    return [
-        call.kwargs["key"]
-        for call in env.state.mark_notified.await_args_list
-        if call.kwargs["key"].startswith("reassign_")
-    ]
+def claimed_keys(env: Env) -> list[str]:
+    return [call.kwargs["key"] for call in env.state.claim_notification.await_args_list]
+
+
+def use_real_state(env: Env) -> FakeCache:
+    cache = FakeCache()
+    env.controller.notification_state_controller = NotificationStateController(cache_controller=cache)
+    return cache
+
+
+def triggers_sent(env: Env) -> list[TriggerEvent]:
+    return [call.kwargs["trigger_event"] for call in env.notifications.notify_organizer.await_args_list]
 
 
 async def test_reassign_dedupe_keys_name_the_version_and_the_user(env: Env) -> None:
     await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
 
-    assert notified_keys(env) == ["reassign_prev:0:7", "reassign_new:0:1"]
-    rooms = {
-        call.kwargs["room"]
-        for call in env.state.mark_notified.await_args_list
-        if call.kwargs["key"].startswith("reassign_")
-    }
+    assert claimed_keys(env) == ["reassign_prev:0:7", "reassign_new:0:1"]
+    rooms = {call.kwargs["room"] for call in env.state.claim_notification.await_args_list}
     assert rooms == {"booking-uid"}
 
 
-async def test_reassign_notification_that_failed_to_send_is_not_marked_and_is_retried(env: Env) -> None:
-    sent: list[TriggerEvent] = []
+async def test_reassign_notification_that_failed_to_send_gives_the_claim_back_and_is_retried(env: Env) -> None:
+    cache = use_real_state(env)
+    failures = [RuntimeError("telegram is down")]
 
     async def deliver(**kwargs: object) -> None:
-        if kwargs["trigger_event"] == TriggerEvent.BOOKING_CREATED and not sent:
-            sent.append(TriggerEvent.BOOKING_CREATED)
-            msg = "telegram is down"
-            raise RuntimeError(msg)
+        if kwargs["trigger_event"] == TriggerEvent.BOOKING_CREATED and failures:
+            raise failures.pop()
 
     env.notifications.notify_organizer.side_effect = deliver
-    marked: set[str] = set()
-    env.state.was_notified.side_effect = lambda room, key: f"{key}:{room}" in marked
-    env.state.mark_notified.side_effect = lambda room, key, **_: marked.add(f"{key}:{room}")
 
     with pytest.raises(RuntimeError):
         await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
-    assert "reassign_new:0:1:booking-uid" not in marked
-    assert "reassign_prev:0:7:booking-uid" in marked
+    assert "reassign_new:0:1:booking-uid" not in cache.store
+    assert "reassign_prev:0:7:booking-uid" in cache.store
 
     await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
 
-    triggers = [call.kwargs["trigger_event"] for call in env.notifications.notify_organizer.await_args_list]
-    assert triggers == [TriggerEvent.BOOKING_CANCELLED, TriggerEvent.BOOKING_CREATED, TriggerEvent.BOOKING_CREATED]
-    assert "reassign_new:0:1:booking-uid" in marked
+    assert triggers_sent(env) == [
+        TriggerEvent.BOOKING_CANCELLED,
+        TriggerEvent.BOOKING_CREATED,
+        TriggerEvent.BOOKING_CREATED,
+    ]
+    assert "reassign_new:0:1:booking-uid" in cache.store
+
+
+async def test_two_concurrent_handlers_send_each_message_once(env: Env) -> None:
+    use_real_state(env)
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_send(**_: object) -> None:
+        started.set()
+        await release.wait()
+
+    env.notifications.notify_organizer.side_effect = slow_send
+
+    first = asyncio.create_task(env.controller.handle_reassigned_for_current(booking_uid="booking-uid"))
+    await started.wait()
+    second = asyncio.create_task(env.controller.handle_reassigned_for_current(booking_uid="booking-uid"))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(first, second)
+
+    assert sorted(triggers_sent(env)) == sorted([TriggerEvent.BOOKING_CANCELLED, TriggerEvent.BOOKING_CREATED])
+
+
+async def test_concurrent_notify_once_for_one_key_sends_once(env: Env, booking: BookingDTO) -> None:
+    use_real_state(env)
+    release = asyncio.Event()
+
+    async def slow_send(**_: object) -> None:
+        await release.wait()
+
+    env.notifications.notify_organizer.side_effect = slow_send
+    arguments = {
+        "booking": booking,
+        "key": "reassign_new:3:1",
+        "user": make_user(),
+        "trigger_event": TriggerEvent.BOOKING_CREATED,
+        "meeting_url": None,
+    }
+
+    tasks = [asyncio.create_task(env.controller._notify_once(**arguments)) for _ in range(2)]  # noqa: SLF001
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.gather(*tasks)
+
+    assert sorted(results) == [False, True]
+    assert env.notifications.notify_organizer.await_count == 1
+
+
+async def test_notify_once_gives_the_claim_back_when_the_send_is_cancelled(env: Env, booking: BookingDTO) -> None:
+    cache = use_real_state(env)
+    env.notifications.notify_organizer.side_effect = asyncio.CancelledError
+    arguments = {
+        "booking": booking,
+        "key": "reassign_new:3:1",
+        "user": make_user(),
+        "trigger_event": TriggerEvent.BOOKING_CREATED,
+        "meeting_url": None,
+    }
+
+    with pytest.raises(asyncio.CancelledError):
+        await env.controller._notify_once(**arguments)  # noqa: SLF001
+
+    assert cache.store == {}
+    env.notifications.notify_organizer.side_effect = None
+    assert await env.controller._notify_once(**arguments) is True  # noqa: SLF001
+
+
+async def test_without_an_assignment_version_every_webhook_notifies_again_as_before(env: Env) -> None:
+    unversioned = make_booking(user=make_user(id=1), reassign_by_id=7, assignment_version=None)
+    env.db.get_booking.return_value = unversioned
+    env.meeting.reassign_organizer.return_value = ("o", unversioned)
+
+    await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
+    await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
+
+    assert triggers_sent(env) == [TriggerEvent.BOOKING_CANCELLED, TriggerEvent.BOOKING_CREATED] * 2
+    env.state.claim_notification.assert_not_awaited()
+
+
+async def test_a_cancelled_zoom_step_propagates_and_nobody_is_told(env: Env) -> None:
+    env.meeting.reassign_organizer.side_effect = asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
+
+    env.notifications.notify_organizer.assert_not_awaited()
+    env.state.claim_notification.assert_not_awaited()
+
+
+async def test_current_organizer_missing_under_the_lock_sends_nothing_and_marks_nothing(env: Env) -> None:
+    vanished = make_booking(user=None, reassign_by_id=7)
+    env.meeting.reassign_organizer.return_value = (None, vanished)
+
+    await env.controller.handle_reassigned_for_current(booking_uid="booking-uid")
+
+    env.notifications.notify_organizer.assert_not_awaited()
+    env.state.claim_notification.assert_not_awaited()
+    env.state.mark_notified.assert_not_awaited()
 
 
 async def test_reassign_does_not_tell_the_current_organizer_they_lost_the_booking(env: Env) -> None:

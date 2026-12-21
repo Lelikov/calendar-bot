@@ -215,7 +215,7 @@ async def test_get_organizer_bookings_returns_one_dto_per_booking_for_several_at
     ]
 
 
-async def test_booking_without_the_fork_column_reads_assignment_version_zero() -> None:
+async def test_booking_without_the_fork_column_reads_assignment_version_none() -> None:
     row = {key: value for key, value in BASE_BOOKING_ROW.items() if key != "assignmentVersion"}
     sql = FakeSqlExecutor(fetch_one_result=row, fetch_all_result=[row])
     adapter = BookingDatabaseAdapter(sql)
@@ -225,4 +225,4 @@ async def test_booking_without_the_fork_column_reads_assignment_version_zero() -
     [organizer] = await adapter.get_organizer_bookings(user_id=10, ends_after=NOW)
 
     assert booking is not None
-    assert (booking.assignment_version, listed.assignment_version, organizer.assignment_version) == (0, 0, 0)
+    assert (booking.assignment_version, listed.assignment_version, organizer.assignment_version) == (None, None, None)

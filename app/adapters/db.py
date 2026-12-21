@@ -355,7 +355,7 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
             id=row["id"],
             uid=row["uid"],
             # Absent until the fork's club migration is applied: the bot's ordinary work must not depend on it.
-            assignment_version=row.get("assignmentVersion", 0),
+            assignment_version=row.get("assignmentVersion", None),
             user_id=row["userId"],
             event_type_id=row["eventTypeId"],
             title=row["title"],

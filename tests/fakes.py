@@ -115,6 +115,12 @@ class FakeCache:
     async def delete(self, key: str) -> None:
         self.store.pop(key, None)
 
+    async def set_if_absent(self, key: str, value: Any, ttl_seconds: int | None = None) -> bool:
+        if self._alive(key):
+            return False
+        self.store[key] = (value, None if ttl_seconds is None else self.clock() + ttl_seconds)
+        return True
+
     async def acquire_lock(self, *, key: str, ttl_seconds: int) -> str | None:
         if self._alive(key):
             return None

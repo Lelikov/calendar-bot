@@ -176,3 +176,41 @@ async def test_stale_operation_does_not_touch_zoom_or_new_host() -> None:
     assert created == [(3, TriggerEvent.BOOKING_CREATED, LINK)]
     assert sorted(entry[0] for entry in harness.sent() if entry[1] == TriggerEvent.BOOKING_CANCELLED) == [1, 2]
     assert all(entry[0] != 2 or entry[2] is None for entry in harness.sent())
+
+
+async def test_without_a_version_a_returning_psychologist_is_told_every_time() -> None:
+    """No assignmentVersion column: no dedupe, exactly as production before the club work. A -> B, B -> A, A -> B."""
+    harness = Harness()
+    await harness.prepare_zoom_for(PSYCHOLOGISTS[1])
+    for user, by in ((PSYCHOLOGISTS[2], 1), (PSYCHOLOGISTS[1], 2), (PSYCHOLOGISTS[2], 1)):
+        harness.booking = dataclasses.replace(
+            harness.state(user=user, reassign_by_id=by, version=0),
+            assignment_version=None,
+        )
+        await harness.webhook()
+
+    sent = harness.sent()
+    assert [entry[:2] for entry in sent if entry[0] == 2] == [
+        (2, TriggerEvent.BOOKING_CREATED),
+        (2, TriggerEvent.BOOKING_CANCELLED),
+        (2, TriggerEvent.BOOKING_CREATED),
+    ]
+    assert [entry[:2] for entry in sent if entry[0] == 1] == [
+        (1, TriggerEvent.BOOKING_CANCELLED),
+        (1, TriggerEvent.BOOKING_CREATED),
+        (1, TriggerEvent.BOOKING_CANCELLED),
+    ]
+
+
+async def test_without_a_version_the_identical_webhook_notifies_again_as_production_does_today() -> None:
+    harness = Harness()
+    await harness.prepare_zoom_for(PSYCHOLOGISTS[1])
+    harness.booking = dataclasses.replace(
+        harness.state(user=PSYCHOLOGISTS[2], reassign_by_id=1, version=0),
+        assignment_version=None,
+    )
+
+    await harness.webhook()
+    await harness.webhook()
+
+    assert len(harness.sent()) == 4

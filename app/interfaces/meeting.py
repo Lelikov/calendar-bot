@@ -44,6 +44,10 @@ class INotificationStateController(Protocol):
 
     async def clear_notified(self, *, room: str, key: str) -> None: ...
 
+    async def claim_notification(self, *, room: str, ttl_seconds: int, key: str) -> bool: ...
+
+    async def release_claim(self, *, room: str, key: str) -> None: ...
+
 
 class IMeetingLogController(Protocol):
     async def record_bot(
