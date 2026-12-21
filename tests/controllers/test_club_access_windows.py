@@ -817,17 +817,22 @@ async def test_transfers_switched_off_with_promised_transfers_runs_switch_off_ha
     assert env.reassign.calls == []
 
 
-async def test_locks_are_applied_only_when_enabled() -> None:
+async def test_locks_are_applied_when_enabled_and_live_but_not_in_dry_mode_with_locks_off() -> None:
     off = Env()
     off_seams = off.seams()
+    dry_off = Env(club_access_dry_run=True)
+    dry_off_seams = dry_off.seams()
     on = Env(club_access_locks_enabled=True)
     on_seams = on.seams()
-    for scenario in (off, on):
+    for scenario in (off, dry_off, on):
         scenario.add_user(1)
         scenario.snapshot(make_access(1))
         await scenario.run()
 
-    off_seams["_apply_locks"].assert_not_awaited()
+    dry_off_seams["_apply_locks"].assert_not_awaited()
+    # Live with the switch off still runs it: the unlocks are the safe direction, and it plans no new lock.
+    off_seams["_apply_locks"].assert_awaited_once()
+    assert off_seams["_apply_locks"].await_args.kwargs["plan"].locks == []
     on_seams["_apply_locks"].assert_awaited_once()
     assert on_seams["_apply_locks"].await_args.kwargs["mode"] == "live"
 
@@ -1003,7 +1008,7 @@ async def test_a_user_without_a_row_who_leaves_the_club_is_cleaned_later(env: En
 async def test_an_existing_row_is_never_downgraded(env: Env) -> None:
     env.add_user(1, locked_by_club=True, locked=True)
     await env.add_state(1, locked_by_us=True)
-    env.snapshot(make_access(1, state_version="v9"))
+    env.snapshot(make_access(1, state_version="v9", unpaid_from=NOW - timedelta(days=1), freeze_starts_at=None))
 
     await env.run()
 
@@ -1107,7 +1112,7 @@ async def test_planning_seams_are_pure_and_get_the_normalised_inputs() -> None:
     await env.run()
 
     assert set(plan_transfers.await_args.kwargs) == {"mode", "now", "items", "users"}
-    assert set(plan_locks.await_args.kwargs) == {"now", "items", "users", "state_rows"}
+    assert set(plan_locks.await_args.kwargs) == {"now", "items", "users", "state_rows", "new_locks"}
     assert plan_transfers.await_args.kwargs["mode"] == "live"
     assert list(plan_locks.await_args.kwargs["state_rows"]) == [uid(1)]
     for mock in (plan_transfers, plan_locks):
@@ -1127,6 +1132,18 @@ async def test_planning_seams_are_not_called_when_their_switch_is_off(env: Env) 
     await env.run()
 
     plan_transfers.assert_not_awaited()
+    # Live, the lock plan still runs for the unlocks (the safe direction), but it may plan no new lock.
+    assert plan_locks.await_args.kwargs["new_locks"] is False
+
+
+async def test_the_lock_plan_is_not_called_in_dry_mode_with_locks_off() -> None:
+    env = Env(club_access_dry_run=True)
+    plan_locks = AsyncMock(return_value=[])
+    env.controller._plan_locks = plan_locks  # type: ignore[method-assign]  # noqa: SLF001
+    env.snapshot()
+
+    await env.run()
+
     plan_locks.assert_not_awaited()
 
 

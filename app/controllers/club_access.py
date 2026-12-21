@@ -149,6 +149,9 @@ class ClubPlan:
     users as read in planning (their window fields are the values BEFORE this tick's writes). `state_rows` holds the
     existing `club_access_user` rows plus the new ones of `new_state_rows` (as they are after applying).
     `new_state_rows` is bookkeeping: created before a user's window write, not counted toward the limit.
+    `window_writes` holds the non-null window writes (counted); `window_clears` the clearing of all three columns of
+    a psychologist the snapshot no longer shows as unpaid or frozen (the safe direction: not counted, done over the
+    limit).
     `transfers` holds only the attempts to hand a booking over (counted toward the limit); `transfer_notes` holds the
     other transfer decisions (warnings, keep notices, closures), which are not counted. `gone_rows` are open rows
     whose consultation is over, cancelled or with another psychologist: closed silently, not counted.
@@ -163,6 +166,7 @@ class ClubPlan:
     state_rows: dict[str, ClubUserStateDTO] = field(default_factory=dict)
     new_state_rows: list[ClubUserStateDTO] = field(default_factory=list)
     window_writes: list[WindowWrite] = field(default_factory=list)
+    window_clears: list[WindowWrite] = field(default_factory=list)
     cleanups: list[ClubUserStateDTO] = field(default_factory=list)
     transfers: list[PlannedTransfer] = field(default_factory=list)
     transfer_notes: list[PlannedTransfer] = field(default_factory=list)
@@ -205,6 +209,11 @@ def _windows_differ(*, user: ClubUserDTO, access: ClubAccessDTO) -> bool:
         and _same_instant(user.club_freeze_start, access.freeze_starts_at)
         and _same_instant(user.club_freeze_end, access.freeze_ends_at)
     )
+
+
+def _clears(access: ClubAccessDTO) -> bool:
+    """Tell whether the club gives no window at all, so writing it empties the three columns."""
+    return access.unpaid_from is None and access.freeze_starts_at is None and access.freeze_ends_at is None
 
 
 def _seconds(delta: timedelta) -> str:
@@ -393,7 +402,10 @@ class ClubAccessController(IClubAccessController):
                 count=str(plan.change_count),
                 limit=str(limit),
             )
-            # Nothing new is written, but unlocks and the tail of earlier locks are the safe direction.
+            # No new window, hand-over or lock is written, but the clearing of windows, the unlocks and the tail of
+            # earlier locks are the safe direction.
+            cleared, _ = await self._write_windows(mode=mode, writes=plan.window_clears, skip=set())
+            counts["club_windows"] += cleared
             counts["club_unlocked"] += (await self._apply_unlocks(mode=mode, now=now, plan=plan))["club_unlocked"]
             await self._finish_locks(mode=mode, now=now, plan=plan)
             return
@@ -402,8 +414,10 @@ class ClubAccessController(IClubAccessController):
             return
 
         failed_rows = await self._create_state_rows(mode=mode, plan=plan)
-        written, windows_incomplete = await self._write_windows(mode=mode, plan=plan, skip=failed_rows)
-        counts["club_windows"] += written
+        written, windows_incomplete = await self._write_windows(mode=mode, writes=plan.window_clears, skip=set())
+        more, incomplete = await self._write_windows(mode=mode, writes=plan.window_writes, skip=failed_rows)
+        counts["club_windows"] += written + more
+        windows_incomplete = windows_incomplete or incomplete
         counts["club_unlocked"] += await self._cleanup(mode=mode, now=now, plan=plan)
         windows_incomplete = windows_incomplete or bool(failed_rows)
 
@@ -421,7 +435,7 @@ class ClubAccessController(IClubAccessController):
             self._add(counts, await self._close_while_paused(mode=mode, now=now, plan=plan))
         if not transfers_on:
             self._add(counts, await self._handle_switch_off(mode=mode, now=now, plan=plan))
-        if self.settings.club_access_locks_enabled:
+        if self.settings.club_access_locks_enabled or mode == "live":
             self._add(counts, await self._apply_locks(mode=mode, now=now, plan=plan))
         await self._finish_locks(mode=mode, now=now, plan=plan)
 
@@ -546,13 +560,7 @@ class ClubAccessController(IClubAccessController):
             if key not in state_rows
         ]
         all_rows = {**state_rows, **{row.booking_user_uuid: row for row in new_rows}}
-        window_writes: list[WindowWrite] = []
-        if self.settings.club_access_windows_enabled:
-            window_writes = [
-                WindowWrite(user=users[key], access=access)
-                for key, access in items.items()
-                if _windows_differ(user=users[key], access=access)
-            ]
+        window_writes, window_clears = self._plan_windows(mode=mode, items=items, users=users)
         transfers: list[PlannedTransfer] = []
         due_total = 0
         transfer_notes: list[PlannedTransfer] = []
@@ -570,8 +578,17 @@ class ClubAccessController(IClubAccessController):
             transfer_notes = [item for item in planned if item.kind != "due"]
         locks: list[PlannedLock] = []
         unlocks: list[PlannedLock] = []
-        if self.settings.club_access_locks_enabled:
-            planned_locks = await self._plan_locks(now=now, items=items, users=users, state_rows=all_rows)
+        locks_on = self.settings.club_access_locks_enabled
+        # The safe direction: a psychologist who is paid again gets their lock released and their windows cleared
+        # whatever the switches say, as long as the step is live. New locks and windows need their switch.
+        if locks_on or mode == "live":
+            planned_locks = await self._plan_locks(
+                now=now,
+                items=items,
+                users=users,
+                state_rows=all_rows,
+                new_locks=locks_on,
+            )
             unlocks = [item for item in planned_locks if item.kind == "unlock"]
             locks = [item for item in planned_locks if item.kind == "lock"]
             if locks and not self._locks_allowed(mode=mode):
@@ -582,6 +599,7 @@ class ClubAccessController(IClubAccessController):
             state_rows=all_rows,
             new_state_rows=new_rows,
             window_writes=window_writes,
+            window_clears=window_clears,
             cleanups=cleanups,
             transfers=transfers,
             transfer_notes=transfer_notes,
@@ -590,6 +608,27 @@ class ClubAccessController(IClubAccessController):
             locks=locks,
             unlocks=unlocks,
         )
+
+    def _plan_windows(
+        self,
+        *,
+        mode: WorkMode,
+        items: dict[str, ClubAccessDTO],
+        users: dict[str, ClubUserDTO],
+    ) -> tuple[list[WindowWrite], list[WindowWrite]]:
+        """Split the differences into non-null writes (they need the switch) and clears (live, whatever the switch)."""
+        writes: list[WindowWrite] = []
+        clears: list[WindowWrite] = []
+        windows_on = self.settings.club_access_windows_enabled
+        for key, access in items.items():
+            if not _windows_differ(user=users[key], access=access):
+                continue
+            if _clears(access):
+                if windows_on or mode == "live":
+                    clears.append(WindowWrite(user=users[key], access=access))
+            elif windows_on:
+                writes.append(WindowWrite(user=users[key], access=access))
+        return writes, clears
 
     def _locks_allowed(self, *, mode: WorkMode) -> bool:
         """Allow new locks only with admin chats: the give-up alert is the one signal of a psychologist not told."""
@@ -876,11 +915,14 @@ class ClubAccessController(IClubAccessController):
         items: dict[str, ClubAccessDTO],
         users: dict[str, ClubUserDTO],
         state_rows: dict[str, ClubUserStateDTO],
+        new_locks: bool = True,
     ) -> list[PlannedLock]:
-        """Locks to set and clear this tick; reads only, called only when locks are on.
+        """Locks to set and clear this tick; reads only.
 
-        Only a psychologist who has lost access now can need a lock, and only then are their bookings read.
-        A lock that is not ours (set by hand, or by an earlier crash before our state write) is never touched.
+        With `new_locks` off (the locks switch is off) only the unlocks and reconciliations are planned: a lock of
+        ours is released when access is back, whatever the switch says. Only a psychologist who has lost access now
+        can need a lock, and only then are their bookings read. A lock that is not ours (set by hand, or by an
+        earlier crash before our state write) is never touched.
         """
         planned: list[PlannedLock] = []
         for key in sorted(items):
@@ -893,7 +935,13 @@ class ClubAccessController(IClubAccessController):
                 updated_at=now,
             )
             try:
-                found = await self._plan_user_lock(now=now, access=items[key], user=user, state=state)
+                found = await self._plan_user_lock(
+                    now=now,
+                    access=items[key],
+                    user=user,
+                    state=state,
+                    new_locks=new_locks,
+                )
             except Exception as error:  # noqa: BLE001
                 logger.error(  # noqa: TRY400
                     f"Lock of booking user {user.uuid} was not planned: {type(error).__name__}",
@@ -910,12 +958,13 @@ class ClubAccessController(IClubAccessController):
         access: ClubAccessDTO,
         user: ClubUserDTO,
         state: ClubUserStateDTO,
+        new_locks: bool,
     ) -> PlannedLock | None:
         unpaid = unpaid_now(now=now, access=access)
         lock = PlannedLock(kind="lock", user=user, access=access, state=state)
         unlock = PlannedLock(kind="unlock", user=user, access=access, state=state, booking_write=user.locked_by_club)
         if not state.locked_by_us:
-            if user.locked_by_club or not unpaid:
+            if user.locked_by_club or not unpaid or not new_locks:
                 return None
             bookings = await self._organizer_bookings(user=user, now=now)
             return lock if may_lock(now=now, access=access, bookings=bookings) else None
@@ -926,6 +975,8 @@ class ClubAccessController(IClubAccessController):
             return None if user.locked_by_club else replace(unlock, booking_write=False)
         if user.locked_by_club:
             return None  # started and written: the confirmation is finished when applying
+        if not new_locks:
+            return None  # started, never written, still unpaid: it waits until locks are switched on
         # Started but never written: finish it while it is still allowed, otherwise forget the intent.
         bookings = await self._organizer_bookings(user=user, now=now)
         return lock if may_lock(now=now, access=access, bookings=bookings) else replace(unlock, booking_write=False)
@@ -948,15 +999,22 @@ class ClubAccessController(IClubAccessController):
                 failed.add(row.booking_user_uuid)
         return failed
 
-    async def _write_windows(self, *, mode: WorkMode, plan: ClubPlan, skip: set[str]) -> tuple[int, bool]:
+    async def _write_windows(
+        self,
+        *,
+        mode: WorkMode,
+        writes: list[WindowWrite],
+        skip: set[str],
+    ) -> tuple[int, bool]:
         written = 0
         incomplete = False
-        for write in plan.window_writes:
+        for write in writes:
             uuid = write.user.uuid
             if uuid.lower() in skip:
                 continue
             if mode == "dry":
-                logger.info(f"Club access dry run: write_windows for booking user {uuid}")
+                action = "clear_windows" if _clears(write.access) else "write_windows"
+                logger.info(f"Club access dry run: {action} for booking user {uuid}")
                 written += 1
                 continue
             try:
@@ -970,9 +1028,7 @@ class ClubAccessController(IClubAccessController):
                 logger.error(f"Club windows of booking user {uuid} were not written: {type(error).__name__}")  # noqa: TRY400
                 incomplete = True
                 continue
-            access = write.access
-            cleared = access.unpaid_from is None and access.freeze_starts_at is None and access.freeze_ends_at is None
-            log_action("clear_windows" if cleared else "write_windows", booking_user_uuid=uuid)
+            log_action("clear_windows" if _clears(write.access) else "write_windows", booking_user_uuid=uuid)
             written += 1
         return written, incomplete
 

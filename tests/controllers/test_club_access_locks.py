@@ -271,35 +271,37 @@ async def test_locked_psychologist_still_gets_club_messages() -> None:
     assert env.flag() is True
 
 
-async def test_locks_disabled_switch() -> None:
+async def test_locks_disabled_switch_sets_no_new_lock_but_releases_the_paid_and_finishes_what_was_started() -> None:
     env = LockEnv(club_access_locks_enabled=False)
     env.person(1)  # unpaid, would be locked
-    env.person(2, unpaid=False, locked_by_club=True)  # paid, would be unlocked
+    env.person(2, unpaid=False, locked_by_club=True)  # paid, our lock: released although locks are off
     env.person(3, locked_by_club=True)  # a confirmed lock of ours whose notice is owed
     env.person(4, locked_by_club=True)  # a lock started and written, not yet confirmed
     env.person(5, unpaid=False, locked_by_club=True)  # an unlock started, the booking write not done
+    env.person(6)  # a lock started and never written, still unpaid: it waits for the switch
     await env.own(2)
     await env.own(3, lock_notice="lock_unpaid", lock_notice_since=NOW - MINUTE)
     await env.own(4, lock_pending=True)
     await env.own(5, lock_notice="unlock", lock_notice_since=NOW - MINUTE)
-    env.controller._plan_locks = AsyncMock(return_value=[])  # type: ignore[method-assign]  # noqa: SLF001
+    await env.own(6, lock_pending=True)
 
-    assert await env.tick() == ZEROS
+    assert await env.tick() == {**ZEROS, "club_unlocked": 2}
 
-    env.controller._plan_locks.assert_not_awaited()  # noqa: SLF001
-    assert env.lock_writes == []
+    assert sorted(env.lock_writes) == [(2, False), (5, False)]
     assert env.flag(1) is False
-    assert env.flag(2) is True  # nobody is unlocked, nobody is locked
-    assert env.lock_row(2).locked_by_us is True
-    assert env.chat(1) == env.chat(2) == []
+    assert env.flag(2) is False
+    assert env.lock_row(2).locked_by_us is False
+    assert env.chat(1) == []
+    assert env.chat(2) == [UNLOCKED]  # told once
     # the finishing of what was started goes on
     assert env.chat(3) == [LOCKED]
     assert env.lock_row(3).lock_notice is None
     assert env.chat(4) == [LOCKED]
     assert env.lock_row(4).lock_pending is False
-    assert env.chat(5) == []  # the lock is still there: nobody is told it is gone
-    assert env.lock_row(5).lock_notice == "unlock"
-    assert env.flag(5) is True
+    assert env.flag(5) is False
+    assert env.chat(5) == [UNLOCKED]
+    assert env.lock_row(6).lock_pending is True
+    assert env.flag(6) is False
 
 
 # The state machine.
