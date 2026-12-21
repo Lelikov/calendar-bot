@@ -1411,12 +1411,33 @@ class ClubAccessController(IClubAccessController):
     async def _first_message(self, *, mode: WorkMode, now: datetime, note: PlannedTransfer) -> int:
         """Tell the psychologist what will happen, then store the decision; returns 1 for a stored warning.
 
+        The hour to pay is counted from the moment the message goes out: the clock is read again right before the
+        first attempt to send, the decision is made again at that moment, and the time in the text and
+        `first_message_at` come from it. `now` (the start of the tick) only chooses what is planned.
         The alerts the decision owes (keep, undelivered) are sent by the delivery pass of the tick.
         """
         booking, user = note.booking, note.user
         if mode == "dry":
             logger.info(f"Club access dry run: {note.kind} booking {booking.uid} for {user.uuid}")
             return int(note.kind == "warn")
+        sent_at = max(self.clock(), now)
+        decided = self._first_decision(
+            now=sent_at,
+            timings=self._timings(),
+            user=user,
+            booking=booking,
+            reason=note.reason or "unpaid",
+            reopen=note.reopen,
+        )
+        if decided is None:
+            logger.info("The warning is not due on the fresh clock, it waits", booking_uid=booking.uid)
+            return 0
+        if decided.kind != note.kind:
+            logger.info(
+                f"The first decision changed from {note.kind} to {decided.kind} on the fresh clock",
+                booking_uid=booking.uid,
+            )
+        note = decided
         text = self._first_text(note=note)
         outcome = await self._send_to_user(user=user, text=text, booking_uid=booking.uid)
         state = ClubBookingStateDTO(
@@ -1424,7 +1445,7 @@ class ClubAccessController(IClubAccessController):
             booking_user_uuid=user.uuid.lower(),
             decision="transfer" if note.kind == "warn" else "keep",
             transfer_not_before=note.transfer_not_before,
-            first_message_at=now,
+            first_message_at=sent_at,
             message_delivered=outcome == "delivered",
         )
         if note.reopen:

@@ -352,6 +352,53 @@ async def test_late_knowledge_between_30h_and_25h_waits_one_hour(env: TransferEn
     assert len(env.fork_calls("reassign")) == 1
 
 
+async def test_the_hour_to_pay_counts_from_the_moment_the_warning_is_sent(env: TransferEnv) -> None:
+    env.book(start=hours(28))
+    env.drift = timedelta(minutes=2)  # the club step runs two minutes after the tick began
+    await env.tick()
+    sent_at = NOW + timedelta(minutes=2)
+    row = env.row()
+    assert (row.first_message_at, row.transfer_not_before) == (sent_at, sent_at + timedelta(hours=1))
+    promised = f", {(sent_at + timedelta(hours=1)).astimezone(pytz.timezone('Europe/Moscow')):%H:%M}</b> (Москва)"
+    assert promised in env.to_chat(1)[0]
+    env.hand_over()
+
+    await env.tick(NOW + timedelta(minutes=60))
+    assert env.fork_calls() == []
+    await env.tick(NOW + timedelta(minutes=62))
+
+    assert len(env.fork_calls("reassign")) == 1
+    created = env.state_db.transfers["b1:k1"].created_at
+    assert created - row.first_message_at >= timedelta(hours=1)
+
+
+async def test_a_delay_that_leaves_no_full_hour_before_the_deadline_keeps_the_booking(env: TransferEnv) -> None:
+    # 25h01m ahead: at the tick's start there is one full hour before start - 24h, after two minutes there is not
+    env.book(start=hours(25) + MINUTE)
+    env.drift = timedelta(minutes=2)
+
+    await env.tick()
+
+    row = env.row()
+    assert (row.decision, row.transfer_not_before) == ("keep", None)
+    assert row.first_message_at == NOW + timedelta(minutes=2)
+    assert "передадут" not in env.to_chat(1)[0]
+    assert "остаётся за тобой" in env.to_chat(1)[0]
+    assert len(env.admin_texts()) == 1
+    assert "после истечения срока" in env.admin_texts()[0]
+    await env.tick(NOW + timedelta(hours=1, minutes=2))
+    assert env.fork_calls() == []
+
+
+async def test_the_same_booking_without_a_delay_is_still_warned_about_a_transfer(env: TransferEnv) -> None:
+    env.book(start=hours(25) + MINUTE)
+
+    await env.tick()
+
+    assert env.row().decision == "transfer"
+    assert env.row().transfer_not_before == NOW + timedelta(hours=1)
+
+
 async def test_late_knowledge_after_25h_keeps_without_threat(env: TransferEnv) -> None:
     env.book(start=hours(25))
 
