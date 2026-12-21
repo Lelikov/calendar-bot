@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from structlog.testing import capture_logs
 
-from app.controllers.club_access import CLUB_RESULT_KEYS, ClubAccessController, PlannedTransfer
+from app.controllers.club_access import CLUB_RESULT_KEYS, ClubAccessController, PlannedLock, PlannedTransfer
 from app.controllers.club_transfer import ClubTransferCompleter
 from app.dtos import (
     ClubAccessDTO,
@@ -80,6 +80,21 @@ def user_windows(user: ClubUserDTO) -> tuple[datetime | None, datetime | None, d
 
 def planned_due(number: int) -> PlannedTransfer:
     return PlannedTransfer(kind="due", user=make_user(1), booking=make_booking(uid=f"due-{number}"))
+
+
+def planned_lock(number: int, kind: str = "lock") -> PlannedLock:
+    return PlannedLock(
+        kind=kind,  # type: ignore[arg-type]
+        user=make_user(number),
+        access=make_access(number),
+        state=ClubUserStateDTO(
+            booking_user_uuid=uid(number),
+            user_id=number,
+            state_version="v0",
+            locked_by_us=kind == "unlock",
+            updated_at=NOW,
+        ),
+    )
 
 
 class Env:
@@ -1105,7 +1120,7 @@ async def test_planned_lists_reach_the_applying_seams() -> None:
     env = Env(club_access_transfers_enabled=True, club_access_locks_enabled=True)
     seams = env.seams()
     env.controller._plan_transfers = AsyncMock(return_value=[planned_due(1), planned_due(2)])  # type: ignore[method-assign]  # noqa: SLF001
-    env.controller._plan_locks = AsyncMock(return_value=["l1"])  # type: ignore[method-assign]  # noqa: SLF001
+    env.controller._plan_locks = AsyncMock(return_value=[planned_lock(1)])  # type: ignore[method-assign]  # noqa: SLF001
     env.snapshot()
 
     await env.run()
@@ -1114,13 +1129,13 @@ async def test_planned_lists_reach_the_applying_seams() -> None:
         "due-1",
         "due-2",
     ]
-    assert seams["_apply_locks"].await_args.kwargs["plan"].locks == ["l1"]
+    assert seams["_apply_locks"].await_args.kwargs["plan"].locks == [planned_lock(1)]
 
 
 async def test_planned_locks_count_toward_the_limit() -> None:
     env = Env(club_access_locks_enabled=True)
     seams = env.seams()
-    env.controller._plan_locks = AsyncMock(return_value=[f"lock-{n}" for n in range(11)])  # type: ignore[method-assign]  # noqa: SLF001
+    env.controller._plan_locks = AsyncMock(return_value=[planned_lock(n) for n in range(1, 12)])  # type: ignore[method-assign]  # noqa: SLF001
     env.add_user(1, club_unpaid_from=NOW)
     await env.add_state(1)
     env.snapshot(make_access(1, unpaid_from=NOW, freeze_starts_at=None, freeze_ends_at=None))

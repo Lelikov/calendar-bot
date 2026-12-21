@@ -14,12 +14,13 @@ from unittest.mock import AsyncMock
 
 from structlog.testing import capture_logs
 
-from app.controllers.club_access_messages import locked_notice, unlocked_notice
+from app.controllers.club_access_messages import admin_alert, locked_notice, unlocked_notice
 from app.dtos import ClubUserStateDTO
 from app.interfaces.club_access import ClubAccessError
 from tests.controllers.test_club_access_transfers import (
     COMMERCIAL,
     MINUTE,
+    UNPAID_FROM,
     TransferEnv,
     hours,
     outcome,
@@ -111,7 +112,8 @@ async def test_lock_waits_for_the_end_of_the_last_unpaid_consultation() -> None:
 
     before = await env.tick(NOW)
     middle = await env.tick(hours(1.5))
-    assert (before, middle) == (ZEROS, ZEROS)
+    last_minute = await env.tick(hours(2) - MINUTE)
+    assert (before, middle, last_minute) == (ZEROS, ZEROS, ZEROS)
     assert env.lock_writes == []
 
     at_the_end = await env.tick(hours(2))
@@ -158,6 +160,29 @@ async def test_commercial_booking_weeks_ahead_postpones_lock() -> None:
     assert env.lock_writes == []
     assert env.state_db.user_rows[uid(1)].locked_by_us is False
     assert env.chat() == []
+
+    start = NOW + timedelta(weeks=3)
+    assert await env.tick(start + timedelta(hours=1) - MINUTE) == ZEROS
+    assert await env.tick(start + timedelta(hours=1)) == {**ZEROS, "club_locked": 1}
+    assert env.lock_writes == [(1, True)]
+
+
+async def test_the_lock_waits_for_the_end_of_the_grace_period() -> None:
+    env = LockEnv()
+    env.person(1)
+    env.accesses[1] = make_access(
+        1,
+        unpaid_from=UNPAID_FROM,
+        grace_until=hours(2),
+        freeze_starts_at=None,
+        freeze_ends_at=None,
+    )
+
+    assert await env.tick(hours(2) - MINUTE) == ZEROS
+    assert env.lock_writes == []
+
+    assert await env.tick(hours(2)) == {**ZEROS, "club_locked": 1}
+    assert env.lock_writes == [(1, True)]
 
 
 async def test_point_check_showing_payment_prevents_lock() -> None:
@@ -248,9 +273,13 @@ async def test_locked_psychologist_still_gets_club_messages() -> None:
 
 async def test_locks_disabled_switch() -> None:
     env = LockEnv(club_access_locks_enabled=False)
-    env.person(1)
-    env.person(2, unpaid=False, locked_by_club=True)
-    await env.own(2, lock_notice="unlock", lock_notice_since=NOW)
+    env.person(1)  # unpaid, would be locked
+    env.person(2, unpaid=False, locked_by_club=True)  # paid, would be unlocked
+    env.person(3, locked_by_club=True)  # a confirmed lock of ours whose notice is owed
+    env.person(4, locked_by_club=True)  # a lock started and written, not yet confirmed
+    await env.own(2)
+    await env.own(3, lock_notice="lock_unpaid", lock_notice_since=NOW - MINUTE)
+    await env.own(4, lock_pending=True)
     env.controller._plan_locks = AsyncMock(return_value=[])  # type: ignore[method-assign]  # noqa: SLF001
 
     assert await env.tick() == ZEROS
@@ -258,9 +287,14 @@ async def test_locks_disabled_switch() -> None:
     env.controller._plan_locks.assert_not_awaited()  # noqa: SLF001
     assert env.lock_writes == []
     assert env.flag(1) is False
-    assert env.flag(2) is True
+    assert env.flag(2) is True  # nobody is unlocked, nobody is locked
     assert env.lock_row(2).locked_by_us is True
     assert env.chat(1) == env.chat(2) == []
+    # the finishing of what was started goes on
+    assert env.chat(3) == [LOCKED]
+    assert env.lock_row(3).lock_notice is None
+    assert env.chat(4) == [LOCKED]
+    assert env.lock_row(4).lock_pending is False
 
 
 # The state machine.
@@ -416,7 +450,7 @@ async def test_lock_notice_gives_up_after_a_day_with_one_alert() -> None:
     await env.tick(NOW + timedelta(hours=26))
 
     assert len(env.admin_texts()) == 1
-    assert "не доставлено" in env.admin_texts()[0]
+    assert admin_alert(kind="notice_undelivered", booking_user_uuid=uid(1)) == env.admin_texts()[0]
     assert uid(1) in env.admin_texts()[0]
     assert env.chat() == [LOCKED, LOCKED]  # the lock itself and the retry; none after the give-up
     assert env.lock_row().lock_notice is None
@@ -598,16 +632,103 @@ async def test_exactly_the_limit_of_locks_is_applied() -> None:
     assert not any("🚨" in message.text for message in env.notifications.sent)
 
 
-async def test_planned_unlocks_count_toward_the_limit() -> None:
-    env = LockEnv(club_access_max_changes_per_tick=1)
-    for number in (1, 2):
+async def test_unlocks_do_not_count_toward_the_limit() -> None:
+    env = LockEnv(club_access_max_changes_per_tick=10)
+    for number in range(1, 16):
         env.person(number, unpaid=False, locked_by_club=True)
         await env.own(number)
 
-    assert await env.tick() == ZEROS
+    assert await env.tick() == {**ZEROS, "club_unlocked": 15}
 
+    assert sorted(env.lock_writes) == [(number, False) for number in range(1, 16)]
+    assert not any("🚨" in message.text for message in env.notifications.sent)
+
+
+async def test_over_the_limit_nothing_new_is_set_but_unlocks_and_the_tail_still_run() -> None:
+    env = LockEnv(club_access_max_changes_per_tick=10)
+    for number in range(1, 12):
+        env.person(number)  # 11 locks
+    for number in range(12, 15):
+        env.person(number, unpaid=False, locked_by_club=True)
+        await env.own(number)
+    env.person(15, locked_by_club=True)
+    await env.own(15, lock_notice="lock_unpaid", lock_notice_since=NOW - MINUTE)
+    env.person(16, unpaid=False)  # a window write would be needed
+    env.add_user(16, club_unpaid_from=None)
+    env.accesses[16] = make_access(16, unpaid_from=NOW + timedelta(days=9), freeze_starts_at=None, freeze_ends_at=None)
+
+    assert await env.tick() == {**ZEROS, "club_unlocked": 3}
+
+    assert sorted(env.lock_writes) == [(12, False), (13, False), (14, False)]
+    assert env.window_writes == []
+    assert env.chat(15) == [LOCKED]
+    alerts = [message.text for message in env.notifications.sent if "🚨" in message.text]
+    assert len(alerts) == 1
+    assert "count=12" in alerts[0]  # 11 locks and a window write
+
+
+async def test_a_still_locked_psychologist_is_not_told_about_an_unlock_that_failed() -> None:
+    env = LockEnv()
+    env.person(1, unpaid=False, locked_by_club=True)
+    await env.own(1)
+    env.fail_lock_write()
+
+    await env.tick(NOW)  # paid: the intent is recorded, then the booking write fails
+    assert env.flag() is True
+    assert env.lock_row().lock_notice == "unlock"
+
+    env.accesses[1] = make_access(1, unpaid_from=UNPAID_FROM, freeze_starts_at=None, freeze_ends_at=None)
+    await env.tick(minutes(1))  # unpaid again while the lock never went away
+
+    assert env.chat() == []
+    assert env.lock_row().lock_notice is None  # the stale intent is dropped
+    assert env.lock_row().locked_by_us is True
+
+    env.pay(1)
+    await env.tick(minutes(2))
+
+    assert env.flag() is False
+    assert env.chat() == [UNLOCKED]  # told exactly once, by the real unlock
+
+
+async def test_locks_without_admin_chats_are_paused_but_unlocks_still_run() -> None:
+    env = LockEnv(admin_chat_ids=[])
+    env.person(1)
+    env.person(2, unpaid=False, locked_by_club=True)
+    await env.own(2)
+
+    with capture_logs() as logs:
+        result = await env.tick()
+
+    assert result == {**ZEROS, "club_unlocked": 1}
+    assert env.lock_writes == [(2, False)]
+    assert env.flag(1) is False
+    errors = [log for log in logs if log["log_level"] == "error" and "admin chats" in log["event"]]
+    assert len(errors) == 1
+
+
+async def test_locks_without_admin_chats_in_dry_mode_are_not_an_error() -> None:
+    env = LockEnv(admin_chat_ids=[], club_access_dry_run=True)
+    env.person(1)
+
+    with capture_logs() as logs:
+        await env.tick()
+
+    assert not any("admin chats" in log["event"] for log in logs)
+    assert any("would_lock" in log["event"] for log in logs)
+
+
+async def test_dry_mode_sends_an_unlock_notice_owed_from_a_live_period() -> None:
+    env = LockEnv(club_access_dry_run=True)
+    env.person(1, unpaid=False)  # the booking flag is already cleared, the notice is owed
+    await env.own(1, lock_notice="unlock", lock_notice_since=NOW - MINUTE)
+
+    await env.tick()
+
+    assert env.chat() == [UNLOCKED]
+    assert env.lock_row().locked_by_us is False
+    assert env.lock_row().lock_notice is None
     assert env.lock_writes == []
-    assert len(env.admin_texts()) == 1
 
 
 async def test_dry_mode_only_logs_new_decisions() -> None:
@@ -654,7 +775,7 @@ async def test_only_lock_by_club_is_ever_written() -> None:
     await env.tick()
 
     assert env.window_writes == []
-    assert env.lock_writes == [(1, True), (2, False)]
+    assert env.lock_writes == [(2, False), (1, True)]
     assert env.booking_db.users[1] == replace(before[1], locked_by_club=True, locked=True)
     assert env.booking_db.users[2] == replace(before[2], locked_by_club=False, locked=True)
 

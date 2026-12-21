@@ -116,7 +116,7 @@ class PlannedTransfer:
 
 @dataclass(frozen=True, slots=True)
 class PlannedLock:
-    """One lock or unlock of a psychologist; both count toward the change limit.
+    """One lock or unlock of a psychologist; only a lock counts toward the change limit.
 
     An unlock with `booking_write=False` only clears our flag: the booking user is not locked by the club any more
     (somebody cleared it, or our lock was started and never reached the booking system).
@@ -147,8 +147,9 @@ class ClubPlan:
     `transfers` holds only the attempts to hand a booking over (counted toward the limit); `transfer_notes` holds the
     other transfer decisions (warnings, keep notices, closures), which are not counted.
     `due_total` counts every due hand-over of the tick before the per-tick cap and feeds the hand-over breaker.
-    `locks` holds the locks and unlocks of the psychologists (counted toward the limit); the messages and the
-    confirmations a lock still owes are read from `state_rows` when applying and are not counted.
+    `locks` holds the new locks (counted toward the limit); `unlocks` holds the unlocks and the state-only
+    reconciliations (not counted: they are the safe direction, and a renewal day must not keep paid psychologists
+    locked). The messages and the confirmations a lock still owes are read from `state_rows` when applying.
     """
 
     items: dict[str, ClubAccessDTO] = field(default_factory=dict)
@@ -161,6 +162,7 @@ class ClubPlan:
     transfer_notes: list[PlannedTransfer] = field(default_factory=list)
     due_total: int = 0
     locks: list[PlannedLock] = field(default_factory=list)
+    unlocks: list[PlannedLock] = field(default_factory=list)
 
     @property
     def change_count(self) -> int:
@@ -360,6 +362,9 @@ class ClubAccessController(IClubAccessController):
                 count=str(plan.change_count),
                 limit=str(limit),
             )
+            # Nothing new is written, but unlocks and the tail of earlier locks are the safe direction.
+            counts["club_unlocked"] += (await self._apply_unlocks(mode=mode, now=now, plan=plan))["club_unlocked"]
+            await self._finish_locks(mode=mode, now=now, plan=plan)
             return
         await self._reset_episode(mode=mode, episode_key=LIMIT_EPISODE)
         if not await self._keep_lock():
@@ -385,6 +390,7 @@ class ClubAccessController(IClubAccessController):
             self._add(counts, await self._handle_switch_off(mode=mode, now=now, plan=plan))
         if self.settings.club_access_locks_enabled:
             self._add(counts, await self._apply_locks(mode=mode, now=now, plan=plan))
+        await self._finish_locks(mode=mode, now=now, plan=plan)
 
     @staticmethod
     def _add(counts: dict[str, int], more: dict[str, int]) -> None:
@@ -525,8 +531,13 @@ class ClubAccessController(IClubAccessController):
             due_total = len(due)
             transfer_notes = [item for item in planned if item.kind != "due"]
         locks: list[PlannedLock] = []
+        unlocks: list[PlannedLock] = []
         if self.settings.club_access_locks_enabled:
-            locks = await self._plan_locks(mode=mode, now=now, items=items, users=users, state_rows=all_rows)
+            planned_locks = await self._plan_locks(mode=mode, now=now, items=items, users=users, state_rows=all_rows)
+            unlocks = [item for item in planned_locks if item.kind == "unlock"]
+            locks = [item for item in planned_locks if item.kind == "lock"]
+            if locks and not self._locks_allowed(mode=mode):
+                locks = []
         return ClubPlan(
             items=items,
             users=users,
@@ -538,7 +549,15 @@ class ClubAccessController(IClubAccessController):
             transfer_notes=transfer_notes,
             due_total=due_total,
             locks=locks,
+            unlocks=unlocks,
         )
+
+    def _locks_allowed(self, *, mode: WorkMode) -> bool:
+        """Allow new locks only with admin chats: the give-up alert is the one signal of a psychologist not told."""
+        if mode == "live" and not self.settings.admin_chat_ids:
+            logger.error("Club access configuration error: locks are enabled without admin chats, new locks are paused")
+            return False
+        return True
 
     async def _check_missing(
         self,
@@ -1536,29 +1555,32 @@ class ClubAccessController(IClubAccessController):
         )
         return 0
 
-    async def _apply_locks(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> dict[str, int]:
-        """Step 8: carry out the planned locks and unlocks, then finish what earlier ticks left half done.
-
-        Every lock is written to the state row before it is written to the booking user, so the bot never holds a
-        lock it does not know it owns; the messages follow and are retried until they get through.
-        """
+    async def _apply_unlocks(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> dict[str, int]:
+        """Carry out the planned unlocks and state-only reconciliations; they do not count toward the limit."""
         counts = {"club_locked": 0, "club_unlocked": 0}
-        handled: set[str] = set()
-        for item in plan.locks:
+        for item in plan.unlocks:
             if not await self._keep_lock():
                 return counts
-            handled.add(item.user.uuid.lower())
-            if item.kind == "lock":
-                counts["club_locked"] += await self._safely(
-                    booking_user_uuid=item.user.uuid,
-                    action=self._lock(mode=mode, item=item),
-                )
-                continue
             counts["club_unlocked"] += await self._safely(
                 booking_user_uuid=item.user.uuid,
                 action=self._unlock(mode=mode, now=now, item=item),
             )
-        await self._finish_locks(mode=mode, now=now, plan=plan, handled=handled)
+        return counts
+
+    async def _apply_locks(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> dict[str, int]:
+        """Step 8: carry out the planned unlocks and locks (the tail of earlier locks is `_finish_locks`).
+
+        Every lock is written to the state row before it is written to the booking user, so the bot never holds a
+        lock it does not know it owns; the messages follow and are retried until they get through.
+        """
+        counts = await self._apply_unlocks(mode=mode, now=now, plan=plan)
+        for item in plan.locks:
+            if not await self._keep_lock():
+                return counts
+            counts["club_locked"] += await self._safely(
+                booking_user_uuid=item.user.uuid,
+                action=self._lock(mode=mode, item=item),
+            )
         return counts
 
     async def _lock(self, *, mode: WorkMode, item: PlannedLock) -> int:
@@ -1609,7 +1631,9 @@ class ClubAccessController(IClubAccessController):
         Nothing is said when the psychologist never learned of the lock, or when somebody else had cleared it.
         """
         user, state = item.user, item.state
-        if mode == "dry":
+        # An owed message of a lock that is already gone is the tail of a live decision: dry mode sends it.
+        finishing = state.lock_notice == "unlock" and not item.booking_write
+        if mode == "dry" and not finishing:
             logger.info(f"Club access dry run: would_unlock booking user {user.uuid}")
             return int(item.booking_write)
         owed = state.lock_notice == "unlock"
@@ -1647,17 +1671,23 @@ class ClubAccessController(IClubAccessController):
             return None
         return _normalised(access)
 
-    async def _finish_locks(self, *, mode: WorkMode, now: datetime, plan: ClubPlan, handled: set[str]) -> None:
+    async def _finish_locks(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> None:
         """Confirm locks that were written but not recorded, and send the messages still owed (dry mode too).
 
-        These are the tail of what an earlier tick started, so they are not counted toward the limit.
+        These are the tail of what an earlier tick started: they are not counted toward the limit and run
+        whatever the locks switch says. An `unlock` message while the lock is still ours belongs to the unlock path,
+        which resends it; if the psychologist is unpaid again the stale intent is dropped.
         """
+        handled = {item.user.uuid.lower() for item in (*plan.locks, *plan.unlocks)}
         for key in sorted(plan.items):
             state = plan.state_rows.get(key)
             user = plan.users[key]
             if key in handled or state is None:
                 continue
             confirm = state.locked_by_us and state.lock_pending and user.locked_by_club
+            stale_intent = state.locked_by_us and state.lock_notice == "unlock"
+            if stale_intent and unpaid_now(now=now, access=plan.items[key]) is False:
+                continue
             if not confirm and state.lock_notice is None:
                 continue
             if not await self._keep_lock():
@@ -1678,6 +1708,12 @@ class ClubAccessController(IClubAccessController):
     ) -> int:
         if state.locked_by_us and state.lock_pending:
             await self._confirm_lock(user=user, state=state, access=access, now=now)
+            return 0
+        if state.locked_by_us and state.lock_notice == "unlock":
+            # Unpaid again before the unlock went through: nobody was unlocked, so nobody is told.
+            await self.state_db.upsert_user(
+                state=replace(state, lock_notice=None, lock_notice_since=None, updated_at=now),
+            )
             return 0
         if state.lock_notice_since is not None and now - state.lock_notice_since > LOCK_NOTICE_GIVE_UP:
             await self._give_up_lock_notice(mode=mode, now=now, user=user, state=state)
@@ -1714,7 +1750,7 @@ class ClubAccessController(IClubAccessController):
         since = state.lock_notice_since.isoformat() if state.lock_notice_since else ""
         told = await self._alert_once(
             mode=mode,
-            kind="undelivered",
+            kind="notice_undelivered",
             episode_key=f"lock_notice:{user.uuid.lower()}:{since}",
             booking_user_uuid=user.uuid,
         )

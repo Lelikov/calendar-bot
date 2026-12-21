@@ -175,17 +175,21 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     shared with transfer planning); at applying the club is point-checked and `may_lock` runs again on fresh bookings and the
     fresh clock. Unlock: the lock is ours (`club_access_user.locked_by_us`) and access is back. A lock that is not ours is
     never cleared; a lock of ours that somebody cleared by hand is only forgotten (`locked_by_us=false`, no message, no booking
-    write; while still unpaid it is set again on the next tick). Every planned lock and unlock counts toward the change limit.
+    write; while still unpaid it is set again on the next tick). Only planned locks count toward the change limit; unlocks and reconciliations do not (a renewal day must not keep paid
+    psychologists locked), and over the limit unlocks and the finishing work still run (no window writes, transfers or new locks).
+    Live mode with locks on and no `admin_chat_ids` is a configuration error: no new locks, one error log per tick.
     Write order of a lock: state row `locked_by_us=true, lock_pending=true` -> `lockedByClub=true` -> state row
     `lock_pending=false, lock_notice=lock_unpaid|lock_freeze` -> message -> `lock_notice=null`. A crash anywhere resolves on the
     next tick (a pending lock is finished while allowed, otherwise forgotten; a confirmed-but-unannounced one gets its message).
     Order of an unlock: state row `lock_notice=unlock` -> `lockedByClub=false` -> state row `locked_by_us=false` -> message ->
     `lock_notice=null`; nothing is said when the lock message never got through. A message is retried every tick until
-    `delivered` or `no_chat`; after 24 h the admins get one `undelivered` alert (cache key `club:alert:lock_notice:<uuid>:<since>`)
+    `delivered` or `no_chat`; after 24 h the admins get one `notice_undelivered` alert (cache key `club:alert:lock_notice:<uuid>:<since>`)
     and it is dropped. Dry mode only logs `would_lock` / `would_unlock` (counted in `club_locked` / `club_unlocked`) but finishes
-    pending confirmations and messages of locks made earlier. Turning `club_access_locks_enabled` off unlocks nobody and sends
-    nothing more; to release locks enable it (paid psychologists are unlocked) or clear `"lockedByClub"` by hand and the
-    `club_access_user` flag will be reconciled.
+    pending confirmations and messages of locks made earlier. Turning `club_access_locks_enabled` off plans no new lock or
+    unlock and unlocks nobody, but finishing work still runs (confirmations, owed messages, their 24 h give-up); to release locks
+    enable it (paid psychologists are unlocked) or clear `"lockedByClub"` by hand and the `club_access_user` flag will be
+    reconciled. An `unlock` message is never sent while the lock is still ours: if the psychologist is unpaid again before the
+    unlock went through, the stale intent is dropped.
   - Transfers (`club_access_transfers_enabled`, needs windows on): for each psychologist's unpaid or frozen
     consultation (organizer bookings read once per tick in planning) the first decision is warn / keep / wait; a
     warned booking is handed over through the booking system's reassign endpoint from `transfer_not_before` until 24 h

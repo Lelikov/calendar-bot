@@ -176,6 +176,7 @@ ALL_KINDS = [
     "late",
     "not_permitted",
     "undelivered",
+    "notice_undelivered",
     "switch_off",
     "stale_snapshot",
     "limit_exceeded",

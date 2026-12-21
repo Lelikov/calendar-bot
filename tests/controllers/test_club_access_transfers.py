@@ -1528,6 +1528,7 @@ async def test_transfers_without_the_service_user_in_dry_mode_are_not_an_error()
         await env.tick()
 
     assert not any("service user" in log["event"] for log in logs)
+    assert any("dry run: warn booking b1" in log["event"] for log in logs)  # dry planning still goes ahead
 
 
 async def test_transfers_without_admin_chats_are_paused_and_the_error_is_logged_once() -> None:
