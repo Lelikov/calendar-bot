@@ -146,8 +146,24 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
   - Reads the club snapshot (`club:last_fresh_snapshot`, `club:first_run`; stale or failed -> one `stale_snapshot`
     alert per episode, key `club:alert:<episode>` 24 h, reset by the next fresh snapshot), plans window writes and
     cleanup of users the club answers 404 for, checks `club_access_max_changes_per_tick` before the first write
-    (over the limit: nothing is written, one `limit_exceeded` alert), then writes windows. Warnings, transfers and
-    locks are private seams (a planning one, counted in the limit, and an applying one) filled by later tasks. Club instants are truncated to ms (TIMESTAMP(3)); every linked user gets a `club_access_user` row; point checks have a time budget; the lock is prolonged before applying. The service user (`booking_service_user_id`) is never touched.
+    (over the limit: nothing is written, one `limit_exceeded` alert), then writes windows. Locks are a private seam
+    (a planning one, counted in the limit, and an applying one) filled by a later task.
+  - Transfers (`club_access_transfers_enabled`, needs windows on): for each psychologist's unpaid or frozen
+    consultation (organizer bookings read once per tick in planning) the first decision is warn / keep / wait; a
+    warned booking is handed over through the booking system's reassign endpoint from `transfer_not_before` until 24 h
+    before the start, only for `social_event_type_id` (everything else: keep notice + `commercial` alert). An attempt is
+    stored (`club_access_transfer`, key `<uid>:<uuid4 hex>`) before the endpoint is called; only due attempts count toward
+    the change limit; no attempts when a window write failed. Recovery runs first on every tick (also when the snapshot
+    failed): open attempts are asked for `result` (unknown or running > `club_access_attempt_stale_minutes` ->
+    `cancel`), reassigned ones without `completed_at` are completed, deferred reassignments (`club_access_pending_reassign`)
+    go to the completer or to `IBookingController.handle_reassigned_for_current`; at most `club_access_recovery_batch`
+    of each per tick. Alerts of a booking are one per booking and kind (`club:alert:<kind>:<uid>`, reset when its row closes).
+  - `ClubTransferCompleter` (`controllers/club_transfer.py`, `IClubTransferCompleter`; also `ClubAccessController.complete_transfer`):
+    the only acquirer of the booking lock on the hand-over path; under it re-reads the transfer and the booking, tells
+    the previous psychologist, moves Zoom (`reassign_organizer_locked`), reads the link again (`published_link_locked`)
+    and tells the new psychologist per channel; each step is marked after it succeeded, `completed_at` comes last. A
+    transfer whose booking moved on (newer assignment version) is skipped as stale after the newer assignment is queued.
+    Depends on neither the booking controller nor the club step. Club instants are truncated to ms (TIMESTAMP(3)); every linked user gets a `club_access_user` row; point checks have a time budget; the lock is prolonged before applying. The service user (`booking_service_user_id`) is never touched.
 - `MeetingDashboardController`
   - Reads Zoom Dashboard (Metrics API) quality into the meeting log, one `run` per tick under the non-blocking
     Redis lock `zoom:dashboard_poll` and a shared 20 s budget, checked before every Dashboard call and, through the

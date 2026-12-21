@@ -324,6 +324,11 @@ class ClubAccessStateDatabaseAdapter(IClubAccessStateDb):
         )
         return row is not None
 
+    async def transfer_by_key(self, *, attempt_key: str) -> ClubTransferDTO | None:
+        query = f"SELECT {_TRANSFER_COLUMNS} FROM club_access_transfer WHERE attempt_key = :attempt_key"  # noqa: S608
+        row = await self.sql.fetch_one(query, {"attempt_key": attempt_key})
+        return self._to_transfer(row) if row else None
+
     async def transfer_by_result(self, *, booking_uid: str, result_version: int) -> ClubTransferDTO | None:
         query = f"""
                 SELECT {_TRANSFER_COLUMNS} FROM club_access_transfer

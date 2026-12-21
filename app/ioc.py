@@ -24,6 +24,7 @@ from app.controllers.booking import BookingController
 from app.controllers.booking_constraints import BookingConstraintsAnalyzer
 from app.controllers.cache import CacheController
 from app.controllers.club_access import ClubAccessController
+from app.controllers.club_transfer import ClubTransferCompleter
 from app.controllers.mail import EmailController
 from app.controllers.mail_webhook import MailWebhookController
 from app.controllers.meet_notification_state import NotificationStateController
@@ -42,6 +43,7 @@ from app.interfaces.club_access import (
     IClubAccessClient,
     IClubAccessController,
     IClubAccessStateDb,
+    IClubTransferCompleter,
 )
 from app.interfaces.mail import (
     IEmailClient,
@@ -210,11 +212,36 @@ class AppProvider(Provider):
         notification_controller: INotificationController,
         cache: ICacheController,
         settings: Settings,
+        reassign_client: IBookingReassignClient,
+        transfer_completer: IClubTransferCompleter,
+        booking_controller: IBookingController,
     ) -> IClubAccessController:
         return ClubAccessController(
             club_client=club_client,
             booking_db=db,
             state_db=state_db,
+            notification_controller=notification_controller,
+            cache=cache,
+            settings=settings,
+            reassign_client=reassign_client,
+            transfer_completer=transfer_completer,
+            booking_controller=booking_controller,
+        )
+
+    @provide(scope=Scope.REQUEST)
+    def provide_club_transfer_completer(
+        self,
+        state_db: IClubAccessStateDb,
+        db: IBookingDatabaseAdapter,
+        meeting_controller: IMeetingController,
+        notification_controller: INotificationController,
+        cache: ICacheController,
+        settings: Settings,
+    ) -> IClubTransferCompleter:
+        return ClubTransferCompleter(
+            state_db=state_db,
+            booking_db=db,
+            meeting_controller=meeting_controller,
             notification_controller=notification_controller,
             cache=cache,
             settings=settings,

@@ -327,6 +327,25 @@ async def test_transfer_by_result_selects_reassigned_with_that_version() -> None
     assert result.result_version == 4
 
 
+async def test_transfer_by_key_selects_one_transfer_whatever_its_status() -> None:
+    sql = FakeSqlExecutor(fetch_one_result=_transfer_row(status="refused"))
+
+    result = await ClubAccessStateDatabaseAdapter(sql).transfer_by_key(attempt_key="k1")
+
+    query, values = sql.fetch_one_calls[0]
+    assert "WHERE attempt_key = :attempt_key" in query
+    assert "status" not in query.split("WHERE")[1]
+    assert values == {"attempt_key": "k1"}
+    assert result is not None
+    assert result.status == "refused"
+
+
+async def test_transfer_by_key_returns_none_for_an_unknown_key() -> None:
+    sql = FakeSqlExecutor(fetch_one_result=None)
+
+    assert await ClubAccessStateDatabaseAdapter(sql).transfer_by_key(attempt_key="nope") is None
+
+
 @pytest.mark.parametrize("field", ["previous_notified_at", "zoom_done_at", "new_notified_at", "new_emailed_at"])
 async def test_mark_transfer_keeps_the_first_time(field: str) -> None:
     sql = FakeSqlExecutor()

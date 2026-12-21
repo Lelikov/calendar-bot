@@ -11,24 +11,46 @@ The bot sets and clears only the club lock reason (`set_locked_by_club`); it nev
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal
+from uuid import uuid4
 
 import structlog
 
-from app.controllers.club_access_messages import AlertKind, admin_alert
-from app.dtos import ClubAccessDTO, ClubSnapshotDTO, ClubUserDTO, ClubUserStateDTO
+from app.controllers.club_access_messages import (
+    AlertKind,
+    admin_alert,
+    keep_notice,
+    warn_transfer_freeze,
+    warn_transfer_unpaid,
+)
+from app.controllers.club_access_rules import ClubTimings, first_decision, transfer_due, unpaid_reason
+from app.dtos import (
+    BookingDTO,
+    ClubAccessDTO,
+    ClubBookingStateDTO,
+    ClubSnapshotDTO,
+    ClubTransferDTO,
+    ClubUserDTO,
+    ClubUserStateDTO,
+    PendingReassignDTO,
+    ReassignOutcomeDTO,
+)
 from app.interfaces import (
+    IBookingController,
     IBookingDatabaseAdapter,
+    IBookingReassignClient,
     ICacheController,
     IClubAccessClient,
     IClubAccessController,
     IClubAccessStateDb,
+    IClubTransferCompleter,
     INotificationController,
 )
-from app.interfaces.club_access import ClubAccessError
+from app.interfaces.club_access import BookingReassignError, ClubAccessError, ClubTransferConflictError
+from app.interfaces.notification import ChatSendOutcome
 from app.settings import Settings
 
 
@@ -52,9 +74,38 @@ Mode = Literal["off", "dry", "live"]
 WorkMode = Literal["dry", "live"]
 
 
-# Tasks 8 and 10 replace these with the dataclasses of what they plan.
-PlannedTransfer = Any
+# Task 10 replaces this with the dataclass of what it plans.
 PlannedLock = Any
+
+TransferKind = Literal["warn", "keep", "due", "late", "paid"]
+KeepCause = Literal["commercial", "late"]
+Reason = Literal["freeze", "unpaid"]
+# Alert kinds of the booking rows: one alert per booking and kind, reset when the row closes.
+BOOKING_ALERT_KINDS: tuple[AlertKind, ...] = (
+    "no_candidate",
+    "deadline_missed",
+    "commercial",
+    "late",
+    "undelivered",
+    "not_permitted",
+    "switch_off",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedTransfer:
+    """One decision of this tick about one consultation of an unpaid or frozen psychologist.
+
+    `due` is an attempt to hand the booking over (the only kind counted toward the change limit); `warn` and `keep`
+    are first decisions with their message; `late` and `paid` close a promised transfer.
+    """
+
+    kind: TransferKind
+    user: ClubUserDTO
+    booking: BookingDTO
+    reason: Reason | None = None
+    transfer_not_before: datetime | None = None
+    keep_cause: KeepCause | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +123,8 @@ class ClubPlan:
     users as read in planning (their window fields are the values BEFORE this tick's writes). `state_rows` holds the
     existing `club_access_user` rows plus the new ones of `new_state_rows` (as they are after applying).
     `new_state_rows` is bookkeeping: created before a user's window write, not counted toward the limit.
-    `transfers` and `locks` are filled by the planning seams of tasks 8 and 10 and are counted.
+    `transfers` holds only the attempts to hand a booking over (counted toward the limit); `transfer_notes` holds the
+    other transfer decisions (warnings, keep notices, closures), which are not counted. `locks` is filled by task 10.
     """
 
     items: dict[str, ClubAccessDTO] = field(default_factory=dict)
@@ -82,6 +134,7 @@ class ClubPlan:
     window_writes: list[WindowWrite] = field(default_factory=list)
     cleanups: list[ClubUserStateDTO] = field(default_factory=list)
     transfers: list[PlannedTransfer] = field(default_factory=list)
+    transfer_notes: list[PlannedTransfer] = field(default_factory=list)
     locks: list[PlannedLock] = field(default_factory=list)
 
     @property
@@ -134,7 +187,11 @@ class ClubAccessController(IClubAccessController):
         notification_controller: INotificationController,
         cache: ICacheController,
         settings: Settings,
+        reassign_client: IBookingReassignClient,
+        transfer_completer: IClubTransferCompleter,
+        booking_controller: IBookingController,
         monotonic: Callable[[], float] = time.monotonic,
+        uuid_factory: Callable[[], str] = lambda: uuid4().hex,
     ) -> None:
         self.club_client = club_client
         self.booking_db = booking_db
@@ -142,8 +199,14 @@ class ClubAccessController(IClubAccessController):
         self.notification_controller = notification_controller
         self.cache = cache
         self.settings = settings
+        self.reassign_client = reassign_client
+        self.transfer_completer = transfer_completer
+        self.booking_controller = booking_controller
         self.monotonic = monotonic
+        self.uuid_factory = uuid_factory
         self._lock_token: str | None = None
+        # Bookings whose attempts recovery handled in this tick: no new attempt for them before the next tick.
+        self._recovered: set[str] = set()
 
     async def run(self, *, now: datetime) -> dict[str, int]:
         counts = dict.fromkeys(CLUB_RESULT_KEYS, 0)
@@ -216,6 +279,7 @@ class ClubAccessController(IClubAccessController):
         return extended
 
     async def _tick(self, *, mode: WorkMode, now: datetime, counts: dict[str, int]) -> None:
+        self._recovered.clear()
         transfers_enabled = self._transfers_enabled(mode=mode)
         snapshot = await self._read_snapshot(mode=mode, now=now)
         # Commands already sent must be brought to an end even when the club is silent.
@@ -387,14 +451,12 @@ class ClubAccessController(IClubAccessController):
                 if _windows_differ(user=users[key], access=access)
             ]
         transfers: list[PlannedTransfer] = []
+        transfer_notes: list[PlannedTransfer] = []
         if transfers_enabled:
-            transfers = await self._plan_transfers(
-                mode=mode,
-                now=now,
-                items=items,
-                users=users,
-                state_rows=all_rows,
-            )
+            planned = await self._plan_transfers(mode=mode, now=now, items=items, users=users, state_rows=all_rows)
+            # Only an attempt to hand a booking over is a change that counts toward the limit.
+            transfers = [item for item in planned if item.kind == "due"]
+            transfer_notes = [item for item in planned if item.kind != "due"]
         locks: list[PlannedLock] = []
         if self.settings.club_access_locks_enabled:
             locks = await self._plan_locks(mode=mode, now=now, items=items, users=users, state_rows=all_rows)
@@ -406,6 +468,7 @@ class ClubAccessController(IClubAccessController):
             window_writes=window_writes,
             cleanups=cleanups,
             transfers=transfers,
+            transfer_notes=transfer_notes,
             locks=locks,
         )
 
@@ -447,6 +510,18 @@ class ClubAccessController(IClubAccessController):
 
     # Seams of planning: pure, no writes. Called inside `_plan`, so what they return counts toward the limit.
 
+    def _timings(self) -> ClubTimings:
+        return ClubTimings(
+            warn=timedelta(hours=self.settings.club_access_warn_hours),
+            transfer_open=timedelta(hours=self.settings.club_access_transfer_open_hours),
+            deadline=timedelta(hours=self.settings.club_access_transfer_deadline_hours),
+            min_wait=timedelta(minutes=self.settings.club_access_min_wait_minutes),
+        )
+
+    def _transferable(self, *, booking: BookingDTO) -> bool:
+        """Only the social tariff is handed over; anything else is treated as commercial."""
+        return booking.event_type_id is not None and booking.event_type_id == self.settings.social_event_type_id
+
     async def _plan_transfers(
         self,
         *,
@@ -456,12 +531,143 @@ class ClubAccessController(IClubAccessController):
         users: dict[str, ClubUserDTO],
         state_rows: dict[str, ClubUserStateDTO],
     ) -> list[PlannedTransfer]:
-        """Transfers this tick may start (task 8), called only when transfers are on.
+        """Every transfer decision this tick could act on; reads only, called only when transfers are on.
 
-        An upper bound: whether new attempts start depends on `windows_incomplete`, known only after applying.
+        The organizer bookings of a psychologist are read once, here. Without the fork's migration (no assignment
+        version) nothing is planned at all: no warning, no attempt, no closure, and one error line per tick.
         """
-        del mode, now, items, users, state_rows
-        return []
+        del state_rows
+        timings = self._timings()
+        planned: list[PlannedTransfer] = []
+        missing_version = False
+        for key in sorted(items):
+            try:
+                found, has_unversioned = await self._plan_user_transfers(
+                    now=now,
+                    timings=timings,
+                    access=items[key],
+                    user=users[key],
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error(  # noqa: TRY400
+                    f"Transfers of booking user {users[key].uuid} were not planned: {type(error).__name__}",
+                )
+                continue
+            missing_version = missing_version or has_unversioned
+            planned.extend(found)
+        if missing_version:
+            if mode == "live":
+                logger.error(
+                    "Club access configuration error: the booking database has no assignment version, "
+                    "so no consultation can be warned about or handed over",
+                )
+            return []
+        return planned
+
+    async def _plan_user_transfers(
+        self,
+        *,
+        now: datetime,
+        timings: ClubTimings,
+        access: ClubAccessDTO,
+        user: ClubUserDTO,
+    ) -> tuple[list[PlannedTransfer], bool]:
+        bookings = await self.booking_db.get_organizer_bookings(user_id=user.id, ends_after=now)
+        stored = await self.state_db.booking_states(booking_uids=[booking.uid for booking in bookings])
+        rows = {(row.booking_uid, row.booking_user_uuid.lower()): row for row in stored}
+        planned: list[PlannedTransfer] = []
+        unversioned = False
+        for booking in bookings:
+            unversioned = unversioned or booking.assignment_version is None
+            try:
+                note = await self._classify(
+                    now=now,
+                    timings=timings,
+                    access=access,
+                    user=user,
+                    booking=booking,
+                    row=rows.get((booking.uid, user.uuid.lower())),
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error(  # noqa: TRY400
+                    f"Booking was not planned: {type(error).__name__}",
+                    booking_uid=booking.uid,
+                    booking_user_uuid=user.uuid,
+                )
+                continue
+            if note is not None:
+                planned.append(note)
+        return planned, unversioned
+
+    async def _classify(
+        self,
+        *,
+        now: datetime,
+        timings: ClubTimings,
+        access: ClubAccessDTO,
+        user: ClubUserDTO,
+        booking: BookingDTO,
+        row: ClubBookingStateDTO | None,
+    ) -> PlannedTransfer | None:
+        reason = unpaid_reason(start=booking.start_time, access=access)
+        if row is None:
+            if reason is None:
+                return None
+            return self._first_decision(now=now, timings=timings, user=user, booking=booking, reason=reason)
+        if row.closed_at is not None or row.decision != "transfer":
+            return None
+        # An open attempt is the business of recovery: nothing else is decided about the booking meanwhile.
+        if await self.state_db.open_transfer_for_booking(booking_uid=booking.uid) is not None:
+            return None
+        if reason is None:
+            return PlannedTransfer(kind="paid", user=user, booking=booking)
+        if row.transfer_not_before is None:
+            return None
+        due = transfer_due(
+            start=booking.start_time,
+            now=now,
+            transfer_not_before=row.transfer_not_before,
+            timings=timings,
+        )
+        if due == "early":
+            return None
+        if due == "late":
+            return PlannedTransfer(kind="late", user=user, booking=booking, reason=reason)
+        return PlannedTransfer(kind="due", user=user, booking=booking, reason=reason)
+
+    def _first_decision(
+        self,
+        *,
+        now: datetime,
+        timings: ClubTimings,
+        user: ClubUserDTO,
+        booking: BookingDTO,
+        reason: Reason,
+    ) -> PlannedTransfer | None:
+        transferable = self._transferable(booking=booking)
+        decision, not_before = first_decision(
+            start=booking.start_time,
+            now=now,
+            transferable=transferable,
+            timings=timings,
+        )
+        if decision == "wait":
+            return None
+        if decision == "transfer":
+            return PlannedTransfer(
+                kind="warn",
+                user=user,
+                booking=booking,
+                reason=reason,
+                transfer_not_before=not_before,
+            )
+        return PlannedTransfer(
+            kind="keep",
+            user=user,
+            booking=booking,
+            reason=reason,
+            keep_cause="late" if transferable else "commercial",
+        )
 
     async def _plan_locks(
         self,
@@ -584,12 +790,59 @@ class ClubAccessController(IClubAccessController):
             return
         await self.cache.delete(f"{ALERT_KEY_PREFIX}{episode_key}")
 
-    # Seams of applying: bodies of later tasks. They carry out what `plan` holds, nothing they plan themselves.
+    # Applying: transfers (task 8). Every step is restartable: the state row is written before the call it guards
+    # (an attempt), or the mark comes after the action it records (a message), and the booking system decides
+    # what an attempt did.
 
-    async def _recover_transfers(self, *, mode: WorkMode, now: datetime) -> dict[str, int]:
-        """Step 3: bring sent but unfinished transfers to an end (task 8). In `dry` it only logs what it would do."""
-        del mode, now
-        return {"club_transferred": 0}
+    async def _safely(self, *, booking_uid: str, action: Awaitable[int]) -> int:
+        """Run one item; whatever goes wrong with it is logged and the tick goes on with the next item."""
+        try:
+            return await action
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"Club access item failed: {type(error).__name__}", booking_uid=booking_uid)  # noqa: TRY400
+            return 0
+
+    async def _booking_alert(
+        self,
+        *,
+        mode: WorkMode,
+        kind: AlertKind,
+        booking_uid: str,
+        user_uuid: str,
+        start: datetime | None = None,
+        reason: str | None = None,
+    ) -> None:
+        details = {"booking_uid": booking_uid, "booking_user_uuid": user_uuid}
+        if start is not None:
+            details["start"] = start.isoformat()
+        if reason is not None:
+            details["reason"] = reason
+        await self._alert_once(mode=mode, kind=kind, episode_key=f"{kind}:{booking_uid}", **details)
+
+    async def _close_booking_row(self, *, booking_uid: str, user_uuid: str, reason: str, now: datetime) -> None:
+        await self.state_db.close_booking_state(
+            booking_uid=booking_uid,
+            booking_user_uuid=user_uuid.lower(),
+            reason=reason,
+            now=now,
+        )
+        # A closed row ends the booking's alert episodes.
+        for kind in BOOKING_ALERT_KINDS:
+            await self.cache.delete(f"{ALERT_KEY_PREFIX}{kind}:{booking_uid}")
+
+    async def _send_to_user(self, *, user: ClubUserDTO, text: str, booking_uid: str) -> ChatSendOutcome:
+        try:
+            return await self.notification_controller.send_to_chat(chat_id=user.telegram_chat_id, text=text)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(
+                f"Message to a psychologist failed: {type(error).__name__}",
+                booking_uid=booking_uid,
+                booking_user_uuid=user.uuid,
+            )
+            return "failed"
+
+    async def complete_transfer(self, *, attempt_key: str) -> bool:
+        return await self.transfer_completer.complete_transfer(attempt_key=attempt_key)
 
     async def _warn_and_transfer(
         self,
@@ -599,14 +852,427 @@ class ClubAccessController(IClubAccessController):
         plan: ClubPlan,
         windows_incomplete: bool,
     ) -> dict[str, int]:
-        """Step 7, transfers on: apply `plan.transfers` (task 8); new attempts only if windows are not incomplete."""
-        del mode, now, plan, windows_incomplete
-        return {"club_warned": 0, "club_transferred": 0}
+        """Step 7, transfers on: closures, then first decisions, then attempts (only if the windows are complete)."""
+        counts = {"club_warned": 0, "club_transferred": 0}
+        closures = [note for note in plan.transfer_notes if note.kind in ("paid", "late")]
+        decisions = [note for note in plan.transfer_notes if note.kind in ("warn", "keep")]
+        if closures:
+            if not await self._keep_lock():
+                return counts
+            for note in closures:
+                await self._safely(
+                    booking_uid=note.booking.uid,
+                    action=self._close_promised(mode=mode, now=now, note=note),
+                )
+        if decisions:
+            if not await self._keep_lock():
+                return counts
+            for note in decisions:
+                counts["club_warned"] += await self._safely(
+                    booking_uid=note.booking.uid,
+                    action=self._first_message(mode=mode, now=now, note=note),
+                )
+        if not plan.transfers:
+            return counts
+        if windows_incomplete:
+            logger.warning("Club windows are incomplete, no new transfer attempts this tick")
+            return counts
+        counts["club_transferred"] += await self._run_attempts(mode=mode, now=now, notes=plan.transfers)
+        return counts
+
+    async def _run_attempts(self, *, mode: WorkMode, now: datetime, notes: list[PlannedTransfer]) -> int:
+        transferred = 0
+        if not await self._keep_lock():
+            return transferred
+        for note in notes:
+            if not await self._keep_lock():
+                return transferred
+            transferred += await self._safely(
+                booking_uid=note.booking.uid,
+                action=self._attempt(mode=mode, now=now, note=note),
+            )
+        return transferred
+
+    async def _close_promised(self, *, mode: WorkMode, now: datetime, note: PlannedTransfer) -> int:
+        """Close a promised transfer that became paid (no message) or missed its deadline (alert)."""
+        booking, user = note.booking, note.user
+        reason = "paid" if note.kind == "paid" else "deadline_missed"
+        if mode == "dry":
+            logger.info(f"Club access dry run: close_booking_state {reason} of booking {booking.uid} for {user.uuid}")
+            return 0
+        if await self.state_db.open_transfer_for_booking(booking_uid=booking.uid) is not None:
+            return 0
+        if note.kind == "late":
+            await self._booking_alert(
+                mode=mode,
+                kind="deadline_missed",
+                booking_uid=booking.uid,
+                user_uuid=user.uuid,
+                start=booking.start_time,
+                reason=note.reason,
+            )
+        await self._close_booking_row(booking_uid=booking.uid, user_uuid=user.uuid, reason=reason, now=now)
+        return 0
+
+    def _first_text(self, *, note: PlannedTransfer) -> str:
+        booking, user = note.booking, note.user
+        host_url = self.settings.booking_host_url
+        if note.kind == "keep":
+            return keep_notice(
+                booking=booking,
+                reason=note.reason or "unpaid",
+                time_zone=user.time_zone,
+                booking_host_url=host_url,
+            )
+        deadline = note.transfer_not_before
+        if deadline is None:
+            msg = "a warning needs transfer_not_before"
+            raise ValueError(msg)
+        if note.reason == "freeze":
+            return warn_transfer_freeze(
+                booking=booking,
+                leave_before=deadline,
+                time_zone=user.time_zone,
+                booking_host_url=host_url,
+            )
+        return warn_transfer_unpaid(
+            booking=booking,
+            pay_before=deadline,
+            time_zone=user.time_zone,
+            booking_host_url=host_url,
+        )
+
+    async def _first_message(self, *, mode: WorkMode, now: datetime, note: PlannedTransfer) -> int:
+        """Tell the psychologist what will happen, then store the decision; returns 1 for a stored warning."""
+        booking, user = note.booking, note.user
+        if mode == "dry":
+            logger.info(f"Club access dry run: {note.kind} booking {booking.uid} for {user.uuid}")
+            return int(note.kind == "warn")
+        text = self._first_text(note=note)
+        outcome = await self._send_to_user(user=user, text=text, booking_uid=booking.uid)
+        delivered = outcome == "delivered"
+        state = ClubBookingStateDTO(
+            booking_uid=booking.uid,
+            booking_user_uuid=user.uuid.lower(),
+            decision="transfer" if note.kind == "warn" else "keep",
+            transfer_not_before=note.transfer_not_before,
+            first_message_at=now,
+            message_delivered=delivered,
+        )
+        if not await self.state_db.insert_booking_state(state=state):
+            return 0
+        if note.kind == "keep":
+            kind: AlertKind = "commercial" if note.keep_cause == "commercial" else "late"
+            await self._booking_alert(
+                mode=mode,
+                kind=kind,
+                booking_uid=booking.uid,
+                user_uuid=user.uuid,
+                start=booking.start_time,
+                reason=note.reason,
+            )
+        if not delivered:
+            await self._booking_alert(
+                mode=mode,
+                kind="undelivered",
+                booking_uid=booking.uid,
+                user_uuid=user.uuid,
+                start=booking.start_time,
+                reason=note.reason,
+            )
+        return int(note.kind == "warn")
+
+    async def _attempt(self, *, mode: WorkMode, now: datetime, note: PlannedTransfer) -> int:
+        """Hand one booking over: point-check the club, store the intent, only then call the booking system."""
+        booking, user = note.booking, note.user
+        if mode == "dry":
+            logger.info(f"Club access dry run: start_transfer_attempt of booking {booking.uid} from {user.uuid}")
+            return 0
+        if booking.uid in self._recovered:
+            logger.info(
+                "Recovery handled an attempt of this booking, the next one waits for the next tick",
+                booking_uid=booking.uid,
+            )
+            return 0
+        if await self.state_db.open_transfer_for_booking(booking_uid=booking.uid) is not None:
+            return 0
+        if not await self._still_unpaid(now=now, note=note):
+            return 0
+        version = booking.assignment_version
+        if version is None:
+            return 0
+        transfer = ClubTransferDTO(
+            attempt_key=f"{booking.uid}:{self.uuid_factory()}",
+            booking_uid=booking.uid,
+            from_user_uuid=user.uuid,
+            expected_version=version,
+            status="open",
+            created_at=now,
+        )
+        try:
+            await self.state_db.insert_transfer(transfer=transfer)
+        except ClubTransferConflictError:
+            logger.info("Another transfer attempt is in flight, nothing is sent", booking_uid=booking.uid)
+            return 0
+        try:
+            outcome = await self.reassign_client.reassign(
+                booking_uid=booking.uid,
+                expected_host_uuid=user.uuid,
+                expected_start=booking.start_time,
+                expected_version=version,
+                attempt_key=transfer.attempt_key,
+            )
+        except BookingReassignError as error:
+            # The attempt's fate is unknown: it stays open and recovery asks for its result.
+            logger.warning(
+                f"Transfer attempt got no answer: {type(error).__name__}",
+                booking_uid=booking.uid,
+                booking_user_uuid=user.uuid,
+            )
+            return 0
+        if outcome.outcome == "in_progress":
+            return 0
+        return await self._settle(now=now, transfer=transfer, outcome=outcome, command=True, start=booking.start_time)
+
+    async def _still_unpaid(self, *, now: datetime, note: PlannedTransfer) -> bool:
+        """Point-check the club just before an attempt; a paid booking closes its row, a silent club skips the tick."""
+        booking, user = note.booking, note.user
+        try:
+            access = await self.club_client.check(booking_user_uuid=user.uuid)
+        except ClubAccessError as error:
+            logger.warning(
+                f"Club point check before a transfer failed: {type(error).__name__}",
+                booking_uid=booking.uid,
+                booking_user_uuid=user.uuid,
+            )
+            return False
+        if access is None:
+            logger.info(
+                "Club no longer links the psychologist, the transfer waits for cleanup",
+                booking_uid=booking.uid,
+            )
+            return False
+        if unpaid_reason(start=booking.start_time, access=_normalised(access)) is None:
+            await self._close_booking_row(booking_uid=booking.uid, user_uuid=user.uuid, reason="paid", now=now)
+            return False
+        return True
+
+    async def _settle(
+        self,
+        *,
+        now: datetime,
+        transfer: ClubTransferDTO,
+        outcome: ReassignOutcomeDTO,
+        command: bool,
+        start: datetime | None = None,
+    ) -> int:
+        """Record a final outcome of an attempt and act on it; returns 1 when a transfer was brought to its end."""
+        status, reason = outcome.outcome, outcome.reason
+        if status == "cancelled" and command:
+            # A command is not cancelled by anyone; treat the unexpected answer as a changed booking.
+            status, reason = "refused", "booking_changed"
+        if status not in ("reassigned", "refused", "cancelled"):
+            return 0
+        recorded = await self.state_db.finish_transfer(
+            attempt_key=transfer.attempt_key,
+            status=status,
+            reason=reason,
+            to_user_uuid=outcome.to_user_uuid if status == "reassigned" else None,
+            result_version=outcome.assignment_version if status == "reassigned" else None,
+            now=now,
+        )
+        if not recorded:
+            # Somebody else recorded it first: what is stored counts, not the answer in hand.
+            stored = await self.state_db.transfer_by_key(attempt_key=transfer.attempt_key)
+            if stored is None or stored.status == "open":
+                logger.warning(
+                    "Transfer outcome was not recorded and the row is not final",
+                    booking_uid=transfer.booking_uid,
+                )
+                return 0
+            status, reason = stored.status, stored.reason
+        return await self._after_final(now=now, transfer=transfer, status=status, reason=reason, start=start)
+
+    async def _after_final(
+        self,
+        *,
+        now: datetime,
+        transfer: ClubTransferDTO,
+        status: str,
+        reason: str | None,
+        start: datetime | None,
+    ) -> int:
+        uid, user_uuid = transfer.booking_uid, transfer.from_user_uuid
+        if status == "reassigned":
+            await self._close_booking_row(booking_uid=uid, user_uuid=user_uuid, reason="transferred", now=now)
+            return int(await self.transfer_completer.complete_transfer(attempt_key=transfer.attempt_key))
+        if status != "refused":
+            return 0
+        mode: WorkMode = "live"
+        if reason == "no_candidate":
+            await self._booking_alert(
+                mode=mode,
+                kind="no_candidate",
+                booking_uid=uid,
+                user_uuid=user_uuid,
+                start=start,
+                reason=reason,
+            )
+            return 0
+        if reason == "too_late":
+            await self._booking_alert(
+                mode=mode,
+                kind="deadline_missed",
+                booking_uid=uid,
+                user_uuid=user_uuid,
+                start=start,
+                reason=reason,
+            )
+            await self._close_booking_row(booking_uid=uid, user_uuid=user_uuid, reason="deadline_missed", now=now)
+            return 0
+        if reason in ("commercial", "not_permitted"):
+            kind: AlertKind = "commercial" if reason == "commercial" else "not_permitted"
+            await self._booking_alert(
+                mode=mode,
+                kind=kind,
+                booking_uid=uid,
+                user_uuid=user_uuid,
+                start=start,
+                reason=reason,
+            )
+            await self._close_booking_row(booking_uid=uid, user_uuid=user_uuid, reason=reason, now=now)
+            return 0
+        if reason is None:
+            logger.error("Booking system ended the attempt on its own error, it is retried", booking_uid=uid)
+        return 0
+
+    # Recovery (step 3): attempts and hand-overs sent but not finished, and deferred reassignments.
+
+    async def _recover_transfers(self, *, mode: WorkMode, now: datetime) -> dict[str, int]:
+        """Bring unfinished transfers, oldest first, and then deferred reassignments, to an end; bounded per tick."""
+        counts = {"club_transferred": 0}
+        batch = self.settings.club_access_recovery_batch
+        try:
+            unfinished = (await self.state_db.unfinished_transfers())[:batch]
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"Unfinished transfers were not read: {type(error).__name__}")  # noqa: TRY400
+            unfinished = []
+        for transfer in unfinished:
+            if not await self._keep_lock():
+                return counts
+            counts["club_transferred"] += await self._safely(
+                booking_uid=transfer.booking_uid,
+                action=self._recover_one(mode=mode, now=now, transfer=transfer),
+            )
+        try:
+            pending = (await self.state_db.pending_reassigns())[:batch]
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"Deferred reassignments were not read: {type(error).__name__}")  # noqa: TRY400
+            return counts
+        for row in pending:
+            if not await self._keep_lock():
+                return counts
+            counts["club_transferred"] += await self._safely(
+                booking_uid=row.booking_uid,
+                action=self._recover_pending(mode=mode, row=row),
+            )
+        return counts
+
+    async def _recover_one(self, *, mode: WorkMode, now: datetime, transfer: ClubTransferDTO) -> int:
+        uid = transfer.booking_uid
+        self._recovered.add(uid)
+        if transfer.status == "reassigned":
+            if mode == "dry":
+                logger.info(f"Club access dry run: would_complete transfer of booking {uid}")
+                return 0
+            return int(await self.transfer_completer.complete_transfer(attempt_key=transfer.attempt_key))
+        if mode == "dry":
+            logger.info(f"Club access dry run: would_ask_result of the attempt for booking {uid}")
+            return 0
+        try:
+            outcome = await self.reassign_client.result(attempt_key=transfer.attempt_key)
+        except BookingReassignError as error:
+            logger.warning(f"Attempt result is not available: {type(error).__name__}", booking_uid=uid)
+            return 0
+        if outcome.final:
+            return await self._settle(now=now, transfer=transfer, outcome=outcome, command=False)
+        stale_after = timedelta(minutes=self.settings.club_access_attempt_stale_minutes)
+        if outcome.outcome == "in_progress" and now - transfer.created_at <= stale_after:
+            return 0
+        # Unknown to the booking system, or running for too long: cancel it and act on the final answer.
+        try:
+            answer = await self.reassign_client.cancel(attempt_key=transfer.attempt_key)
+        except BookingReassignError as error:
+            logger.warning(f"Attempt was not cancelled: {type(error).__name__}", booking_uid=uid)
+            return 0
+        if not answer.final:
+            logger.warning("Cancelling an attempt gave no final answer, it stays open", booking_uid=uid)
+            return 0
+        return await self._settle(now=now, transfer=transfer, outcome=answer, command=False)
+
+    async def _recover_pending(self, *, mode: WorkMode, row: PendingReassignDTO) -> int:
+        """Handle a change of psychologist that was deferred because the club step was busy with the booking."""
+        uid = row.booking_uid
+        if mode == "dry":
+            logger.info(f"Club access dry run: would_process_pending_reassign of booking {uid}")
+            return 0
+        if await self.state_db.open_transfer_for_booking(booking_uid=uid) is not None:
+            return 0
+        booking = await self.booking_db.get_booking(uid)
+        if booking is None:
+            logger.warning("Booking of a deferred reassignment is gone", booking_uid=uid)
+            await self.state_db.clear_pending_reassign(booking_uid=uid, processed_version=row.assignment_version)
+            return 0
+        version = booking.assignment_version
+        if version is None:
+            logger.error("Booking database has no assignment version, deferred reassignment is left", booking_uid=uid)
+            return 0
+        own = await self.state_db.transfer_by_result(booking_uid=uid, result_version=version)
+        completed = 0
+        if own is not None:
+            completed = int(await self.transfer_completer.complete_transfer(attempt_key=own.attempt_key))
+        else:
+            await self.booking_controller.handle_reassigned_for_current(booking_uid=uid)
+        await self.state_db.clear_pending_reassign(booking_uid=uid, processed_version=version)
+        return completed
 
     async def _handle_switch_off(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> dict[str, int]:
-        """Step 7, transfers off: deal with promised transfers (task 8); no new warnings or attempts."""
-        del mode, now, plan
+        """Step 7, transfers off: close the promised transfers and tell the admins; open attempts are not touched."""
+        cleaned = {row.booking_user_uuid for row in plan.cleanups}
+        for key in sorted(plan.state_rows):
+            if key in cleaned:
+                continue
+            try:
+                rows = await self.state_db.open_booking_states(booking_user_uuid=plan.state_rows[key].booking_user_uuid)
+            except Exception as error:  # noqa: BLE001
+                logger.error(f"Open booking rows of {key} were not read: {type(error).__name__}")  # noqa: TRY400
+                continue
+            for row in rows:
+                if row.decision != "transfer":
+                    continue
+                await self._safely(
+                    booking_uid=row.booking_uid,
+                    action=self._switch_off_one(mode=mode, now=now, row=row),
+                )
         return {"club_warned": 0, "club_transferred": 0}
+
+    async def _switch_off_one(self, *, mode: WorkMode, now: datetime, row: ClubBookingStateDTO) -> int:
+        if mode == "dry":
+            logger.info(f"Club access dry run: close_booking_state switch_off of booking {row.booking_uid}")
+            return 0
+        await self._booking_alert(
+            mode=mode,
+            kind="switch_off",
+            booking_uid=row.booking_uid,
+            user_uuid=row.booking_user_uuid,
+        )
+        await self._close_booking_row(
+            booking_uid=row.booking_uid,
+            user_uuid=row.booking_user_uuid,
+            reason="switch_off",
+            now=now,
+        )
+        return 0
 
     async def _apply_locks(self, *, mode: WorkMode, now: datetime, plan: ClubPlan) -> dict[str, int]:
         """Step 8: apply `plan.locks`, setting and clearing the club lock reason (task 10)."""

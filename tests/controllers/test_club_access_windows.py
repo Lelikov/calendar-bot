@@ -1,3 +1,4 @@
+import itertools
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
@@ -5,15 +6,25 @@ from unittest.mock import AsyncMock
 import pytest
 from structlog.testing import capture_logs
 
-from app.controllers.club_access import CLUB_RESULT_KEYS, ClubAccessController
-from app.dtos import ClubAccessDTO, ClubBookingStateDTO, ClubSnapshotDTO, ClubUserDTO, ClubUserStateDTO
+from app.controllers.club_access import CLUB_RESULT_KEYS, ClubAccessController, PlannedTransfer
+from app.controllers.club_transfer import ClubTransferCompleter
+from app.dtos import (
+    ClubAccessDTO,
+    ClubBookingStateDTO,
+    ClubSnapshotDTO,
+    ClubTransferDTO,
+    ClubUserDTO,
+    ClubUserStateDTO,
+)
 from app.interfaces.club_access import ClubAccessError
-from tests.factories import make_settings
+from tests.factories import make_booking, make_settings
 from tests.fakes import (
     FakeBookingDb,
+    FakeBookingReassignClient,
     FakeCache,
     FakeClubAccessClient,
     FakeClubAccessStateDb,
+    FakeMeetingController,
     FakeNotificationController,
 )
 
@@ -68,6 +79,10 @@ def user_windows(user: ClubUserDTO) -> tuple[datetime | None, datetime | None, d
     return user.club_unpaid_from, user.club_freeze_start, user.club_freeze_end
 
 
+def planned_due(number: int) -> PlannedTransfer:
+    return PlannedTransfer(kind="due", user=make_user(1), booking=make_booking(uid=f"due-{number}"))
+
+
 class Env:
     def __init__(self, **settings: Any) -> None:
         values: dict[str, Any] = {
@@ -83,6 +98,20 @@ class Env:
         self.state_db = FakeClubAccessStateDb()
         self.cache = FakeCache()
         self.notifications = FakeNotificationController()
+        self.reassign = FakeBookingReassignClient()
+        self.meeting = FakeMeetingController()
+        self.booking_controller = AsyncMock()
+        self.current = NOW
+        self.completer = ClubTransferCompleter(
+            state_db=self.state_db,
+            booking_db=self.booking_db,
+            meeting_controller=self.meeting,  # type: ignore[arg-type]
+            notification_controller=self.notifications,
+            cache=self.cache,
+            settings=self.settings,
+            clock=lambda: self.current,
+        )
+        self.attempt_numbers = itertools.count(1)
         self.controller = ClubAccessController(
             club_client=self.club,
             booking_db=self.booking_db,
@@ -90,6 +119,10 @@ class Env:
             notification_controller=self.notifications,
             cache=self.cache,
             settings=self.settings,
+            reassign_client=self.reassign,
+            transfer_completer=self.completer,
+            booking_controller=self.booking_controller,
+            uuid_factory=lambda: f"k{next(self.attempt_numbers)}",
         )
         self.window_writes: list[int] = []
         self.lock_writes: list[tuple[int, bool]] = []
@@ -154,6 +187,7 @@ class Env:
         return self.booking_db.users[number]
 
     async def run(self, now: datetime = NOW) -> dict[str, int]:
+        self.current = now
         return await self.controller.run(now=now)
 
 
@@ -439,21 +473,52 @@ async def test_exactly_the_limit_is_allowed(env: Env) -> None:
 
 async def test_dry_run_logs_and_writes_nothing() -> None:
     env = Env(club_access_dry_run=True)
-    seams = env.seams()
+    env.seams()
     env.add_user(1)
     env.add_user(2, locked_by_club=True, locked=True, club_unpaid_from=NOW)
     await env.add_state(2, locked_by_us=True)
     await env.add_open_booking(2)
     env.snapshot(make_access(1))
     env.club.set_check(uid(2), None)
+    del env.controller._recover_transfers  # the real recovery: dry mode must not call the fork  # noqa: SLF001
+    await env.state_db.insert_transfer(
+        transfer=ClubTransferDTO(
+            attempt_key="b8:k1",
+            booking_uid="b8",
+            from_user_uuid=uid(1),
+            expected_version=1,
+            status="open",
+            created_at=NOW - timedelta(hours=1),
+        ),
+    )
+    await env.state_db.insert_transfer(
+        transfer=ClubTransferDTO(
+            attempt_key="b9:k1",
+            booking_uid="b9",
+            from_user_uuid=uid(1),
+            expected_version=1,
+            status="reassigned",
+            to_user_uuid=uid(3),
+            result_version=2,
+            created_at=NOW - timedelta(hours=1),
+        ),
+    )
+    await env.state_db.defer_reassign(booking_uid="b9", assignment_version=3, now=NOW)
     users_before = dict(env.booking_db.users)
     rows_before = dict(env.state_db.user_rows)
     bookings_before = dict(env.state_db.booking_rows)
+    transfers_before = dict(env.state_db.transfers)
+    pending_before = dict(env.state_db.pending)
 
     with capture_logs() as logs:
         result = await env.run()
 
     assert result == {**ZEROS, "club_windows": 1, "club_unlocked": 1}
+    assert env.reassign.calls == []
+    assert env.meeting.calls == []
+    env.booking_controller.handle_reassigned_for_current.assert_not_awaited()
+    assert env.state_db.transfers == transfers_before
+    assert env.state_db.pending == pending_before
     assert env.booking_db.users == users_before
     assert env.state_db.user_rows == rows_before
     assert env.state_db.booking_rows == bookings_before
@@ -465,7 +530,9 @@ async def test_dry_run_logs_and_writes_nothing() -> None:
     assert any("write_windows" in event and uid(1) in event for event in events)
     assert any("cleanup" in event and uid(2) in event for event in events)
     assert any("create_state_row" in event and uid(1) in event for event in events)
-    assert seams["_recover_transfers"].await_args.kwargs["mode"] == "dry"
+    assert any("would_ask_result" in event and "b8" in event for event in events)
+    assert any("would_complete" in event and "b9" in event for event in events)
+    assert any("would_process_pending_reassign" in event and "b9" in event for event in events)
 
 
 async def test_dry_run_does_not_alert_or_remember_anything() -> None:
@@ -714,6 +781,33 @@ async def test_transfers_disabled_runs_switch_off_handling_and_not_warn_and_tran
     seams["_handle_switch_off"].assert_awaited_once()
     seams["_warn_and_transfer"].assert_not_awaited()
     assert seams["_handle_switch_off"].await_args.kwargs["mode"] == "live"
+
+
+async def test_transfers_switched_off_with_promised_transfers_runs_switch_off_handling(env: Env) -> None:
+    env.add_user(1)
+    await env.add_state(1)
+    await env.state_db.insert_booking_state(
+        state=ClubBookingStateDTO(
+            booking_uid="b1",
+            booking_user_uuid=uid(1),
+            decision="transfer",
+            transfer_not_before=NOW + timedelta(hours=5),
+            first_message_at=NOW - timedelta(hours=1),
+            message_delivered=True,
+        ),
+    )
+    await env.add_open_booking(1, "b2")  # a keep row stays as it is
+    env.snapshot(make_access(1))
+
+    await env.run()
+    await env.run()
+
+    promised = env.state_db.booking_rows[("b1", uid(1))]
+    assert (promised.closed_reason, promised.closed_at) == ("switch_off", NOW)
+    assert env.state_db.booking_rows[("b2", uid(1))].closed_at is None
+    assert len(env.alerts()) == 1
+    assert "b1" in env.alerts()[0]
+    assert env.reassign.calls == []
 
 
 async def test_locks_are_applied_only_when_enabled() -> None:
@@ -1031,13 +1125,16 @@ async def test_planning_seams_are_not_called_when_their_switch_is_off(env: Env) 
 async def test_planned_lists_reach_the_applying_seams() -> None:
     env = Env(club_access_transfers_enabled=True, club_access_locks_enabled=True)
     seams = env.seams()
-    env.controller._plan_transfers = AsyncMock(return_value=["t1", "t2"])  # type: ignore[method-assign]  # noqa: SLF001
+    env.controller._plan_transfers = AsyncMock(return_value=[planned_due(1), planned_due(2)])  # type: ignore[method-assign]  # noqa: SLF001
     env.controller._plan_locks = AsyncMock(return_value=["l1"])  # type: ignore[method-assign]  # noqa: SLF001
     env.snapshot()
 
     await env.run()
 
-    assert seams["_warn_and_transfer"].await_args.kwargs["plan"].transfers == ["t1", "t2"]
+    assert [item.booking.uid for item in seams["_warn_and_transfer"].await_args.kwargs["plan"].transfers] == [
+        "due-1",
+        "due-2",
+    ]
     assert seams["_apply_locks"].await_args.kwargs["plan"].locks == ["l1"]
 
 
@@ -1061,7 +1158,7 @@ async def test_planned_locks_count_toward_the_limit() -> None:
 async def test_planned_transfers_count_toward_the_limit() -> None:
     env = Env(club_access_transfers_enabled=True, club_access_max_changes_per_tick=2)
     env.seams()
-    env.controller._plan_transfers = AsyncMock(return_value=["a", "b"])  # type: ignore[method-assign]  # noqa: SLF001
+    env.controller._plan_transfers = AsyncMock(return_value=[planned_due(1), planned_due(2)])  # type: ignore[method-assign]  # noqa: SLF001
     env.add_user(1)
     env.snapshot(make_access(1))
 

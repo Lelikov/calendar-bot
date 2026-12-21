@@ -148,6 +148,10 @@ class IClubAccessStateDb(Protocol):
         """
         ...
 
+    async def transfer_by_key(self, *, attempt_key: str) -> ClubTransferDTO | None:
+        """Read one transfer in any status; None when the key is unknown."""
+        ...
+
     async def transfer_by_result(self, *, booking_uid: str, result_version: int) -> ClubTransferDTO | None:
         """Find the reassigned transfer of the booking that produced this assignment version."""
         ...
@@ -173,7 +177,27 @@ class IClubAccessStateDb(Protocol):
         ...
 
 
+class IClubTransferCompleter(Protocol):
+    """Brings a finished hand-over to its end: Zoom host, notices to both psychologists, `completed_at`.
+
+    The only acquirer of the booking lock on this path. It depends on neither the booking controller nor the club
+    step, so both can call it without a dependency cycle.
+    """
+
+    async def complete_transfer(self, *, attempt_key: str) -> bool:
+        """Do what is still left; True when this call set `completed_at`.
+
+        Every action is marked after it succeeded, so a repeat after a crash does only the rest (at least once).
+        A transfer that cannot go further now (no link yet, a failed message) is left for the next call.
+        """
+        ...
+
+
 class IClubAccessController(Protocol):
     async def run(self, *, now: datetime) -> dict[str, int]:
         """One minute tick of the club access step; never raises. Keys: CLUB_RESULT_KEYS of the controller."""
+        ...
+
+    async def complete_transfer(self, *, attempt_key: str) -> bool:
+        """Bring one hand-over to its end (see IClubTransferCompleter)."""
         ...

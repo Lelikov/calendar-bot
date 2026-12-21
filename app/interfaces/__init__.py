@@ -8,6 +8,7 @@ from app.interfaces.club_access import (
     IClubAccessClient,
     IClubAccessController,
     IClubAccessStateDb,
+    IClubTransferCompleter,
 )
 from app.interfaces.mail import (
     IEmailClient,
@@ -46,6 +47,7 @@ __all__ = [
     "IClubAccessClient",
     "IClubAccessController",
     "IClubAccessStateDb",
+    "IClubTransferCompleter",
     "IEmailClient",
     "IEmailController",
     "IEmailEventDatabaseAdapter",

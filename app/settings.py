@@ -81,6 +81,10 @@ class Settings(BaseSettings):
     club_access_transfer_open_hours: int = 30
     club_access_transfer_deadline_hours: int = 24
     club_access_min_wait_minutes: int = 60
+    # An attempt the booking system still reports "in progress" after this long is cancelled by recovery.
+    club_access_attempt_stale_minutes: int = 5
+    # Recovery handles at most this many unfinished transfers, and as many deferred reassignments, per tick.
+    club_access_recovery_batch: int = 20
     # The booking system's own service account: the club step never reads or writes it, even if the club links it.
     booking_service_user_id: int | None = None
     booking_service_url: str = ""

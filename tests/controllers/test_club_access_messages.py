@@ -174,6 +174,7 @@ ALL_KINDS = [
     "deadline_missed",
     "commercial",
     "late",
+    "not_permitted",
     "undelivered",
     "switch_off",
     "stale_snapshot",

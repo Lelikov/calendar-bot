@@ -233,6 +233,25 @@ async def test_transfer_by_result_finds_only_reassigned_with_that_version() -> N
     assert await db.transfer_by_result(booking_uid="b2", result_version=2) is None
 
 
+async def test_transfer_by_key_finds_a_transfer_in_any_status() -> None:
+    db = FakeClubAccessStateDb()
+    assert await db.transfer_by_key(attempt_key="k1") is None
+    await db.insert_transfer(transfer=_transfer())
+    assert (await db.transfer_by_key(attempt_key="k1")).status == "open"  # type: ignore[union-attr]
+
+    await db.finish_transfer(
+        attempt_key="k1",
+        status="refused",
+        reason="no_candidate",
+        to_user_uuid=None,
+        result_version=None,
+        now=T0,
+    )
+
+    assert (await db.transfer_by_key(attempt_key="k1")).status == "refused"  # type: ignore[union-attr]
+    assert await db.transfer_by_key(attempt_key="k2") is None
+
+
 async def test_skip_stale_and_complete_are_idempotent() -> None:
     db = FakeClubAccessStateDb()
     await db.insert_transfer(transfer=_transfer())

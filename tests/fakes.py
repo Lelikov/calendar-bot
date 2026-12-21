@@ -28,6 +28,7 @@ from app.dtos import (
     MeetingSessionEventDTO,
     NewOrganizerDeliveryDTO,
     PendingReassignDTO,
+    PublishedLinkDTO,
     ReassignOutcomeDTO,
     TriggerEvent,
     UserDTO,
@@ -916,6 +917,10 @@ class FakeClubAccessStateDb(IClubAccessStateDb):
         )
         return True
 
+    async def transfer_by_key(self, *, attempt_key: str) -> ClubTransferDTO | None:
+        await asyncio.sleep(0)
+        return self.transfers.get(attempt_key)
+
     async def transfer_by_result(self, *, booking_uid: str, result_version: int) -> ClubTransferDTO | None:
         await asyncio.sleep(0)
         rows = [
@@ -1228,6 +1233,47 @@ class FakeNotificationController(INotificationController):
                 email="sent" if email else "skipped",
             )
         answer = self._new_organizer_answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class FakeMeetingController:
+    """The two lock-free meeting calls the club hand-over uses, scriptable, with a record of every call.
+
+    `script_reassign` queues answers of `reassign_organizer_locked` (a link, None or an Exception); `script_link`
+    queues answers of `published_link_locked`. Once a queue is empty the answer is the success one: a link, and a
+    "ready" link. `calls` holds `(method, booking_uid)` in call order.
+    """
+
+    def __init__(self, *, link: str = "https://short.test/booking-link") -> None:
+        self.link = link
+        self.calls: list[tuple[str, str]] = []
+        self._reassign_answers: list[str | None | Exception] = []
+        self._link_answers: list[PublishedLinkDTO | Exception] = []
+
+    def script_reassign(self, *answers: str | None | Exception) -> None:
+        self._reassign_answers.extend(answers)
+
+    def script_link(self, *answers: PublishedLinkDTO | Exception) -> None:
+        self._link_answers.extend(answers)
+
+    async def reassign_organizer_locked(self, *, booking: BookingDTO) -> str | None:
+        await asyncio.sleep(0)
+        self.calls.append(("reassign_organizer_locked", booking.uid))
+        if not self._reassign_answers:
+            return self.link
+        answer = self._reassign_answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def published_link_locked(self, *, booking: BookingDTO) -> PublishedLinkDTO:
+        await asyncio.sleep(0)
+        self.calls.append(("published_link_locked", booking.uid))
+        if not self._link_answers:
+            return PublishedLinkDTO(state="ready", url=self.link)
+        answer = self._link_answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
         return answer

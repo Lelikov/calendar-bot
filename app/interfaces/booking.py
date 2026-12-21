@@ -64,6 +64,10 @@ class IBookingDatabaseAdapter(Protocol):
 class IBookingController(Protocol):
     async def handle_booking(self, booking_event: BookingEventDTO) -> None: ...
 
+    async def handle_reassigned_for_current(self, *, booking_uid: str) -> None:
+        """Handle the ordinary reassignment: Zoom and the link go to whoever holds the booking, read under its lock."""
+        ...
+
     async def handle_booking_reminder(
         self,
         start_time_from_shift: int,
