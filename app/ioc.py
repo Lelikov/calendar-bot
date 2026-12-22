@@ -8,6 +8,9 @@ from dishka import Provider, Scope, provide
 from redis.asyncio import ConnectionPool, Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
+from app.adapters.booking_reassign_client import BookingReassignClient
+from app.adapters.club_access_client import ClubAccessClient
+from app.adapters.club_access_state import ClubAccessStateDatabaseAdapter
 from app.adapters.db import BookingDatabaseAdapter
 from app.adapters.email_event import EmailEventDatabaseAdapter
 from app.adapters.mail import UnisenderGoEmailClient
@@ -20,6 +23,8 @@ from app.adapters.zoom_meeting_log import ZoomMeetingLogDatabaseAdapter
 from app.controllers.booking import BookingController
 from app.controllers.booking_constraints import BookingConstraintsAnalyzer
 from app.controllers.cache import CacheController
+from app.controllers.club_access import ClubAccessController
+from app.controllers.club_transfer import ClubTransferCompleter
 from app.controllers.mail import EmailController
 from app.controllers.mail_webhook import MailWebhookController
 from app.controllers.meet_notification_state import NotificationStateController
@@ -33,6 +38,13 @@ from app.controllers.zoom_webhook import ZoomWebhookController
 from app.interfaces.booking import IBookingController, IBookingDatabaseAdapter
 from app.interfaces.booking_constraints import IBookingConstraintsAnalyzer
 from app.interfaces.cache import ICacheController
+from app.interfaces.club_access import (
+    IBookingReassignClient,
+    IClubAccessClient,
+    IClubAccessController,
+    IClubAccessStateDb,
+    IClubTransferCompleter,
+)
 from app.interfaces.mail import (
     IEmailClient,
     IEmailController,
@@ -179,6 +191,64 @@ class AppProvider(Provider):
     def provide_shortener(self, settings: Settings) -> IUrlShortener:
         return UrlShortenerAdapter(settings=settings)
 
+    @provide(scope=Scope.APP)
+    def provide_club_access_client(self, settings: Settings) -> IClubAccessClient:
+        return ClubAccessClient(settings=settings)
+
+    @provide(scope=Scope.APP)
+    def provide_booking_reassign_client(self, settings: Settings) -> IBookingReassignClient:
+        return BookingReassignClient(settings=settings)
+
+    @provide(scope=Scope.REQUEST)
+    def provide_club_access_state_db(self, sql: ISqlExecutor) -> IClubAccessStateDb:
+        return ClubAccessStateDatabaseAdapter(sql)
+
+    @provide(scope=Scope.REQUEST)
+    def provide_club_access_controller(
+        self,
+        club_client: IClubAccessClient,
+        db: IBookingDatabaseAdapter,
+        state_db: IClubAccessStateDb,
+        notification_controller: INotificationController,
+        cache: ICacheController,
+        settings: Settings,
+        reassign_client: IBookingReassignClient,
+        transfer_completer: IClubTransferCompleter,
+        booking_controller: IBookingController,
+    ) -> IClubAccessController:
+        return ClubAccessController(
+            club_client=club_client,
+            booking_db=db,
+            state_db=state_db,
+            notification_controller=notification_controller,
+            cache=cache,
+            settings=settings,
+            reassign_client=reassign_client,
+            transfer_completer=transfer_completer,
+            booking_controller=booking_controller,
+        )
+
+    @provide(scope=Scope.REQUEST)
+    def provide_club_transfer_completer(
+        self,
+        state_db: IClubAccessStateDb,
+        db: IBookingDatabaseAdapter,
+        meeting_controller: IMeetingController,
+        notification_controller: INotificationController,
+        reassign_client: IBookingReassignClient,
+        cache: ICacheController,
+        settings: Settings,
+    ) -> IClubTransferCompleter:
+        return ClubTransferCompleter(
+            state_db=state_db,
+            booking_db=db,
+            meeting_controller=meeting_controller,
+            notification_controller=notification_controller,
+            reassign_client=reassign_client,
+            cache=cache,
+            settings=settings,
+        )
+
     @provide(scope=Scope.REQUEST)
     def provide_meeting_controller(
         self,
@@ -234,6 +304,7 @@ class AppProvider(Provider):
         meeting_log: IMeetingLogController,
         log_db: IMeetingLogDatabaseAdapter,
         dashboard: IMeetingDashboardController,
+        club_access: IClubAccessController,
         settings: Settings,
     ) -> IMeetingSchedulerController:
         return MeetingSchedulerController(
@@ -247,6 +318,7 @@ class AppProvider(Provider):
             meeting_log=meeting_log,
             log_db=log_db,
             dashboard=dashboard,
+            club_access=club_access,
             settings=settings,
         )
 
@@ -303,6 +375,9 @@ class AppProvider(Provider):
         notification_state_controller: INotificationStateController,
         booking_constraints_analyzer: IBookingConstraintsAnalyzer,
         settings: Settings,
+        club_state_db: IClubAccessStateDb,
+        reassign_client: IBookingReassignClient,
+        transfer_completer: IClubTransferCompleter,
     ) -> IBookingController:
         return BookingController(
             db=db,
@@ -311,4 +386,7 @@ class AppProvider(Provider):
             notification_state_controller=notification_state_controller,
             booking_constraints_analyzer=booking_constraints_analyzer,
             settings=settings,
+            club_state_db=club_state_db,
+            reassign_client=reassign_client,
+            transfer_completer=transfer_completer,
         )

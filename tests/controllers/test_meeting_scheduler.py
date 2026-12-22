@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from app.clients.zoom_client.exceptions import ZoomError
+from app.controllers.club_access import CLUB_RESULT_KEYS
 from app.controllers.meet_notification_state import (
     MEETING_LINK_PENDING_KEY,
     NotificationStateController,
@@ -42,6 +43,8 @@ from app.settings import Settings
 from tests.factories import make_booking, make_settings, make_user
 from tests.fakes import FakeCache, FakeMeetingLogDb, FakeShortener, FakeZoomClient, FakeZoomMeetingDb
 
+
+CLUB_ZEROS = dict.fromkeys(CLUB_RESULT_KEYS, 0)
 
 START = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 WINDOW_START = datetime(2026, 1, 1, 11, 56, tzinfo=UTC)
@@ -121,6 +124,8 @@ class Env:
             cache=self.cache,
             meeting_log=self.meeting_log,
         )
+        self.club_access = AsyncMock()
+        self.club_access.run.return_value = dict.fromkeys(CLUB_RESULT_KEYS, 0)
         self.scheduler = MeetingSchedulerController(
             zoom_db=self.zoom_db,
             zoom_client=self.zoom_client,
@@ -132,6 +137,7 @@ class Env:
             meeting_log=self.meeting_log,
             log_db=self.log_db,
             dashboard=self.dashboard,
+            club_access=self.club_access,
             settings=self.settings,
         )
 
@@ -152,7 +158,7 @@ async def test_tick_closes_due_meeting(env: Env) -> None:
 
     result = await env.scheduler.tick(now=at(12, 55))
 
-    assert result == {"warned": 0, "closed": 1, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 0}
+    assert result == {"warned": 0, "closed": 1, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 0, **CLUB_ZEROS}
     assert env.zoom_calls("end_meeting") == [{"zoom_meeting_id": 555}]
     assert env.zoom_client.deleted == [555]
     assert env.zoom_db.rows[7].status == ZoomMeetingStatus.CLOSED
@@ -368,7 +374,7 @@ async def test_expired_pending_row_becomes_cancelled(env: Env) -> None:
     # The half-made Zoom meeting is not left behind.
     assert env.zoom_client.deleted == [555]
     assert row.pending_cleanup == ()
-    assert result == {"warned": 0, "closed": 0, "cleaned": 1, "polled": 0, "collected": 0, "repaired": 0}
+    assert result == {"warned": 0, "closed": 0, "cleaned": 1, "polled": 0, "collected": 0, "repaired": 0, **CLUB_ZEROS}
 
 
 async def test_expired_pending_row_without_zoom_meeting_is_cancelled(env: Env) -> None:
@@ -405,7 +411,7 @@ async def test_repair_creates_missing_meeting_and_alerts_admins(env: Env) -> Non
     result = await env.scheduler.tick(now=at(10, 0))
 
     row = next(iter(env.zoom_db.rows.values()))
-    assert result == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1}
+    assert result == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1, **CLUB_ZEROS}
     assert row.status == ZoomMeetingStatus.SCHEDULED
     assert row.links_published_at is not None
     assert env.admin_alerts() == [RESTORED]
@@ -582,7 +588,7 @@ async def test_close_error_does_not_block_repair(env: Env) -> None:
 
     result = await env.scheduler.tick(now=at(10, 0))
 
-    assert result == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1}
+    assert result == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1, **CLUB_ZEROS}
 
 
 class RouteProvider(Provider):
@@ -780,7 +786,7 @@ async def test_tick_alerts_about_license_config_once(env: Env) -> None:
     first = await env.scheduler.tick(now=at(10, 0))
     await env.scheduler.tick(now=at(10, 1))
 
-    assert first == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 0}
+    assert first == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 0, **CLUB_ZEROS}
     alerts = env.admin_alerts()
     assert len(alerts) == 1
     assert "сумма лимитов команд (5) больше числа хостов Zoom (3)" in alerts[0]
@@ -812,6 +818,7 @@ async def test_failed_license_check_does_not_break_tick(env: Env) -> None:
         "polled": 0,
         "collected": 0,
         "repaired": 0,
+        **CLUB_ZEROS,
     }
 
 
@@ -909,7 +916,7 @@ async def test_tick_reports_polled_and_collected(env: Env) -> None:
 
     result = await env.scheduler.tick(now=at(12, 10))
 
-    assert list(result) == ["warned", "closed", "cleaned", "polled", "collected", "repaired"]
+    assert list(result) == ["warned", "closed", "cleaned", "polled", "collected", "repaired", *CLUB_RESULT_KEYS]
     assert result["polled"] == 1
     assert result["collected"] == 0
 
@@ -934,7 +941,7 @@ async def test_failing_dashboard_step_does_not_block_repair(env: Env) -> None:
     with capture_logs() as logs:
         result = await env.scheduler.tick(now=at(10, 0))
 
-    assert result == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1}
+    assert result == {"warned": 0, "closed": 0, "cleaned": 0, "polled": 0, "collected": 0, "repaired": 1, **CLUB_ZEROS}
     failures = [log["event"] for log in logs if log["log_level"] == "error"]
     assert "Meeting scheduler step polled/collected failed" in failures
 
@@ -1032,3 +1039,77 @@ async def test_tick_does_not_warn_about_a_cancelled_booking(env: Env) -> None:
 
     assert result["warned"] == 0
     env.notifications.notify_organizer_telegram.assert_not_awaited()
+
+
+async def test_tick_reports_club_counters(env: Env) -> None:
+    counts = {"club_windows": 1, "club_warned": 2, "club_transferred": 3, "club_locked": 4, "club_unlocked": 5}
+    env.club_access.run.return_value = counts
+
+    result = await env.scheduler.tick(now=at(10, 0))
+
+    assert counts.keys() == set(CLUB_RESULT_KEYS)
+    assert {key: result[key] for key in CLUB_RESULT_KEYS} == counts
+    env.club_access.run.assert_awaited_once_with(now=at(10, 0))
+
+
+async def test_club_step_runs_last(env: Env) -> None:
+    order: list[str] = []
+    env.booking_db.get_zoom_license_limits.side_effect = lambda: order.append("license") or []
+    env.club_access.run.side_effect = lambda **_: order.append("club") or dict.fromkeys(CLUB_RESULT_KEYS, 0)
+
+    await env.scheduler.tick(now=at(10, 0))
+
+    assert order == ["license", "club"]
+
+
+async def test_failing_club_step_does_not_block_other_steps(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.club_access.run.side_effect = RuntimeError("club is down")
+
+    result = await env.scheduler.tick(now=at(12, 55))
+
+    assert result["closed"] == 1
+    assert {key: result[key] for key in CLUB_RESULT_KEYS} == CLUB_ZEROS
+
+
+async def test_a_failing_club_step_is_logged_with_the_exception_type_only(env: Env) -> None:
+    env.club_access.run.side_effect = RuntimeError("secret@example.test refused")
+
+    with capture_logs() as logs:
+        await env.scheduler.tick(now=at(10, 0))
+
+    [failure] = [log for log in logs if "club" in log["event"] and log["log_level"] == "error"]
+    assert "RuntimeError" in failure["event"]
+    assert "exc_info" not in failure
+    assert "secret@example.test" not in repr(logs)
+
+
+async def test_a_failed_license_check_still_runs_the_club_step(env: Env) -> None:
+    env.booking_db.get_zoom_license_limits.side_effect = RuntimeError("license check is down")
+
+    await env.scheduler.tick(now=at(10, 0))
+
+    env.club_access.run.assert_awaited_once_with(now=at(10, 0))
+
+
+async def test_failing_repair_step_does_not_block_club(env: Env) -> None:
+    env.zoom_db.get_booking_uids_needing_repair = AsyncMock(side_effect=RuntimeError("db is down"))
+    env.club_access.run.return_value = {**CLUB_ZEROS, "club_windows": 2}
+
+    result = await env.scheduler.tick(now=at(10, 0))
+
+    assert result["repaired"] == 0
+    assert result["club_windows"] == 2
+
+
+async def test_cancellation_in_club_step_is_not_swallowed(env: Env) -> None:
+    env.club_access.run.side_effect = asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await env.scheduler.tick(now=at(10, 0))
+
+
+async def test_tick_result_has_counters_only(env: Env) -> None:
+    result = await env.scheduler.tick(now=at(10, 0))
+
+    assert all(isinstance(value, int) for value in result.values())

@@ -1,17 +1,26 @@
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import pytz
 import structlog
 from aiogram import Bot
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import LinkPreviewOptions
-from babel.dates import get_timezone_location
 
+from app.clients.exceptions import BaseValidationError
+from app.controllers.notification_format import (
+    TIME_FORMAT,  # noqa: F401 - kept importable from here
+    client_info_link,
+    format_participant_time,
+    time_zone_city,
+)
 from app.controllers.tariff import is_commercial
 from app.dtos import (
     BookingDTO,
     CancellationRefund,
+    ClubUserDTO,
+    NewOrganizerDeliveryDTO,
     TriggerEvent,
     UserDTO,
 )
@@ -21,9 +30,14 @@ from app.interfaces.mail import IEmailController
 from app.settings import Settings
 
 
-logger = structlog.get_logger(__name__)
+def _is_permanent_telegram_refusal(error: Exception) -> bool:
+    """Tell whether Telegram will never take a message for this chat: the bot is blocked or the chat is gone."""
+    if isinstance(error, TelegramForbiddenError):
+        return True
+    return isinstance(error, TelegramBadRequest) and "chat not found" in str(error).lower()
 
-TIME_FORMAT = "%d-%m-%Y, %H:%M"
+
+logger = structlog.get_logger(__name__)
 
 
 def _meeting_link_context(meeting_url: str | None) -> dict[str, str]:
@@ -109,13 +123,13 @@ class NotificationController(INotificationController):
 
     @staticmethod
     def get_time_zone_city(*, time_zone: str) -> str:
-        return get_timezone_location(time_zone, locale="ru", return_city=True)
+        return time_zone_city(time_zone=time_zone)
 
     @staticmethod
     def _get_participant_time(participant_tz_str: str, start_time: datetime | None) -> str:
         if not start_time:
             return ""
-        return start_time.astimezone(pytz.timezone(participant_tz_str)).strftime(TIME_FORMAT)
+        return format_participant_time(time_zone=participant_tz_str, moment=start_time)
 
     @staticmethod
     def _build_previous_meetings_html(meeting_dates: list[str]) -> str:
@@ -184,6 +198,9 @@ class NotificationController(INotificationController):
         tariff = "Социальный" if booking.event_type_id == self.settings.social_event_type_id else "Коммерческий"
         return f"\n🏷 <b>{tariff} тариф</b>"
 
+    def _client_info_link(self, *, booking_uid: str) -> str:
+        return client_info_link(booking_host_url=self.settings.booking_host_url, booking_uid=booking_uid)
+
     def _get_telegram_notification_text(
         self,
         *,
@@ -213,7 +230,7 @@ class NotificationController(INotificationController):
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
 
 {meeting_link}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
+{self._client_info_link(booking_uid=booking_uid)}"""
 
         if trigger_event == TriggerEvent.BOOKING_RESCHEDULED:
             previous_time = self._get_participant_time(participant_tz_str=time_zone, start_time=previous_start_time)
@@ -224,14 +241,14 @@ class NotificationController(INotificationController):
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
 
 {meeting_link}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
+{self._client_info_link(booking_uid=booking_uid)}"""
 
         if trigger_event == TriggerEvent.BOOKING_CANCELLED:
             messages[TriggerEvent.BOOKING_CANCELLED] = f"""❌ <b>Встреча отменена</b>{tariff_mark}
 
 📅 <b>Время начала:</b> {organizer_time}
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
+{self._client_info_link(booking_uid=booking_uid)}"""
 
         if trigger_event == TriggerEvent.MEETING_LINK_READY:
             messages[TriggerEvent.MEETING_LINK_READY] = f"""🔗 <b>Ссылка на встречу готова</b>
@@ -240,7 +257,7 @@ class NotificationController(INotificationController):
 🌍 <b>Часовой пояс:</b> {self.get_time_zone_city(time_zone=time_zone)}
 
 {meeting_link}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>"""
+{self._client_info_link(booking_uid=booking_uid)}"""
 
         if trigger_event == TriggerEvent.MEETING_ENDING_SOON:
             messages[TriggerEvent.MEETING_ENDING_SOON] = """⏳ <b>Встреча автоматически завершится через 5 минут</b>
@@ -252,7 +269,7 @@ class NotificationController(INotificationController):
 
 📅 <b>Время начала:</b> {organizer_time}
 {meeting_link}
-👤 <a href="{self.settings.booking_host_url}/booking/{booking_uid}">Информация o клиенте</a>
+{self._client_info_link(booking_uid=booking_uid)}
 
 ⚠️ Если после этого сообщения вы не видите клиента, обновите страницу встречи в браузере и подключитесь снова ⚠️
 """
@@ -266,10 +283,29 @@ class NotificationController(INotificationController):
         trigger_event: TriggerEvent,
         meeting_url: str | None = None,
     ) -> None:
+        await self._deliver_organizer_telegram(
+            user=user,
+            booking=booking,
+            trigger_event=trigger_event,
+            meeting_url=meeting_url,
+        )
+
+    async def _deliver_organizer_telegram(
+        self,
+        *,
+        user: UserDTO,
+        booking: BookingDTO,
+        trigger_event: TriggerEvent,
+        meeting_url: str | None,
+    ) -> Literal["delivered", "no_chat", "failed", "skipped"]:
+        """Send the organizer's Telegram message and say what happened; a transport error is "failed", not raised.
+
+        "skipped": the event has no Telegram text. A failed chat lookup or text building still propagates.
+        """
         organizer_chat_id = await self.db.get_organizer_chat_id(user.email)
         if not organizer_chat_id:
             logger.warning("Organizer chat ID not found", email=user.email)
-            return
+            return "no_chat"
 
         notification_text = self._get_telegram_notification_text(
             booking=booking,
@@ -278,16 +314,27 @@ class NotificationController(INotificationController):
             trigger_event=trigger_event,
         )
 
-        if notification_text:
-            logger.info("Sending telegram notification to organizer", email=user.email, trigger_event=trigger_event)
-            try:
-                await self.bot.send_message(
-                    chat_id=organizer_chat_id,
-                    text=notification_text,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+        if not notification_text:
+            return "skipped"
+        logger.info("Sending telegram notification to organizer", email=user.email, trigger_event=trigger_event)
+        try:
+            await self.bot.send_message(
+                chat_id=organizer_chat_id,
+                text=notification_text,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception as error:
+            if _is_permanent_telegram_refusal(error):
+                # The bot is blocked or the chat is gone: no retry can change that, the same as no chat at all.
+                logger.warning(
+                    f"Telegram refuses the organizer for good: {type(error).__name__}",
+                    email=user.email,
+                    trigger_event=trigger_event,
                 )
-            except Exception:
-                logger.exception("Error sending telegram notification", email=user.email, trigger_event=trigger_event)
+                return "no_chat"
+            logger.exception("Error sending telegram notification", email=user.email, trigger_event=trigger_event)
+            return "failed"
+        return "delivered"
 
     def _prepare_email_context(
         self,
@@ -331,6 +378,42 @@ class NotificationController(INotificationController):
             "role": role,
         }
 
+    async def _send_email_or_raise(
+        self,
+        *,
+        recipient_email: str,
+        role: str,
+        trigger_event: TriggerEvent,
+        context: dict,
+        booking_uid: str,
+        template_id: str | None = None,
+        log_identity: dict[str, str] | None = None,
+    ) -> Literal["sent", "skipped"]:
+        """Send one email; "skipped" when no template is configured, transport errors propagate.
+
+        log_identity replaces the recipient's address in the log line (the club flow logs ids only).
+        """
+        template_id = template_id or self.EMAIL_TEMPLATES.get(role, {}).get(trigger_event)
+        if not template_id:
+            logger.warning("No email template for trigger event", trigger_event=trigger_event, role=role)
+            return "skipped"
+
+        # The template goes into the log: a cancellation now has two of them, and
+        # without it the log cannot tell whether the email promised a refund.
+        logger.info(
+            f"Sending email to {role}",
+            **(log_identity if log_identity is not None else {"email": recipient_email}),
+            trigger_event=trigger_event,
+            template_id=template_id,
+        )
+        await self.email_controller.send_email(
+            to_email=recipient_email,
+            context=context,
+            template_id=template_id,
+            metadata=self._email_metadata(booking_uid=booking_uid, trigger_event=trigger_event, role=role),
+        )
+        return "sent"
+
     async def _send_email_notification(
         self,
         *,
@@ -340,29 +423,44 @@ class NotificationController(INotificationController):
         context: dict,
         booking_uid: str,
         template_id: str | None = None,
-    ) -> None:
-        template_id = template_id or self.EMAIL_TEMPLATES.get(role, {}).get(trigger_event)
-        if not template_id:
-            logger.warning("No email template for trigger event", trigger_event=trigger_event, role=role)
-            return
-
+    ) -> Literal["sent", "skipped", "failed"]:
+        """Send one email; a transport error is logged and answered as "failed", never raised."""
         try:
-            # The template goes into the log: a cancellation now has two of them, and
-            # without it the log cannot tell whether the email promised a refund.
-            logger.info(
-                f"Sending email to {role}",
-                email=recipient_email,
+            return await self._send_email_or_raise(
+                recipient_email=recipient_email,
+                role=role,
                 trigger_event=trigger_event,
-                template_id=template_id,
-            )
-            await self.email_controller.send_email(
-                to_email=recipient_email,
                 context=context,
+                booking_uid=booking_uid,
                 template_id=template_id,
-                metadata=self._email_metadata(booking_uid=booking_uid, trigger_event=trigger_event, role=role),
             )
+        except BaseValidationError:
+            # The mail service rejects this very request (400/422): the same request fails again, so it is final.
+            logger.exception(f"Email to {role} is rejected for good")
+            return "skipped"
         except Exception:
             logger.exception(f"Error sending email to {role}")
+            return "failed"
+
+    def _organizer_email_context(
+        self,
+        *,
+        organizer_name: str,
+        booking: BookingDTO,
+        trigger_event: TriggerEvent,
+        time_zone: str,
+        meeting_url: str | None,
+    ) -> dict:
+        return self._prepare_email_context(
+            booking=booking,
+            trigger_event=trigger_event,
+            participant_time_zone=time_zone,
+            meeting_url=meeting_url,
+            additional_context={
+                "OrganizerName": organizer_name,
+                "ClientName": booking.client.name,
+            },
+        )
 
     async def notify_organizer_email(
         self,
@@ -371,18 +469,30 @@ class NotificationController(INotificationController):
         trigger_event: TriggerEvent,
         meeting_url: str | None = None,
     ) -> None:
-        context = self._prepare_email_context(
+        await self._deliver_organizer_email(
+            organizer=organizer,
             booking=booking,
             trigger_event=trigger_event,
-            participant_time_zone=organizer.time_zone,
             meeting_url=meeting_url,
-            additional_context={
-                "OrganizerName": organizer.name,
-                "ClientName": booking.client.name,
-            },
         )
 
-        await self._send_email_notification(
+    async def _deliver_organizer_email(
+        self,
+        *,
+        organizer: UserDTO,
+        booking: BookingDTO,
+        trigger_event: TriggerEvent,
+        meeting_url: str | None,
+    ) -> Literal["sent", "skipped", "failed"]:
+        context = self._organizer_email_context(
+            organizer_name=organizer.name,
+            booking=booking,
+            trigger_event=trigger_event,
+            time_zone=organizer.time_zone,
+            meeting_url=meeting_url,
+        )
+
+        return await self._send_email_notification(
             recipient_email=organizer.email,
             role="organizer",
             trigger_event=trigger_event,
@@ -396,9 +506,147 @@ class NotificationController(INotificationController):
         booking: BookingDTO,
         trigger_event: TriggerEvent,
         meeting_url: str | None = None,
-    ) -> None:
-        await self.notify_organizer_telegram(user, booking, trigger_event, meeting_url)
-        await self.notify_organizer_email(user, booking, trigger_event, meeting_url)
+        *,
+        telegram: bool = True,
+        email: bool = True,
+    ) -> NewOrganizerDeliveryDTO:
+        """Send the organizer's message and return the outcome per channel; a channel not asked for is "skipped".
+
+        A transport error of one channel never stops the other and is not raised, only reported as "failed": the
+        caller that must not lose the message (a change of psychologist) repeats the failed channel alone.
+        """
+        telegram_outcome: Literal["delivered", "no_chat", "failed", "skipped"] = "skipped"
+        if telegram:
+            telegram_outcome = await self._deliver_organizer_telegram(
+                user=user,
+                booking=booking,
+                trigger_event=trigger_event,
+                meeting_url=meeting_url,
+            )
+        email_outcome: Literal["sent", "skipped", "failed"] = "skipped"
+        if email:
+            email_outcome = await self._deliver_organizer_email(
+                organizer=user,
+                booking=booking,
+                trigger_event=trigger_event,
+                meeting_url=meeting_url,
+            )
+        return NewOrganizerDeliveryDTO(telegram=telegram_outcome, email=email_outcome)
+
+    async def send_to_chat(
+        self,
+        *,
+        chat_id: int | None,
+        text: str,
+        final_on_refusal: bool = False,
+    ) -> Literal["delivered", "no_chat", "failed"]:
+        """Send HTML to a known chat and report the outcome.
+
+        A blocked bot or a missing chat is "failed" too, unless `final_on_refusal`: then it is "no_chat", an answer
+        no retry can change (for messages to a psychologist that must not be repeated for ever, never for admins).
+        """
+        if chat_id is None:
+            return "no_chat"
+        try:
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception as error:  # noqa: BLE001 - any transport error is just an outcome
+            # Class name only: the text and the chat id are personal data.
+            logger.warning(f"Telegram send failed: {type(error).__name__}")
+            if final_on_refusal and _is_permanent_telegram_refusal(error):
+                return "no_chat"
+            return "failed"
+        return "delivered"
+
+    async def notify_new_organizer(
+        self,
+        *,
+        user: ClubUserDTO,
+        booking: BookingDTO,
+        meeting_url: str,
+        telegram: bool = True,
+        email: bool = True,
+    ) -> NewOrganizerDeliveryDTO:
+        """Send the "new booking" message of notify_organizer(BOOKING_CREATED), returning an outcome per channel."""
+        telegram_outcome: Literal["delivered", "no_chat", "failed", "skipped"] = "skipped"
+        if telegram:
+            telegram_outcome = await self._send_new_organizer_telegram(
+                user=user,
+                booking=booking,
+                meeting_url=meeting_url,
+            )
+
+        email_outcome: Literal["sent", "skipped", "failed"] = "skipped"
+        if email:
+            email_outcome = await self._send_new_organizer_email(user=user, booking=booking, meeting_url=meeting_url)
+        return NewOrganizerDeliveryDTO(telegram=telegram_outcome, email=email_outcome)
+
+    async def _send_new_organizer_telegram(
+        self,
+        *,
+        user: ClubUserDTO,
+        booking: BookingDTO,
+        meeting_url: str,
+    ) -> Literal["delivered", "no_chat", "failed"]:
+        try:
+            text = self._get_telegram_notification_text(
+                booking=booking,
+                time_zone=user.time_zone,
+                meeting_url=meeting_url,
+                trigger_event=TriggerEvent.BOOKING_CREATED,
+            )
+        except Exception as error:  # noqa: BLE001 - any building error is just an outcome
+            logger.warning(
+                f"New organizer telegram text failed: {type(error).__name__}",
+                booking_uid=booking.uid,
+                booking_user_uuid=user.uuid,
+            )
+            return "failed"
+        if not text:
+            return "failed"
+        return await self.send_to_chat(chat_id=user.telegram_chat_id, text=text, final_on_refusal=True)
+
+    async def _send_new_organizer_email(
+        self,
+        *,
+        user: ClubUserDTO,
+        booking: BookingDTO,
+        meeting_url: str,
+    ) -> Literal["sent", "skipped", "failed"]:
+        try:
+            return await self._send_email_or_raise(
+                recipient_email=user.email,
+                role="organizer",
+                trigger_event=TriggerEvent.BOOKING_CREATED,
+                context=self._organizer_email_context(
+                    organizer_name=user.name,
+                    booking=booking,
+                    trigger_event=TriggerEvent.BOOKING_CREATED,
+                    time_zone=user.time_zone,
+                    meeting_url=meeting_url,
+                ),
+                booking_uid=booking.uid,
+                log_identity={"booking_uid": booking.uid, "booking_user_uuid": user.uuid},
+            )
+        except BaseValidationError as error:
+            # The mail service rejects this very request (400/422): it would fail again, so the answer is final.
+            logger.warning(
+                f"Email to new organizer is rejected for good: {type(error).__name__}",
+                booking_uid=booking.uid,
+                booking_user_uuid=user.uuid,
+            )
+            return "skipped"
+        except Exception as error:  # noqa: BLE001 - any transport error is just an outcome
+            logger.warning(
+                f"Email to new organizer failed: {type(error).__name__}",
+                booking_uid=booking.uid,
+                booking_user_uuid=user.uuid,
+            )
+            return "failed"
 
     def _client_template_id(self, *, trigger_event: TriggerEvent, refund: CancellationRefund | None) -> str | None:
         """Client email template for the cases where the plain event-to-template map is not enough.

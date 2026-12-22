@@ -46,6 +46,7 @@ def make_booking(**overrides: Any) -> BookingDTO:
     defaults: dict[str, Any] = {
         "created_at": now,
         "end_time": now,
+        "assignment_version": 0,
         "ical_sequence": 0,
         "id": 1,
         "is_recorded": False,

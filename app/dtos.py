@@ -1,7 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 
 if TYPE_CHECKING:
@@ -93,6 +93,42 @@ class UserDTO:
 
 
 @dataclass(frozen=True, slots=True)
+class BookingUserContactDTO:
+    """The four columns of a booking user that exist without the fork's club migration."""
+
+    id: int
+    uuid: str
+    email: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class ClubUserDTO:
+    """A booking user with the club columns of the Cal.com fork; the windows are aware UTC."""
+
+    id: int
+    uuid: str
+    name: str
+    email: str
+    time_zone: str
+    telegram_chat_id: int | None
+    locked: bool
+    locked_by_admin: bool
+    locked_by_club: bool
+    club_unpaid_from: datetime | None
+    club_freeze_start: datetime | None
+    club_freeze_end: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class NewOrganizerDeliveryDTO:
+    """Outcome per channel of the "new booking" message to the organizer; "skipped" is a channel not asked for."""
+
+    telegram: Literal["delivered", "no_chat", "failed", "skipped"]
+    email: Literal["sent", "skipped", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
 class MailWebhookDeliveryInfoDTO:
     delivery_status: str | None
     destination_response: str | None
@@ -152,6 +188,8 @@ class ResponseDTO(TypedDict):
 class BookingDTO:
     created_at: datetime
     end_time: datetime
+    # None while the fork's club migration is not applied: the database has no such column.
+    assignment_version: int | None
     ical_sequence: int
     id: int
     is_recorded: bool
@@ -291,6 +329,14 @@ class MeetingLinksDTO:
     client_url: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class PublishedLinkDTO:
+    """Whether the booking's current psychologist already has a published link: ready, not yet, or never (gone)."""
+
+    state: Literal["ready", "pending", "gone"]
+    url: str | None
+
+
 class ZoomWebhookEventType(StrEnum):
     MEETING_STARTED = "meeting.started"
     MEETING_ENDED = "meeting.ended"
@@ -381,3 +427,129 @@ class DashboardQosDTO:
     participant_uuid: str
     user_id: str
     points: tuple[dict, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ClubAccessDTO:
+    booking_user_uuid: str
+    unpaid_from: datetime | None
+    grace_until: datetime | None
+    freeze_starts_at: datetime | None
+    freeze_ends_at: datetime | None
+    state_version: str
+    # When the club made this answer: set by a point check, None in a snapshot item (the snapshot has its own time).
+    # Not part of equality: two answers with the same access data are the same access.
+    generated_at: datetime | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ClubSnapshotDTO:
+    generated_at: datetime
+    items: list[ClubAccessDTO]
+
+
+ClubDecision = Literal["transfer", "keep"]
+ClubTransferStatus = Literal["open", "reassigned", "refused", "cancelled"]
+
+
+@dataclass(frozen=True, slots=True)
+class ClubUserStateDTO:
+    booking_user_uuid: str
+    user_id: int
+    state_version: str
+    locked_by_us: bool
+    updated_at: datetime
+    # The lock was started (`locked_by_us` is written first) and the booking write is not confirmed yet.
+    lock_pending: bool = False
+    # A message about the lock that is still owed: `lock_unpaid`, `lock_freeze` or `unlock`; since when it is owed.
+    lock_notice: str | None = None
+    lock_notice_since: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClubBookingStateDTO:
+    booking_uid: str
+    booking_user_uuid: str
+    decision: ClubDecision
+    first_message_at: datetime
+    message_delivered: bool
+    transfer_not_before: datetime | None = None
+    admin_alerts: tuple[str, ...] = ()
+    closed_at: datetime | None = None
+    closed_reason: str | None = None
+    closed_detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClubTransferDTO:
+    attempt_key: str
+    booking_uid: str
+    from_user_uuid: str
+    expected_version: int
+    status: ClubTransferStatus
+    created_at: datetime
+    reason: str | None = None
+    to_user_uuid: str | None = None
+    result_version: int | None = None
+    previous_notified_at: datetime | None = None
+    zoom_done_at: datetime | None = None
+    new_notified_at: datetime | None = None
+    new_emailed_at: datetime | None = None
+    skipped_stale: bool = False
+    completed_at: datetime | None = None
+    finished_at: datetime | None = None
+    fork_done_at: datetime | None = None  # the booking system finished its own work after the change (or had none)
+    last_checked_at: datetime | None = None  # when recovery last looked at the row; never looked at: None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingReassignDTO:
+    booking_uid: str
+    assignment_version: int
+    created_at: datetime
+    last_checked_at: datetime | None = None  # when recovery last looked at the row; never looked at: None
+
+
+ReassignOutcomeName = Literal["reassigned", "refused", "cancelled", "in_progress", "unknown"]
+REASSIGN_OUTCOMES = frozenset({"reassigned", "refused", "cancelled", "in_progress", "unknown"})
+REASSIGN_FINAL_OUTCOMES = frozenset({"reassigned", "refused", "cancelled"})
+ReassignCompletion = Literal["pending", "done", "superseded", "failed"]
+REASSIGN_COMPLETIONS = frozenset({"pending", "done", "superseded", "failed"})
+REASSIGN_REASONS = frozenset({"no_candidate", "booking_changed", "too_late", "not_permitted", "commercial"})
+
+
+@dataclass(frozen=True, slots=True)
+class ReassignOutcomeDTO:
+    """Outcome of a hand-over attempt; an impossible combination raises ValueError."""
+
+    outcome: ReassignOutcomeName
+    reason: str | None = None
+    from_user_uuid: str | None = None
+    to_user_uuid: str | None = None
+    assignment_version: int | None = None
+    # What the booking system still owes after a recorded change (calendar, mails to the client, workflows);
+    # None: not said (an older booking system, which finishes all of it inside the command).
+    completion: ReassignCompletion | None = None
+
+    def __post_init__(self) -> None:
+        if self.outcome not in REASSIGN_OUTCOMES:
+            msg = "unknown reassign outcome"
+            raise ValueError(msg)
+        if self.completion is not None and self.completion not in REASSIGN_COMPLETIONS:
+            msg = "unknown reassign completion"
+            raise ValueError(msg)
+        if self.reason is not None and self.reason not in REASSIGN_REASONS:
+            msg = "unknown reassign reason"
+            raise ValueError(msg)
+        if self.outcome != "reassigned":
+            return
+        if not isinstance(self.to_user_uuid, str) or not self.to_user_uuid:
+            msg = "a reassigned outcome needs a non-empty to_user_uuid"
+            raise ValueError(msg)
+        if isinstance(self.assignment_version, bool) or not isinstance(self.assignment_version, int):
+            msg = "a reassigned outcome needs an integer assignment_version"
+            raise ValueError(msg)  # noqa: TRY004
+
+    @property
+    def final(self) -> bool:
+        return self.outcome in REASSIGN_FINAL_OUTCOMES

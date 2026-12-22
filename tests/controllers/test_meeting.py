@@ -26,6 +26,7 @@ from app.dtos import (
     EventTypeLicenseDTO,
     HostWindowDTO,
     MeetingLinksDTO,
+    PublishedLinkDTO,
     ZoomMeetingDTO,
     ZoomMeetingStatus,
     ZoomRegistrantDTO,
@@ -629,11 +630,18 @@ def reassigned_booking() -> Any:
     return booking_at(user=make_user(email="new@x", name="New"))
 
 
+async def reassign(env: Env, booking: Any) -> str | None:
+    """Reassign the way the webhook handler does: Cal.com holds the booking, the controller re-reads it."""
+    env.booking_db.get_booking.return_value = booking
+    url, _ = await env.controller.reassign_organizer(booking=booking)
+    return url
+
+
 async def test_reassign_replaces_organizer_registrant(env: Env) -> None:
     env.zoom_db.add(make_row())
     await add_links(env, "booking-uid")
 
-    url = await env.controller.reassign_organizer(booking=reassigned_booking())
+    url = await reassign(env, reassigned_booking())
 
     row = env.zoom_db.rows[7]
     assert ("cancel_registrant", {"zoom_meeting_id": 555, "registrant_id": "r1", "email": "old@x"}) in (
@@ -674,7 +682,7 @@ async def test_reassign_renames_the_meeting_before_registering_the_organizer(env
     env.zoom_db.add(make_row())
     await add_links(env, "booking-uid")
 
-    await env.controller.reassign_organizer(booking=reassigned_booking())
+    await reassign(env, reassigned_booking())
 
     methods = [method for method, _ in env.zoom_client.calls]
     rename = ("update_meeting_topic", {"zoom_meeting_id": 555, "topic": "Психолог New - Социальный тариф"})
@@ -687,7 +695,7 @@ async def test_reassign_rename_failure_is_retried_with_the_registration(env: Env
     env.zoom_db.add(make_row())
     env.zoom_client.failures["update_meeting_topic"] = ZoomError("down")
 
-    url = await env.controller.reassign_organizer(booking=reassigned_booking())
+    url = await reassign(env, reassigned_booking())
 
     row = env.zoom_db.rows[7]
     assert url is None
@@ -711,7 +719,7 @@ async def test_reassign_of_a_meeting_gone_in_zoom_creates_one_with_the_new_name(
     env.zoom_db.add(make_row())
     env.zoom_client.missing_meetings.add(555)
 
-    await env.controller.reassign_organizer(booking=reassigned_booking())
+    await reassign(env, reassigned_booking())
 
     creates = [kwargs for method, kwargs in env.zoom_client.calls if method == "create_meeting"]
     assert [call["topic"] for call in creates] == ["Психолог New - Социальный тариф"]
@@ -722,7 +730,7 @@ async def test_reassign_add_registrant_failure_leaves_row_resumable(env: Env) ->
     env.zoom_db.add(make_row())
     env.zoom_client.failures["add_registrant"] = ZoomError("down")
 
-    url = await env.controller.reassign_organizer(booking=reassigned_booking())
+    url = await reassign(env, reassigned_booking())
 
     row = env.zoom_db.rows[7]
     assert url is None
@@ -750,7 +758,7 @@ async def test_reassign_aborts_when_organizer_link_is_not_deleted(env: Env) -> N
     await add_links(env, "booking-uid")
     env.shortener.failing_deletes.add("booking-uid")
 
-    url = await env.controller.reassign_organizer(booking=reassigned_booking())
+    url = await reassign(env, reassigned_booking())
 
     assert url is None
     assert env.zoom_db.rows[7] == make_row()
@@ -768,7 +776,7 @@ async def test_reassign_aborts_when_link_deletion_cannot_be_checked(env: Env) ->
     await add_links(env, "booking-uid")
     env.shortener.failing_gets.add("booking-uid")
 
-    url = await env.controller.reassign_organizer(booking=reassigned_booking())
+    url = await reassign(env, reassigned_booking())
 
     assert url is None
     assert env.zoom_db.rows[7] == make_row()
@@ -889,7 +897,7 @@ async def test_reassign_losing_race_changes_nothing(env: Env) -> None:
 
     env.zoom_db.update_hooks.append(cancel_it)
 
-    url = await env.controller.reassign_organizer(booking=reassigned_booking())
+    url = await reassign(env, reassigned_booking())
 
     assert url is None
     assert env.zoom_db.rows[7].organizer == ORGANIZER
@@ -900,7 +908,7 @@ async def test_reassign_cancel_registrant_failure_kept_for_retry(env: Env) -> No
     env.zoom_db.add(make_row())
     env.zoom_client.failures["cancel_registrant"] = ZoomError("down")
 
-    await env.controller.reassign_organizer(booking=reassigned_booking())
+    await reassign(env, reassigned_booking())
 
     row = env.zoom_db.rows[7]
     assert cleanup_items(row) == [(CleanupKind.CANCEL_REGISTRANT, 555, "r1", "old@x")]
@@ -910,7 +918,7 @@ async def test_reassign_cancel_registrant_failure_kept_for_retry(env: Env) -> No
 
 
 async def test_reassign_without_row_leaves_new_booking_to_repair(env: Env) -> None:
-    url = await env.controller.reassign_organizer(booking=reassigned_booking())
+    url = await reassign(env, reassigned_booking())
 
     assert url is None
     assert env.zoom_client.calls == []
@@ -922,7 +930,7 @@ async def test_reassign_without_row_leaves_new_booking_to_repair(env: Env) -> No
 async def test_reassign_without_row_before_zoom_alerts_manual(env: Env) -> None:
     before_zoom = booking_at(datetime(2025, 11, 30, 12, 0, tzinfo=UTC), user=make_user(email="new@x", name="New"))
 
-    url = await env.controller.reassign_organizer(booking=before_zoom)
+    url = await reassign(env, before_zoom)
 
     assert url is None
     assert env.zoom_client.calls == []
@@ -935,7 +943,7 @@ async def test_reassign_rescheduled_booking_keeps_client_link_of_old_uid(env: En
     await add_links(env, "old-uid")
     booking = booking_at(from_reschedule="old-uid", user=make_user(email="new@x", name="New"))
 
-    url = await env.controller.reassign_organizer(booking=booking)
+    url = await reassign(env, booking)
 
     row = env.zoom_db.rows[7]
     assert row.organizer is not None
@@ -1083,7 +1091,7 @@ async def test_reassign_after_failed_reschedule_updates_zoom_time(env: Env) -> N
     del env.zoom_client.failures["update_meeting_time"]
     env.zoom_client.calls.clear()
 
-    await env.controller.reassign_organizer(booking=dataclasses.replace(booking, user=make_user(email="new@x")))
+    await reassign(env, dataclasses.replace(booking, user=make_user(email="new@x")))
 
     assert env.zoom_db.rows[7].links_published_at is not None
     assert ("update_meeting_time", {"zoom_meeting_id": 555, "start_time": at(15, 0)}) in env.zoom_client.calls
@@ -1209,7 +1217,7 @@ async def test_stale_publish_does_not_restore_revoked_organizer_link(env: Env) -
     await entered.wait()
     # The first handler outlives its booking lock; a reassignment takes it and publishes the new organizer.
     clock[0] = 121.0
-    await env.controller.reassign_organizer(booking=reassigned_booking())
+    await reassign(env, reassigned_booking())
     current = env.zoom_db.rows[7]
     assert current.organizer is not None
     assert current.organizer.email == "new@x"
@@ -1356,7 +1364,9 @@ async def test_reassign_of_cancelled_booking_changes_nothing(env: Env) -> None:
     env.zoom_db.add(make_row())
     env.booking_db.get_booking.return_value = make_booking(status="cancelled")
 
-    assert await env.controller.reassign_organizer(booking=reassigned_booking()) is None
+    url, _ = await env.controller.reassign_organizer(booking=reassigned_booking())
+
+    assert url is None
     assert env.zoom_db.rows[7] == make_row()
     assert env.zoom_client.calls == []
 
@@ -1421,7 +1431,7 @@ async def test_reassign_on_manual_booking_keeps_links(env: Env) -> None:
     env.zoom_db.add(manual_row())
     await add_links(env, "booking-uid")
 
-    assert await env.controller.reassign_organizer(booking=reassigned_booking()) is None
+    assert await reassign(env, reassigned_booking()) is None
 
     assert env.zoom_client.calls == []
     assert env.shortener.deleted == []
@@ -1675,7 +1685,7 @@ async def test_reassign_logs_organizer_change(env: Env) -> None:
     env.zoom_db.add(make_row())
     await add_links(env, "booking-uid")
 
-    await env.controller.reassign_organizer(booking=reassigned_booking())
+    await reassign(env, reassigned_booking())
 
     entry = next(entry for entry in env.log_db.entries if entry.kind == "organizer_reassigned")
     assert (entry.data["old_email"], entry.data["new_email"]) == ("old@x", "new@x")
@@ -1824,3 +1834,109 @@ async def test_first_attempt_does_not_search_for_a_lost_meeting(env: Env) -> Non
     await env.controller.create_meeting(booking=booking_at())
 
     assert "find_meetings" not in [name for name, _ in env.zoom_client.calls]
+
+
+async def test_reassign_organizer_uses_the_host_read_under_the_lock(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    await add_links(env, "booking-uid")
+    env.booking_db.get_booking.return_value = booking_at(user=make_user(id=3, email="third@x", name="Third"))
+
+    url, current = await env.controller.reassign_organizer(booking=reassigned_booking())
+
+    adds = [kwargs for method, kwargs in env.zoom_client.calls if method == "add_registrant"]
+    assert [call["email"] for call in adds] == ["third@x"]
+    assert env.zoom_db.rows[7].organizer is not None
+    assert env.zoom_db.rows[7].organizer.email == "third@x"
+    assert current.user is not None
+    assert current.user.email == "third@x"
+    assert url == "https://short.test/booking-uid"
+
+
+async def test_reassign_organizer_takes_the_booking_lock_once(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    await add_links(env, "booking-uid")
+    env.booking_db.get_booking.return_value = reassigned_booking()
+
+    await env.controller.reassign_organizer(booking=reassigned_booking())
+
+    assert env.cache.acquired.count("zoom:booking:booking-uid") == 1
+    assert env.cache.released.count("zoom:booking:booking-uid") == 1
+
+
+async def test_reassign_organizer_locked_takes_no_lock(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    await add_links(env, "booking-uid")
+
+    url = await env.controller.reassign_organizer_locked(booking=reassigned_booking())
+
+    assert env.cache.acquired == []
+    assert url == "https://short.test/booking-uid"
+
+
+async def test_reassign_organizer_of_a_vanished_booking_changes_nothing(env: Env) -> None:
+    env.zoom_db.add(make_row())
+    env.booking_db.get_booking.return_value = None
+    given = reassigned_booking()
+
+    url, current = await env.controller.reassign_organizer(booking=given)
+
+    assert url is None
+    assert current == given
+    assert env.zoom_client.calls == []
+
+
+async def test_reassign_never_makes_the_service_user_the_host(env: Env) -> None:
+    env.controller.settings = make_settings(booking_service_user_id=9)
+    env.zoom_db.add(make_row())
+    service_booking = booking_at(user=make_user(id=9, email="service@x", name="Service"))
+
+    url = await reassign(env, service_booking)
+
+    assert url is None
+    assert env.zoom_client.calls == []
+    assert env.zoom_db.rows[7].organizer == ORGANIZER
+
+
+async def test_published_link_is_pending_until_the_current_host_is_registered(env: Env) -> None:
+    await add_links(env, "booking-uid")
+    booking = reassigned_booking()
+
+    # No row yet, a row registered for the previous organizer, an unpublished row: the link is not ready.
+    assert await env.controller.published_link_locked(booking=booking) == PublishedLinkDTO("pending", None)
+    env.zoom_db.add(make_row())
+    assert await env.controller.published_link_locked(booking=booking) == PublishedLinkDTO("pending", None)
+    env.zoom_db.rows[7] = dataclasses.replace(
+        env.zoom_db.rows[7],
+        organizer=dataclasses.replace(ORGANIZER, email="new@x"),
+        links_published_at=None,
+    )
+    assert await env.controller.published_link_locked(booking=booking) == PublishedLinkDTO("pending", None)
+
+    env.zoom_db.rows[7] = dataclasses.replace(env.zoom_db.rows[7], links_published_at=WINDOW_START)
+    assert await env.controller.published_link_locked(booking=booking) == PublishedLinkDTO(
+        "ready",
+        "https://short.test/booking-uid",
+    )
+    assert env.zoom_client.calls == []
+    assert env.cache.acquired == []
+
+
+async def test_published_link_is_gone_for_a_cancelled_booking(env: Env) -> None:
+    env.zoom_db.add(make_row(organizer=dataclasses.replace(ORGANIZER, email="new@x")))
+    await add_links(env, "booking-uid")
+
+    link = await env.controller.published_link_locked(
+        booking=booking_at(status="cancelled", user=make_user(email="new@x")),
+    )
+
+    assert link == PublishedLinkDTO("gone", None)
+
+
+async def test_published_link_without_a_short_link_falls_back_to_the_join_url(env: Env) -> None:
+    env.zoom_db.add(make_row(organizer=dataclasses.replace(ORGANIZER, email="new@x")))
+
+    link = await env.controller.published_link_locked(booking=reassigned_booking())
+
+    assert link.state == "ready"
+    assert link.url is not None
+    assert "zoom.test/o" in link.url

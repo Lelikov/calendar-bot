@@ -19,6 +19,7 @@ from app.dtos import (
     MeetingLinksDTO,
     MeetingLogEntryDTO,
     MeetingLogSource,
+    PublishedLinkDTO,
     ZoomMeetingDTO,
     ZoomMeetingStatus,
     ZoomRegistrantDTO,
@@ -374,26 +375,74 @@ class MeetingController(IMeetingController):
         )
         return True
 
-    async def reassign_organizer(self, *, booking: BookingDTO) -> str | None:
+    async def reassign_organizer(self, *, booking: BookingDTO) -> tuple[str | None, BookingDTO]:
+        """Move the meeting to the booking's organizer as it is under the lock, not as the caller saw it.
+
+        The caller's booking is a snapshot (a webhook, a listing) and another reassignment may have landed since;
+        acting on it would register a host who no longer holds the booking. Returns the link and the booking read.
+        """
+        async with hold_booking_locks(self.cache, booking_uids=[booking.uid]):
+            current = await self.booking_db.get_booking(booking.uid)
+            if current is None:
+                logger.warning(f"Booking {booking.uid} is gone from Cal.com, its meeting is not touched")
+                return None, booking
+            return await self.reassign_organizer_locked(booking=current), current
+
+    async def reassign_organizer_locked(self, *, booking: BookingDTO) -> str | None:
+        """Do the Zoom part of a reassignment; the caller holds the lock and passes the booking read under it.
+
+        The booking's status is not re-checked against Cal.com here beyond what the passed booking says.
+        """
         if booking.user is None:
             logger.error(f"Booking {booking.uid} has no organizer, Zoom registrant is not reassigned")
             return None
-        async with hold_booking_locks(self.cache, booking_uids=[booking.uid]):
-            if not await self._is_accepted(booking.uid):
-                return None
-            meeting = await self.zoom_db.get_by_booking_uid(booking.uid)
-            if meeting is None:
-                await self._alert_reassign_without_meeting(booking)
-                return None
-            old_booking_uid = booking.from_reschedule or booking.uid
-            if not await self._drop_organizer(
-                meeting=meeting,
-                new_email=booking.user.email,
-                old_booking_uid=old_booking_uid,
-            ):
-                return None
-            links = await self._create_or_resume(booking=booking, old_booking_uid=old_booking_uid)
+        if booking.user.id == self.settings.booking_service_user_id:
+            # The booking system's own account holds it only while a transfer is under way; it never joins Zoom.
+            logger.info(f"Booking {booking.uid} is held by the service user, Zoom registrant is not reassigned")
+            return None
+        if booking.status != ACCEPTED_BOOKING_STATUS:
+            logger.warning(f"Booking {booking.uid} is {booking.status} in Cal.com, its meeting is not touched")
+            return None
+        meeting = await self.zoom_db.get_by_booking_uid(booking.uid)
+        if meeting is None:
+            await self._alert_reassign_without_meeting(booking)
+            return None
+        old_booking_uid = booking.from_reschedule or booking.uid
+        if not await self._drop_organizer(
+            meeting=meeting,
+            new_email=booking.user.email,
+            old_booking_uid=old_booking_uid,
+        ):
+            return None
+        links = await self._create_or_resume(booking=booking, old_booking_uid=old_booking_uid)
         return links.organizer_url
+
+    async def published_link_locked(self, *, booking: BookingDTO) -> PublishedLinkDTO:
+        """Whether the booking's current psychologist can already be given a link. Caller holds the booking lock.
+
+        Reads the booking status and the meeting row; no Zoom call. "ready" needs the row published for the
+        psychologist the booking has now, so a link of the previous psychologist is never handed to the new one.
+        The link is read from Shortify (bounded by the client's timeout); when Shortify errors or has no such link
+        the join url of the published row is returned instead. A row that is MANUAL, unpublished, missing or
+        registered for someone else is "pending": the repair job may still make it ready, but callers must not
+        wait on "pending" forever.
+        """
+        if booking.status != ACCEPTED_BOOKING_STATUS:
+            return PublishedLinkDTO(state="gone", url=None)
+        row = await self.zoom_db.get_by_booking_uid(booking.uid)
+        if (
+            row is None
+            or booking.user is None
+            or row.status != ZoomMeetingStatus.SCHEDULED
+            or row.links_published_at is None
+            or row.organizer is None
+            or row.organizer.email != booking.user.email
+        ):
+            return PublishedLinkDTO(state="pending", url=None)
+        url = await self.get_meeting_url(booking) or await self._url_without_shortener(booking, is_client=False)
+        if url is None:
+            return PublishedLinkDTO(state="pending", url=None)
+        return PublishedLinkDTO(state="ready", url=url)
 
     async def _alert_reassign_without_meeting(self, booking: BookingDTO) -> None:
         # A booking under Zoom gets its meeting from the repair job, already registered for the new organizer.

@@ -30,6 +30,9 @@ class CacheController(ICacheController):
     async def delete(self, key: str) -> None:
         await self.client.delete(key)
 
+    async def set_if_absent(self, key: str, value: Any, ttl_seconds: int | None = None) -> bool:
+        return bool(await self.client.set(key, value, nx=True, ex=ttl_seconds))
+
     async def acquire_lock(self, *, key: str, ttl_seconds: int) -> str | None:
         token = uuid.uuid4().hex
         acquired = await self.client.set(key, token, nx=True, ex=ttl_seconds)

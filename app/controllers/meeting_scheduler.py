@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from app.clients.zoom_client.exceptions import ZoomError
+from app.controllers.club_access import CLUB_RESULT_KEYS
 from app.controllers.locks import LockTimeoutError, hold_booking_locks
 from app.controllers.meet_notification_state import (
     MEETING_LINK_PENDING_KEY,
@@ -27,6 +28,7 @@ from app.dtos import (
 )
 from app.interfaces.booking import IBookingDatabaseAdapter
 from app.interfaces.cache import ICacheController
+from app.interfaces.club_access import IClubAccessController
 from app.interfaces.meeting import (
     IMeetingController,
     IMeetingDashboardController,
@@ -63,7 +65,7 @@ CLOSE_ALERT_KEY = "zoom_close_alert"
 CLEANUP_ALERT_KEY = "zoom_cleanup_alert"
 REPAIR_ALERT_KEY = "zoom_repair_alert"
 LICENSE_CONFIG_ALERT_KEY = "zoom_license_config_alert"
-TICK_RESULT_KEYS = ("warned", "closed", "cleaned", "polled", "collected", "repaired")
+TICK_RESULT_KEYS = ("warned", "closed", "cleaned", "polled", "collected", "repaired", *CLUB_RESULT_KEYS)
 ALERT_TTL_SECONDS = 24 * 60 * 60
 # Restored meetings whose admin alert was not delivered yet, as a JSON list of booking uids.
 UNANNOUNCED_REPAIRS_CACHE_KEY = "zoom:unannounced_repairs"
@@ -110,6 +112,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         meeting_log: IMeetingLogController,
         log_db: IMeetingLogDatabaseAdapter,
         dashboard: IMeetingDashboardController,
+        club_access: IClubAccessController,
         settings: Settings,
     ) -> None:
         self.zoom_db = zoom_db
@@ -122,6 +125,7 @@ class MeetingSchedulerController(IMeetingSchedulerController):
         self.meeting_log = meeting_log
         self.log_db = log_db
         self.dashboard = dashboard
+        self.club_access = club_access
         self.settings = settings
 
     async def tick(self, *, now: datetime) -> dict[str, int]:
@@ -146,6 +150,13 @@ class MeetingSchedulerController(IMeetingSchedulerController):
             await self._check_license_config()
         except Exception:
             logger.exception("Zoom license limit check failed")
+        # Last: it may take long and has its own lock and budget. The controller decides by its switches whether
+        # to work; with the club off it returns zero counters. A failure here leaves the zeros in the result.
+        try:
+            result.update(await self.club_access.run(now=now))
+        except Exception as error:  # noqa: BLE001
+            # The class name only: the message of a database or network error may carry data about people.
+            logger.error(f"Meeting scheduler step club failed: {type(error).__name__}")  # noqa: TRY400
         logger.info(f"Meeting scheduler tick done: {result}")
         return result
 

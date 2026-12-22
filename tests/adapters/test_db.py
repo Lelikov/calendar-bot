@@ -9,6 +9,7 @@ from tests.fakes import FakeSqlExecutor
 BASE_BOOKING_ROW: dict[str, Any] = {
     "id": 1,
     "uid": "booking-uid",
+    "assignmentVersion": 0,
     "userId": 10,
     "eventTypeId": 100,
     "title": "Consultation",

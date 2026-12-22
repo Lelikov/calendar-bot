@@ -5,7 +5,14 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from app.dtos import BookingDTO, DashboardTickDTO, MeetingLinksDTO, MeetingLogEntryDTO, ZoomMeetingDTO
+    from app.dtos import (
+        BookingDTO,
+        DashboardTickDTO,
+        MeetingLinksDTO,
+        MeetingLogEntryDTO,
+        PublishedLinkDTO,
+        ZoomMeetingDTO,
+    )
 
 
 class IMeetingController(Protocol):
@@ -13,7 +20,11 @@ class IMeetingController(Protocol):
 
     async def reschedule_meeting(self, *, booking: BookingDTO) -> MeetingLinksDTO: ...
 
-    async def reassign_organizer(self, *, booking: BookingDTO) -> str | None: ...
+    async def reassign_organizer(self, *, booking: BookingDTO) -> tuple[str | None, BookingDTO]: ...
+
+    async def reassign_organizer_locked(self, *, booking: BookingDTO) -> str | None: ...
+
+    async def published_link_locked(self, *, booking: BookingDTO) -> PublishedLinkDTO: ...
 
     async def cancel_meeting(self, *, booking: BookingDTO) -> None: ...
 
@@ -32,6 +43,10 @@ class INotificationStateController(Protocol):
     async def mark_notified(self, room: str, ttl_seconds: int, key: str) -> None: ...
 
     async def clear_notified(self, *, room: str, key: str) -> None: ...
+
+    async def claim_notification(self, *, room: str, ttl_seconds: int, key: str) -> bool: ...
+
+    async def release_claim(self, *, room: str, key: str) -> None: ...
 
 
 class IMeetingLogController(Protocol):
