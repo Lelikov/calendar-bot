@@ -26,6 +26,7 @@ def _user_row(**overrides: object) -> dict:
         "clubUnpaidFrom": NAIVE,
         "clubFreezeStart": None,
         "clubFreezeEnd": NAIVE + timedelta(days=1),
+        "isBookingAdmin": False,
     }
     row.update(overrides)
     return row
@@ -270,3 +271,17 @@ async def test_get_booking_starts_reads_all_uids_in_one_parameterised_query() ->
     [(query, values)] = sql.fetch_all_calls
     assert values == {"uids": ["b1", "b2", "gone"]}
     assert "uid = ANY(CAST(:uids AS text[]))" in query
+
+
+async def test_club_user_read_marks_booking_admins_in_the_same_query() -> None:
+    sql = FakeSqlExecutor(fetch_all_result=[_user_row(isBookingAdmin=True)])
+
+    [user] = await BookingDatabaseAdapter(sql).get_club_users(uuids=["aaa"])
+
+    assert user.is_booking_admin is True
+    [(query, _)] = sql.fetch_all_calls
+    assert "users.role = 'ADMIN'" in query
+    assert 'FROM "Membership" m' in query
+    assert "m.accepted = TRUE" in query
+    assert "m.role IN ('ADMIN', 'OWNER')" in query
+    assert 'AS "isBookingAdmin"' in query

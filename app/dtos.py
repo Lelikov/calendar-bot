@@ -118,6 +118,8 @@ class ClubUserDTO:
     club_unpaid_from: datetime | None
     club_freeze_start: datetime | None
     club_freeze_end: datetime | None
+    # Site admin (`users.role`) or an accepted team ADMIN/OWNER: never locked by the club.
+    is_booking_admin: bool = False
 
 
 @dataclass(frozen=True, slots=True)
