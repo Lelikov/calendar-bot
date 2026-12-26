@@ -1,8 +1,9 @@
+import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from app.adapters.db import BookingDatabaseAdapter
+from app.adapters.db import _CLUB_USER_SELECT, BookingDatabaseAdapter
 from app.dtos import ClubUserDTO
 from tests.adapters.test_db import BASE_BOOKING_ROW
 from tests.fakes import FakeSqlExecutor
@@ -127,7 +128,7 @@ async def test_get_club_users_matches_uuids_as_lowercase_text_without_locked_fil
     await BookingDatabaseAdapter(sql).get_club_users(uuids=["AAA", "bbb"])
 
     [(query, values)] = sql.fetch_all_calls
-    assert values == {"uuids": ["aaa", "bbb"]}
+    assert values == {"uuids": ["aaa", "bbb"], "social_event_type_id": 30}
     assert "lower(CAST(uuid AS text)) = ANY(CAST(:uuids AS text[]))" in query
     assert "locked =" not in query
     assert "FROM users" in query
@@ -156,7 +157,7 @@ async def test_get_unlocked_booking_users_filters_on_locked_flag() -> None:
     [user] = await BookingDatabaseAdapter(sql).get_unlocked_booking_users()
 
     [(query, values)] = sql.fetch_all_calls
-    assert values == {}
+    assert values == {"social_event_type_id": 30}
     assert "locked = FALSE" in query
     assert "ORDER BY id" in query
     assert user.locked is False
@@ -284,4 +285,57 @@ async def test_club_user_read_marks_booking_admins_in_the_same_query() -> None:
     assert 'FROM "Membership" m' in query
     assert "m.accepted = TRUE" in query
     assert "m.role IN ('ADMIN', 'OWNER')" in query
+    assert 'm."teamId" = (SELECT et."teamId" FROM "EventType" et WHERE et.id = :social_event_type_id)' in query
     assert 'AS "isBookingAdmin"' in query
+
+
+async def test_club_team_comes_from_the_adapter_setting_as_a_bound_parameter() -> None:
+    sql = FakeSqlExecutor()
+
+    await BookingDatabaseAdapter(sql, social_event_type_id=77).get_club_users(uuids=["aaa"])
+    await BookingDatabaseAdapter(sql, social_event_type_id=77).get_unlocked_booking_users()
+
+    for query, values in sql.fetch_all_calls:
+        assert values["social_event_type_id"] == 77
+        assert "77" not in query
+
+
+def _admin_flags(*, social_event_type_id: int = 30) -> dict[int, bool]:
+    """Run the real club user SELECT on a throwaway in-memory SQLite copy of the few tables it reads."""
+    db = sqlite3.connect(":memory:")
+    db.executescript(
+        """
+        CREATE TABLE users (id, uuid, name, email, "timeZone", telegram_chat_id, locked, "lockedByAdmin",
+            "lockedByClub", "clubUnpaidFrom", "clubFreezeStart", "clubFreezeEnd", role);
+        CREATE TABLE "Membership" ("userId", "teamId", role, accepted);
+        CREATE TABLE "EventType" (id, "teamId");
+        INSERT INTO "EventType" VALUES (30, 1), (31, NULL), (32, 2);
+        INSERT INTO users (id, role) VALUES (1, 'USER'), (2, 'USER'), (3, 'USER'), (4, 'USER'), (5, 'ADMIN'),
+            (6, 'USER'), (7, 'USER');
+        INSERT INTO "Membership" VALUES
+            (1, 1, 'ADMIN', 1), (2, 1, 'OWNER', 1), (3, 9, 'OWNER', 1), (4, 1, 'MEMBER', 1),
+            (5, 9, 'OWNER', 1), (6, 1, 'OWNER', 0), (7, 2, 'OWNER', 1);
+        """,
+    )
+    db.row_factory = sqlite3.Row
+    rows = db.execute(_CLUB_USER_SELECT, {"social_event_type_id": social_event_type_id}).fetchall()
+    return {row["id"]: bool(row["isBookingAdmin"]) for row in rows}
+
+
+def test_only_the_club_team_and_the_site_role_make_a_booking_admin() -> None:
+    assert _admin_flags() == {
+        1: True,  # ADMIN of the club team
+        2: True,  # OWNER of the club team
+        3: False,  # OWNER of a team of their own
+        4: False,  # plain member of the club team
+        5: True,  # site admin by role, whatever the teams
+        6: False,  # OWNER of the club team, invitation not accepted
+        7: False,  # OWNER of another team
+    }
+
+
+@pytest.mark.parametrize("event_type_id", [31, 999])
+def test_event_type_without_a_team_or_missing_gives_no_membership_exemption(event_type_id: int) -> None:
+    flags = _admin_flags(social_event_type_id=event_type_id)
+
+    assert [number for number, admin in flags.items() if admin] == [5]
