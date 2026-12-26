@@ -25,6 +25,7 @@ _CLUB_USER_SELECT = """
                OR EXISTS (
                    SELECT 1 FROM "Membership" m
                    WHERE m."userId" = users.id AND m.accepted = TRUE AND m.role IN ('ADMIN', 'OWNER')
+                     AND m."teamId" = (SELECT et."teamId" FROM "EventType" et WHERE et.id = :social_event_type_id)
                )
            ) AS "isBookingAdmin"
     FROM users
@@ -67,8 +68,10 @@ def _fill_club_user_dto(row: RowMapping) -> ClubUserDTO:
 
 
 class BookingDatabaseAdapter(IBookingDatabaseAdapter):
-    def __init__(self, sql: ISqlExecutor) -> None:
+    def __init__(self, sql: ISqlExecutor, *, social_event_type_id: int = 30) -> None:
         self.sql = sql
+        # Its team is the club's team: only a membership there makes a booking admin (see `_CLUB_USER_SELECT`).
+        self.social_event_type_id = social_event_type_id
 
     @staticmethod
     def _normalize_email(email: str) -> str:
@@ -250,7 +253,10 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
             WHERE lower(CAST(uuid AS text)) = ANY(CAST(:uuids AS text[]))
             ORDER BY id
         """
-        rows = await self.sql.fetch_all(query, {"uuids": [uuid.lower() for uuid in uuids]})
+        rows = await self.sql.fetch_all(
+            query,
+            {"uuids": [uuid.lower() for uuid in uuids], "social_event_type_id": self.social_event_type_id},
+        )
         return [_fill_club_user_dto(row) for row in rows]
 
     async def get_unlocked_booking_users(self) -> list[ClubUserDTO]:
@@ -260,7 +266,7 @@ class BookingDatabaseAdapter(IBookingDatabaseAdapter):
             WHERE locked = FALSE
             ORDER BY id
         """
-        rows = await self.sql.fetch_all(query, {})
+        rows = await self.sql.fetch_all(query, {"social_event_type_id": self.social_event_type_id})
         return [_fill_club_user_dto(row) for row in rows]
 
     async def get_unlocked_user_contacts(self) -> list[BookingUserContactDTO]:

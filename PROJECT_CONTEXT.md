@@ -263,7 +263,7 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     unlock went through, the stale intent is dropped; an unlock that did happen (booking flag clear, state not yet reset) is
     completed and announced once.
   - Booking admins are never locked by the club: `is_booking_admin` of `ClubUserDTO` comes from the same club user read
-    (`users.role = 'ADMIN'` OR an accepted `"Membership"` with `role IN ('ADMIN', 'OWNER')` in any team; no extra query). For them no
+    (`users.role = 'ADMIN'` OR an accepted `"Membership"` with `role IN ('ADMIN', 'OWNER')` in the CLUB's team only, the team of the event type `social_event_type_id` (bound parameter `:social_event_type_id`, passed to `BookingDatabaseAdapter` from settings in `provide_db`; no event type or no team: no membership counts). Only that team, because in Cal.com anyone can create their own team and become its OWNER, which would let an unpaid psychologist skip the lock; no extra query). For them no
     new lock is planned, in live or dry mode (no `would_lock`), one info line `Club access: lock skipped, booking admin <uuid>` per
     tick; a club lock already on them is released like a paid user's, ours or not (a lock that is not ours silently), with locks off too,
     and is not set again. Such a lock never counts toward the change limit. Windows, warnings and hand-overs are not affected. A lock

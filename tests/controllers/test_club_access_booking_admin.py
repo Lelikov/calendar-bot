@@ -169,3 +169,15 @@ async def test_admin_whose_consultation_ends_is_still_not_locked() -> None:
 
     assert after == ZEROS
     assert env.lock_writes == []
+
+
+async def test_owner_of_a_team_of_their_own_is_no_admin_and_is_locked_like_a_member() -> None:
+    # The read marks only a role admin or an admin of the club's team (see the adapter tests): the owner of a
+    # self-made team arrives with `is_booking_admin=False`.
+    env = LockEnv()
+    env.person(1, is_booking_admin=False)
+    env.person(2, is_booking_admin=True)
+
+    assert await env.tick() == {**ZEROS, "club_locked": 1}
+
+    assert env.lock_writes == [(1, True)]

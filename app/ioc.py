@@ -184,8 +184,8 @@ class AppProvider(Provider):
         return EmailController(client=client, settings=settings)
 
     @provide(scope=Scope.REQUEST)
-    def provide_db(self, sql: ISqlExecutor) -> IBookingDatabaseAdapter:
-        return BookingDatabaseAdapter(sql)
+    def provide_db(self, sql: ISqlExecutor, settings: Settings) -> IBookingDatabaseAdapter:
+        return BookingDatabaseAdapter(sql, social_event_type_id=settings.social_event_type_id)
 
     @provide(scope=Scope.APP)
     def provide_shortener(self, settings: Settings) -> IUrlShortener:
