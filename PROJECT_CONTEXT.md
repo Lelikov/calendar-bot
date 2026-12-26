@@ -262,6 +262,12 @@ Interfaces are grouped by domain in `app/interfaces` and re-exported from `app/i
     An `unlock` message is never sent while the lock is still ours: if the psychologist is unpaid again before the
     unlock went through, the stale intent is dropped; an unlock that did happen (booking flag clear, state not yet reset) is
     completed and announced once.
+  - Booking admins are never locked by the club: `is_booking_admin` of `ClubUserDTO` comes from the same club user read
+    (`users.role = 'ADMIN'` OR an accepted `"Membership"` with `role IN ('ADMIN', 'OWNER')` in any team; no extra query). For them no
+    new lock is planned, in live or dry mode (no `would_lock`), one info line `Club access: lock skipped, booking admin <uuid>` per
+    tick; a club lock already on them is released like a paid user's, ours or not (a lock that is not ours silently), with locks off too,
+    and is not set again. Such a lock never counts toward the change limit. Windows, warnings and hand-overs are not affected. A lock
+    not set by the club (`lockedByAdmin`) is never touched.
   - Transfers (`club_access_transfers_enabled`, needs windows on): for each psychologist's unpaid or frozen
     consultation (organizer bookings read once per tick in planning) the first decision is warn / keep / wait; a
     warned booking is handed over through the booking system's reassign endpoint from `transfer_not_before` until 24 h

@@ -19,7 +19,14 @@ from app.interfaces.sql import ISqlExecutor
 
 _CLUB_USER_SELECT = """
     SELECT id, uuid, name, email, "timeZone", telegram_chat_id, locked, "lockedByAdmin", "lockedByClub",
-           "clubUnpaidFrom", "clubFreezeStart", "clubFreezeEnd"
+           "clubUnpaidFrom", "clubFreezeStart", "clubFreezeEnd",
+           (
+               users.role = 'ADMIN'
+               OR EXISTS (
+                   SELECT 1 FROM "Membership" m
+                   WHERE m."userId" = users.id AND m.accepted = TRUE AND m.role IN ('ADMIN', 'OWNER')
+               )
+           ) AS "isBookingAdmin"
     FROM users
 """
 
@@ -55,6 +62,7 @@ def _fill_club_user_dto(row: RowMapping) -> ClubUserDTO:
         club_unpaid_from=_from_db_or_none(row["clubUnpaidFrom"]),
         club_freeze_start=_from_db_or_none(row["clubFreezeStart"]),
         club_freeze_end=_from_db_or_none(row["clubFreezeEnd"]),
+        is_booking_admin=bool(row["isBookingAdmin"]),
     )
 
 

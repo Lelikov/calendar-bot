@@ -136,6 +136,7 @@ class PlannedLock:
     access: ClubAccessDTO
     state: ClubUserStateDTO
     booking_write: bool = True
+    silent: bool = False  # an unlock nobody is told about (a lock that was never announced by us)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1033,6 +1034,8 @@ class ClubAccessController(IClubAccessController):
         unpaid = unpaid_now(now=now, access=access)
         lock = PlannedLock(kind="lock", user=user, access=access, state=state)
         unlock = PlannedLock(kind="unlock", user=user, access=access, state=state, booking_write=user.locked_by_club)
+        if user.is_booking_admin:
+            return self._plan_admin_lock(unpaid=unpaid, new_locks=new_locks, user=user, state=state, unlock=unlock)
         if not state.locked_by_us:
             if user.locked_by_club or not unpaid or not new_locks:
                 return None
@@ -1050,6 +1053,28 @@ class ClubAccessController(IClubAccessController):
         # Started but never written: finish it while it is still allowed, otherwise forget the intent.
         bookings = await self._organizer_bookings(user=user, now=now)
         return lock if may_lock(now=now, access=access, bookings=bookings) else replace(unlock, booking_write=False)
+
+    @staticmethod
+    def _plan_admin_lock(
+        *,
+        unpaid: bool,
+        new_locks: bool,
+        user: ClubUserDTO,
+        state: ClubUserStateDTO,
+        unlock: PlannedLock,
+    ) -> PlannedLock | None:
+        """Plan around a booking admin, who is never locked by the club: a locked Cal.com user cannot sign in.
+
+        A club lock is released like a paid user's, ours or not (a lock that is not ours is released without a
+        message); no new lock is planned. Windows, warnings and hand-overs are not affected.
+        """
+        if state.locked_by_us:
+            return unlock
+        if user.locked_by_club:
+            return replace(unlock, silent=True)
+        if unpaid and new_locks:
+            logger.info(f"Club access: lock skipped, booking admin {user.uuid}")
+        return None
 
     # Applying.
 
@@ -2025,7 +2050,7 @@ class ClubAccessController(IClubAccessController):
             logger.info(f"Club access dry run: would_unlock booking user {user.uuid}")
             return int(item.booking_write)
         owed = state.lock_notice == "unlock"
-        announce = owed or (item.booking_write and state.lock_notice is None)
+        announce = owed or (item.booking_write and state.lock_notice is None and not item.silent)
         if announce and not owed:
             state = replace(state, lock_notice="unlock", lock_notice_since=now, updated_at=now)
             await self.state_db.upsert_user(state=state)
